@@ -1,0 +1,28 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood 0.0.26
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Check, lint, test, and build
+        run: |
+          blood --version
+          blood check
+          blood lint
+          blood test --all-reaching --release
+          blood build tla_blood.main -o ./tla-blood --release
+          ./tla-blood benchmarks/queue/Queue.tla -workers 4
+          ./tla-blood benchmarks/philosophers/Philosophers.tla -workers 4
+          ./tla-blood benchmarks/commit/Commit.tla -workers 4

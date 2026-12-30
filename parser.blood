@@ -1,0 +1,719 @@
+namespace tla_blood
+
+priv struct Parser {
+    tokens: Vec<Token>
+    pos: u64
+}
+
+priv fn parser_new(move tokens: Vec<Token>) -> Parser {
+    Parser { tokens, pos: 0 }
+}
+
+priv fn p_peek_kind(p: Parser) -> TokKind {
+    if p.pos < p.tokens.len() { p.tokens[p.pos].kind } else { .Eof }
+}
+
+priv fn p_peek_at_kind(p: Parser, offset: u64) -> TokKind {
+    let idx = p.pos + offset
+    if idx < p.tokens.len() { p.tokens[idx].kind } else { .Eof }
+}
+
+priv fn p_peek_line(p: Parser) -> u64 {
+    if p.pos < p.tokens.len() { p.tokens[p.pos].line } else { 1 }
+}
+
+priv fn p_peek_col(p: Parser) -> u64 {
+    if p.pos < p.tokens.len() { p.tokens[p.pos].col } else { 1 }
+}
+
+priv fn p_peek_text(p: Parser) -> str {
+    if p.pos < p.tokens.len() { p.tokens[p.pos].text.clone() } else { "" }
+}
+
+priv fn p_peek_int(p: Parser) -> i64 {
+    if p.pos < p.tokens.len() { p.tokens[p.pos].int_val } else { 0 }
+}
+
+priv fn p_advance(mut p: Parser) {
+    if p.pos < p.tokens.len() {
+        p.pos += 1
+    }
+}
+
+priv fn p_err(p: Parser, msg: str) -> ParseError {
+    ParseError.new(msg, p_peek_line(p), p_peek_col(p))
+}
+
+priv fn p_expect(mut p: Parser, expected: TokKind, what: str) fails { ParseError } {
+    if p_peek_kind(p) != expected {
+        let got = p_peek_text(p)
+        fail p_err(p, "expected $what, got '$got'")
+    }
+    p_advance(mut p)
+}
+
+priv fn p_expect_ident(mut p: Parser) -> str fails { ParseError } {
+    if p_peek_kind(p) != .Ident {
+        let got = p_peek_text(p)
+        fail p_err(p, "expected identifier, got '$got'")
+    }
+    let name = p_peek_text(p)
+    p_advance(mut p)
+    name
+}
+
+priv fn p_is_quant_bound_start(p: Parser) -> bool {
+    if p_peek_at_kind(p, 0) != .Ident {
+        return false
+    }
+    let off: u64 = 1
+    while p_peek_at_kind(p, off) == .Comma && p_peek_at_kind(p, off + 1) == .Ident {
+        off += 2
+    }
+    p_peek_at_kind(p, off) == .In
+}
+
+priv fn p_parse_quant_bounds(mut p: Parser) -> Vec<QuantBound> fails { ParseError } {
+    let bounds: Vec<QuantBound> = []
+    loop {
+        let names: Vec<str> = []
+        names.push(p_expect_ident(mut p)?)
+        while p_peek_kind(p) == .Comma {
+            p_advance(mut p)
+            names.push(p_expect_ident(mut p)?)
+        }
+        p_expect(mut p, .In, "'\\in'")?
+        let dom = p_parse_expr_bp(mut p, 0, 0)?
+        bounds.push(QuantBound { names, domain: Box.new(dom) })
+        if p_peek_kind(p) == .Comma {
+            p_advance(mut p)
+            continue
+        }
+        break
+    }
+    bounds
+}
+
+priv fn infix_bp(kind: TokKind) -> Option<(u64, u64, BinOp)> {
+    match kind {
+        .Iff => .Some((10, 11, .Iff))
+        .Implies => .Some((12, 11, .Implies))
+        .Or => .Some((20, 21, .Or))
+        .And => .Some((22, 23, .And))
+        .Eq => .Some((30, 31, .Eq))
+        .Neq => .Some((30, 31, .Neq))
+        .Lt => .Some((30, 31, .Lt))
+        .Le => .Some((30, 31, .Le))
+        .Gt => .Some((30, 31, .Gt))
+        .Ge => .Some((30, 31, .Ge))
+        .In => .Some((30, 31, .In))
+        .NotIn => .Some((30, 31, .NotIn))
+        .Subseteq => .Some((30, 31, .Subseteq))
+        .Cup => .Some((40, 41, .Cup))
+        .Cap => .Some((40, 41, .Cap))
+        .SetMinus => .Some((40, 41, .SetMinus))
+        .Concat => .Some((45, 46, .Concat))
+        .DotDot => .Some((50, 51, .DotDot))
+        .Plus => .Some((60, 61, .Add))
+        .Minus => .Some((60, 61, .Sub))
+        .Star => .Some((70, 71, .Mul))
+        .Div => .Some((70, 71, .Div))
+        .Percent => .Some((70, 71, .Mod))
+        _ => .None
+    }
+}
+
+priv fn p_parse_bracket(mut p: Parser) -> Expr fails { ParseError } {
+    p_expect(mut p, .LBracket, "'['")?
+
+    // 1. Record literal: [k |-> v, ...]
+    if p_peek_at_kind(p, 0) == .Ident && p_peek_at_kind(p, 1) == .MapsTo {
+        let fields: Vec<RecField> = []
+        loop {
+            let fname = p_expect_ident(mut p)?
+            p_expect(mut p, .MapsTo, "'|->'")?
+            let fval = p_parse_expr_bp(mut p, 0, 0)?
+            fields.push(RecField { name: fname, value: fval })
+            if p_peek_kind(p) == .Comma {
+                p_advance(mut p)
+                continue
+            }
+            break
+        }
+        p_expect(mut p, .RBracket, "']'")?
+        return .Record(fields)
+    }
+
+    // 2. Record set: [k : S, ...]
+    if p_peek_at_kind(p, 0) == .Ident && p_peek_at_kind(p, 1) == .Colon {
+        let fields: Vec<RecField> = []
+        loop {
+            let fname = p_expect_ident(mut p)?
+            p_expect(mut p, .Colon, "':'")?
+            let fset = p_parse_expr_bp(mut p, 0, 0)?
+            fields.push(RecField { name: fname, value: fset })
+            if p_peek_kind(p) == .Comma {
+                p_advance(mut p)
+                continue
+            }
+            break
+        }
+        p_expect(mut p, .RBracket, "']'")?
+        return .RecordSet(fields)
+    }
+
+    // 3. Function literal: [x \in S |-> e] or [a, b \in S |-> e]
+    if p_is_quant_bound_start(p) {
+        let bounds = p_parse_quant_bounds(mut p)?
+        p_expect(mut p, .MapsTo, "'|->'")?
+        let body = p_parse_expr_bp(mut p, 0, 0)?
+        p_expect(mut p, .RBracket, "']'")?
+        return .FuncLit(bounds, Box.new(body))
+    }
+
+    // 4. EXCEPT or Function Set: [f EXCEPT ...] / [S -> T]
+    let first = p_parse_expr_bp(mut p, 0, 0)?
+
+    if p_peek_kind(p) == .KwExcept {
+        p_advance(mut p)
+        let updates: Vec<ExceptUpdate> = []
+        loop {
+            p_expect(mut p, .Bang, "'!'")?
+            let path: Vec<ExceptPath> = []
+            while p_peek_kind(p) == .LBracket || p_peek_kind(p) == .Dot {
+                if p_peek_kind(p) == .LBracket {
+                    p_advance(mut p)
+                    let idx_args: Vec<Expr> = []
+                    idx_args.push(p_parse_expr_bp(mut p, 0, 0)?)
+                    while p_peek_kind(p) == .Comma {
+                        p_advance(mut p)
+                        idx_args.push(p_parse_expr_bp(mut p, 0, 0)?)
+                    }
+                    p_expect(mut p, .RBracket, "']'")?
+                    path.push(.Index(idx_args))
+                } else {
+                    p_advance(mut p)
+                    let fld = p_expect_ident(mut p)?
+                    path.push(.Field(fld))
+                }
+            }
+            if path.is_empty() {
+                fail p_err(p, "expected '[index]' or '.field' after '!' in EXCEPT")
+            }
+            p_expect(mut p, .Eq, "'='")?
+            let val = p_parse_expr_bp(mut p, 0, 0)?
+            updates.push(ExceptUpdate { path, value: val })
+            if p_peek_kind(p) == .Comma {
+                p_advance(mut p)
+                continue
+            }
+            break
+        }
+        p_expect(mut p, .RBracket, "']'")?
+        return .Except(Box.new(first), updates)
+    }
+
+    if p_peek_kind(p) == .Arrow {
+        p_advance(mut p)
+        let codomain = p_parse_expr_bp(mut p, 0, 0)?
+        p_expect(mut p, .RBracket, "']'")?
+        return .FuncSet(Box.new(first), Box.new(codomain))
+    }
+
+    fail p_err(p, "expected 'EXCEPT' or '->' inside '[...]'")
+}
+
+priv fn p_parse_brace(mut p: Parser) -> Expr fails { ParseError } {
+    p_expect(mut p, .LBrace, "'{'")?
+
+    // Empty set {}
+    if p_peek_kind(p) == .RBrace {
+        p_advance(mut p)
+        return .SetEnum([])
+    }
+
+    // Try SetFilter: {x \in S : P}
+    if p_peek_at_kind(p, 0) == .Ident && p_peek_at_kind(p, 1) == .In {
+        let saved = p.pos
+        let var_name = p_expect_ident(mut p)?
+        p_advance(mut p) // \in
+        let dom = p_parse_expr_bp(mut p, 0, 0)?
+        if p_peek_kind(p) == .Colon {
+            p_advance(mut p)
+            let pred = p_parse_expr_bp(mut p, 0, 0)?
+            p_expect(mut p, .RBrace, "'}'")?
+            return .SetFilter(var_name, Box.new(dom), Box.new(pred))
+        }
+        p.pos = saved
+    }
+
+    let first = p_parse_expr_bp(mut p, 0, 0)?
+
+    // SetMap: {e : x \in S, ...}
+    if p_peek_kind(p) == .Colon {
+        p_advance(mut p)
+        let bounds = p_parse_quant_bounds(mut p)?
+        p_expect(mut p, .RBrace, "'}'")?
+        return .SetMap(Box.new(first), bounds)
+    }
+
+    // SetEnum: {e1, e2, ...}
+    let elems: Vec<Expr> = [first]
+    while p_peek_kind(p) == .Comma {
+        p_advance(mut p)
+        elems.push(p_parse_expr_bp(mut p, 0, 0)?)
+    }
+    p_expect(mut p, .RBrace, "'}'")?
+    .SetEnum(elems)
+}
+
+priv fn p_parse_tuple(mut p: Parser) -> Expr fails { ParseError } {
+    p_expect(mut p, .LAngle, "'<<'")?
+    let elems: Vec<Expr> = []
+    if p_peek_kind(p) != .RAngle {
+        elems.push(p_parse_expr_bp(mut p, 0, 0)?)
+        while p_peek_kind(p) == .Comma {
+            p_advance(mut p)
+            elems.push(p_parse_expr_bp(mut p, 0, 0)?)
+        }
+    }
+    p_expect(mut p, .RAngle, "'>>'")?
+    .Tuple(elems)
+}
+
+priv fn p_parse_op_def(mut p: Parser) -> OpDef fails { ParseError } {
+    let name = p_expect_ident(mut p)?
+    let params: Vec<str> = []
+    if p_peek_kind(p) == .LParen {
+        p_advance(mut p)
+        if p_peek_kind(p) != .RParen {
+            params.push(p_expect_ident(mut p)?)
+            while p_peek_kind(p) == .Comma {
+                p_advance(mut p)
+                params.push(p_expect_ident(mut p)?)
+            }
+        }
+        p_expect(mut p, .RParen, "')'")?
+    }
+    p_expect(mut p, .DefEq, "'=='")?
+    let body = p_parse_expr_bp(mut p, 0, 0)?
+    OpDef { name, params, body }
+}
+
+priv fn p_parse_prefix(mut p: Parser, min_col: u64) -> Expr fails { ParseError } {
+    let kind = p_peek_kind(p)
+    let col = p_peek_col(p)
+
+    // Indentation-sensitive bulleted /\ or \/ junction list
+    if (kind == .And || kind == .Or) && col > min_col {
+        let bin_op = if kind == .And { BinOp.And } else { BinOp.Or }
+        p_advance(mut p)
+        let acc = p_parse_expr_bp(mut p, 0, col)?
+        while p_peek_kind(p) == kind && p_peek_col(p) == col {
+            p_advance(mut p)
+            let rhs = p_parse_expr_bp(mut p, 0, col)?
+            acc = .Bin(bin_op, Box.new(acc), Box.new(rhs))
+        }
+        return acc
+    }
+
+    // Literals
+    if kind == .KwTrue {
+        p_advance(mut p)
+        return .BoolLit(true)
+    }
+    if kind == .KwFalse {
+        p_advance(mut p)
+        return .BoolLit(false)
+    }
+    if kind == .Int {
+        let v = p_peek_int(p)
+        p_advance(mut p)
+        return .IntLit(v)
+    }
+    if kind == .Str {
+        let s = p_peek_text(p)
+        p_advance(mut p)
+        return .StrLit(s)
+    }
+    if kind == .At {
+        p_advance(mut p)
+        return .At
+    }
+
+    // Identifier or Call
+    if kind == .Ident {
+        let name = p_peek_text(p)
+        p_advance(mut p)
+        if p_peek_kind(p) == .LParen && p_peek_col(p) > min_col {
+            p_advance(mut p)
+            let args: Vec<Expr> = []
+            if p_peek_kind(p) != .RParen {
+                args.push(p_parse_expr_bp(mut p, 0, 0)?)
+                while p_peek_kind(p) == .Comma {
+                    p_advance(mut p)
+                    args.push(p_parse_expr_bp(mut p, 0, 0)?)
+                }
+            }
+            p_expect(mut p, .RParen, "')'")?
+            return .Call(name, args)
+        }
+        return .Ident(name)
+    }
+
+    // Parenthesized expression
+    if kind == .LParen {
+        p_advance(mut p)
+        let inner = p_parse_expr_bp(mut p, 0, 0)?
+        p_expect(mut p, .RParen, "')'")?
+        return inner
+    }
+
+    // Tuple / Sequence << ... >>
+    if kind == .LAngle {
+        return p_parse_tuple(mut p)?
+    }
+
+    // Set { ... }
+    if kind == .LBrace {
+        return p_parse_brace(mut p)?
+    }
+
+    // Record / RecordSet / FuncLit / FuncSet / Except [ ... ]
+    if kind == .LBracket {
+        return p_parse_bracket(mut p)?
+    }
+
+    // Temporal box action: [][Next]_vars
+    if kind == .Box {
+        p_advance(mut p)
+        p_expect(mut p, .LBracket, "'[' after '[]'")?
+        let action = p_parse_expr_bp(mut p, 0, 0)?
+        p_expect(mut p, .RBracket, "']'")?
+        p_expect(mut p, .Underscore, "'_' after '[Action]'")?
+        let vars = p_parse_prefix(mut p, min_col)?
+        return .BoxAction(Box.new(action), Box.new(vars))
+    }
+
+    // Unary prefix operators
+    if kind == .Not {
+        p_advance(mut p)
+        let operand = p_parse_expr_bp(mut p, 25, min_col)?
+        return .Unary(.Not, Box.new(operand))
+    }
+    if kind == .Minus {
+        p_advance(mut p)
+        let operand = p_parse_expr_bp(mut p, 75, min_col)?
+        return .Unary(.Neg, Box.new(operand))
+    }
+    if kind == .KwDomain {
+        p_advance(mut p)
+        let operand = p_parse_expr_bp(mut p, 55, min_col)?
+        return .Unary(.Domain, Box.new(operand))
+    }
+    if kind == .KwSubset {
+        p_advance(mut p)
+        let operand = p_parse_expr_bp(mut p, 55, min_col)?
+        return .Unary(.Subset, Box.new(operand))
+    }
+    if kind == .KwUnion {
+        p_advance(mut p)
+        let operand = p_parse_expr_bp(mut p, 55, min_col)?
+        return .Unary(.Union, Box.new(operand))
+    }
+    if kind == .KwEnabled {
+        p_advance(mut p)
+        let operand = p_parse_expr_bp(mut p, 25, min_col)?
+        return .Unary(.Enabled, Box.new(operand))
+    }
+    if kind == .KwUnchanged {
+        p_advance(mut p)
+        let operand = p_parse_expr_bp(mut p, 55, min_col)?
+        return .UnchangedExpr(Box.new(operand))
+    }
+
+    // Quantifiers: \E, \A, CHOOSE
+    if kind == .Exists {
+        p_advance(mut p)
+        let bounds = p_parse_quant_bounds(mut p)?
+        p_expect(mut p, .Colon, "':'")?
+        let body = p_parse_expr_bp(mut p, 0, min_col)?
+        return .Exists(bounds, Box.new(body))
+    }
+    if kind == .Forall {
+        p_advance(mut p)
+        let bounds = p_parse_quant_bounds(mut p)?
+        p_expect(mut p, .Colon, "':'")?
+        let body = p_parse_expr_bp(mut p, 0, min_col)?
+        return .Forall(bounds, Box.new(body))
+    }
+    if kind == .KwChoose {
+        p_advance(mut p)
+        let name = p_expect_ident(mut p)?
+        p_expect(mut p, .In, "'\\in'")?
+        let dom = p_parse_expr_bp(mut p, 0, 0)?
+        p_expect(mut p, .Colon, "':'")?
+        let body = p_parse_expr_bp(mut p, 0, min_col)?
+        return .Choose(name, Box.new(dom), Box.new(body))
+    }
+
+    // IF cond THEN then_e ELSE else_e
+    if kind == .KwIf {
+        p_advance(mut p)
+        let cond = p_parse_expr_bp(mut p, 0, 0)?
+        p_expect(mut p, .KwThen, "'THEN'")?
+        let then_e = p_parse_expr_bp(mut p, 0, 0)?
+        p_expect(mut p, .KwElse, "'ELSE'")?
+        let else_e = p_parse_expr_bp(mut p, 0, min_col)?
+        return .If(Box.new(cond), Box.new(then_e), Box.new(else_e))
+    }
+
+    // LET defs IN body
+    if kind == .KwLet {
+        p_advance(mut p)
+        let defs: Vec<OpDef> = []
+        while p_peek_kind(p) != .KwIn && p_peek_kind(p) != .Eof {
+            if p_peek_kind(p) == .KwLocal {
+                p_advance(mut p)
+            }
+            defs.push(p_parse_op_def(mut p)?)
+        }
+        p_expect(mut p, .KwIn, "'IN'")?
+        let body = p_parse_expr_bp(mut p, 0, min_col)?
+        return .Let(defs, Box.new(body))
+    }
+
+    // CASE p1 -> e1 [] p2 -> e2 [] OTHER -> e3 (desugared to nested IF)
+    if kind == .KwCase {
+        p_advance(mut p)
+        let conds: Vec<Expr> = []
+        let vals: Vec<Expr> = []
+        let other_val: Option<Expr> = .None
+        loop {
+            if p_peek_kind(p) == .KwOther {
+                p_advance(mut p)
+                p_expect(mut p, .Arrow, "'->'")?
+                other_val = .Some(p_parse_expr_bp(mut p, 0, min_col)?)
+                break
+            }
+            let c = p_parse_expr_bp(mut p, 0, min_col)?
+            p_expect(mut p, .Arrow, "'->'")?
+            let v = p_parse_expr_bp(mut p, 0, min_col)?
+            conds.push(c)
+            vals.push(v)
+            if p_peek_kind(p) == .Box && p_peek_col(p) > min_col {
+                p_advance(mut p)
+                continue
+            }
+            break
+        }
+        if conds.is_empty() {
+            fail p_err(p, "empty CASE expression")
+        }
+        let acc = match move other_val {
+            .Some(ov) => ov
+            .None => {
+                let last = vals.len() - 1
+                vals[last].clone()
+            }
+        }
+        let idx = conds.len()
+        while idx > 0 {
+            idx -= 1
+            acc = .If(Box.new(conds[idx].clone()), Box.new(vals[idx].clone()), Box.new(acc))
+        }
+        return acc
+    }
+
+    let got = p_peek_text(p)
+    fail p_err(p, "unexpected token '$got' in expression")
+}
+
+priv fn p_parse_expr_bp(mut p: Parser, min_bp: u64, min_col: u64) -> Expr fails { ParseError } {
+    let lhs = p_parse_prefix(mut p, min_col)?
+
+    loop {
+        let kind = p_peek_kind(p)
+        let col = p_peek_col(p)
+
+        // Respect enclosing bulleted junction list column boundary
+        if col <= min_col {
+            break
+        }
+
+        // Postfix: f[x], r.field, x'
+        if kind == .LBracket {
+            if 90 < min_bp {
+                break
+            }
+            p_advance(mut p)
+            let args: Vec<Expr> = []
+            args.push(p_parse_expr_bp(mut p, 0, 0)?)
+            while p_peek_kind(p) == .Comma {
+                p_advance(mut p)
+                args.push(p_parse_expr_bp(mut p, 0, 0)?)
+            }
+            p_expect(mut p, .RBracket, "']'")?
+            lhs = .FuncApply(Box.new(lhs), args)
+            continue
+        }
+
+        if kind == .Dot {
+            if 90 < min_bp {
+                break
+            }
+            p_advance(mut p)
+            let field = p_expect_ident(mut p)?
+            lhs = .FieldAccess(Box.new(lhs), field)
+            continue
+        }
+
+        if kind == .Prime {
+            if 90 < min_bp {
+                break
+            }
+            p_advance(mut p)
+            match lhs {
+                .Ident(name) => { lhs = .Primed(name.clone()) }
+                _ => fail p_err(p, "prime (') is only supported on variable identifiers")
+            }
+            continue
+        }
+
+        // Infix binary operators
+        let .Some((l_bp, r_bp, bin_op)) = infix_bp(kind) else { break }
+        if l_bp < min_bp {
+            break
+        }
+        p_advance(mut p)
+        let rhs = p_parse_expr_bp(mut p, r_bp, min_col)?
+        lhs = .Bin(bin_op, Box.new(lhs), Box.new(rhs))
+    }
+
+    lhs
+}
+
+priv fn p_parse_ident_list(mut p: Parser) -> Vec<str> fails { ParseError } {
+    let names: Vec<str> = []
+    names.push(p_expect_ident(mut p)?)
+    // Skip optional higher-order constant arity like Op(_, _)
+    if p_peek_kind(p) == .LParen {
+        p_advance(mut p)
+        while p_peek_kind(p) != .RParen && p_peek_kind(p) != .Eof {
+            p_advance(mut p)
+        }
+        p_expect(mut p, .RParen, "')'")?
+    }
+    while p_peek_kind(p) == .Comma {
+        p_advance(mut p)
+        names.push(p_expect_ident(mut p)?)
+        if p_peek_kind(p) == .LParen {
+            p_advance(mut p)
+            while p_peek_kind(p) != .RParen && p_peek_kind(p) != .Eof {
+                p_advance(mut p)
+            }
+            p_expect(mut p, .RParen, "')'")?
+        }
+    }
+    names
+}
+
+priv fn parse_expr(src: str) -> Expr fails { ParseError } {
+    let tokens = lex_tla(src)?
+    let p = parser_new(move tokens)
+    let expr = p_parse_expr_bp(mut p, 0, 0)?
+    if p_peek_kind(p) != .Eof {
+        let got = p_peek_text(p)
+        fail p_err(p, "unexpected trailing token '$got'")
+    }
+    expr
+}
+
+pub fn parse_module(src: str) -> Module fails { ParseError } {
+    let tokens = lex_tla(src)?
+    let p = parser_new(move tokens)
+
+    p_expect(mut p, .Dash4, "'----'")?
+    p_expect(mut p, .KwModule, "'MODULE'")?
+    let mod_name = p_expect_ident(mut p)?
+    p_expect(mut p, .Dash4, "'----'")?
+
+    let extends: Vec<str> = []
+    let constants: Vec<str> = []
+    let variables: Vec<str> = []
+    let defs: Vec<OpDef> = []
+
+    while p_peek_kind(p) != .Eq4 && p_peek_kind(p) != .Eof {
+        let kind = p_peek_kind(p)
+
+        if kind == .Dash4 {
+            p_advance(mut p)
+            continue
+        }
+
+        if kind == .KwExtends {
+            p_advance(mut p)
+            let more = p_parse_ident_list(mut p)?
+            for item in move more {
+                extends.push(move item)
+            }
+            continue
+        }
+
+        if kind == .KwConstant {
+            p_advance(mut p)
+            let more = p_parse_ident_list(mut p)?
+            for item in move more {
+                constants.push(move item)
+            }
+            continue
+        }
+
+        if kind == .KwVariable {
+            p_advance(mut p)
+            let more = p_parse_ident_list(mut p)?
+            for item in move more {
+                variables.push(move item)
+            }
+            continue
+        }
+
+        if kind == .KwRecursive {
+            p_advance(mut p)
+            let _ = p_parse_ident_list(mut p)?
+            continue
+        }
+
+        if kind == .KwAssume || kind == .KwTheorem {
+            p_advance(mut p)
+            let _ = p_parse_expr_bp(mut p, 0, 0)?
+            continue
+        }
+
+        if kind == .KwLocal {
+            p_advance(mut p)
+            defs.push(p_parse_op_def(mut p)?)
+            continue
+        }
+
+        if kind == .Ident {
+            defs.push(p_parse_op_def(mut p)?)
+            continue
+        }
+
+        let got = p_peek_text(p)
+        fail p_err(p, "unexpected token '$got' at module level")
+    }
+
+    if p_peek_kind(p) == .Eq4 {
+        p_advance(mut p)
+    }
+
+    Module {
+        name: mod_name
+        extends
+        constants
+        variables
+        defs
+    }
+}

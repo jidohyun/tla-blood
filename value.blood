@@ -1,0 +1,1049 @@
+namespace tla_blood
+
+/// Interns TLA+ model value names to compact `u32` IDs.
+pub struct ModelInterner {
+    pub names: Vec<str>,
+    pub lookup: Map<str, u32>,
+}
+
+pub fn ModelInterner.new() -> ModelInterner {
+    ModelInterner {
+        names: [],
+        lookup: Map.new(),
+    }
+}
+
+pub fn ModelInterner.intern(mut m: ModelInterner, name: str) -> u32 {
+    if m.lookup.lookup(name) is .Some(id) {
+        return id
+    }
+    let id = m.names.len().to_u32()
+    m.names.push(name.clone())
+    m.lookup.insert(name.clone(), id)
+    id
+}
+
+pub fn ModelInterner.name(m: ModelInterner, id: u32) -> str {
+    let idx = id.to_u64()
+    if idx < m.names.len() {
+        m.names[idx].clone()
+    } else {
+        ""
+    }
+}
+
+priv fn model_interner_len(m: ModelInterner) -> u64 {
+    m.names.len()
+}
+
+/// Core TLA+ runtime value representation.
+///
+/// Invariants:
+/// - `Set(elems)`: ALWAYS sorted by `cmp_val` and deduplicated.
+/// - `Func(keys, vals)`: `keys` ALWAYS sorted by `cmp_val` and deduplicated, `keys.len() == vals.len()`.
+///   Covers both TLA+ functions and records (where keys are `Val.Str(field)`).
+/// - `Interval(lo, hi)`: compact `lo..hi`; empty when `lo > hi`. Compares and hashes identically to
+///   the equivalent `Set([Int(lo), ..., Int(hi)])`.
+pub enum Val {
+    Bool(bool),
+    Int(i64),
+    Str(str),
+    ModelVal(u32),
+    Seq(Vec<Val>),
+    Set(Vec<Val>),
+    Func(Vec<Val>, Vec<Val>),
+    Interval(i64, i64),
+}
+
+impl std.Eq for Val {
+    fn eq(a: Val, b: Val) -> bool {
+        eq_val(a, b)
+    }
+}
+
+impl std.Ord for Val {
+    fn cmp(a: Val, b: Val) -> Ordering {
+        cmp_val(a, b)
+    }
+
+    fn unordered(v: Val) -> bool {
+        let _ = v
+        false
+    }
+}
+
+/// Number of integers in `lo..hi` (`0` when `lo > hi`).
+@overflow(wrap)
+@inline
+pub fn interval_len(lo: i64, hi: i64) -> u64 {
+    if lo > hi {
+        return 0
+    }
+    (hi.to_u64() - lo.to_u64()) + 1
+}
+
+@overflow(wrap)
+@inline
+pub fn interval_elem(lo: i64, k: u64) -> i64 {
+    (lo.to_u64() + k).to_i64()
+}
+
+@inline
+priv fn val_rank(v: Val) -> u8 {
+    match v {
+        .Bool(_) => 0,
+        .Int(_) => 1,
+        .Str(_) => 2,
+        .ModelVal(_) => 3,
+        .Seq(_) => 4,
+        .Set(_) => 5,
+        .Interval(_, _) => 5,
+        .Func(_, _) => 6,
+    }
+}
+
+@inline
+priv fn cmp_val_to_int(v: Val, n: i64) -> Ordering {
+    match v {
+        .Int(a) => a.cmp(n),
+        .Bool(_) => .Less,
+        _ => .Greater,
+    }
+}
+
+priv fn cmp_slice(a: [Val], b: [Val]) -> Ordering {
+    let na = a.len()
+    let nb = b.len()
+    if na != nb {
+        return na.cmp(nb)
+    }
+    for i in 0..na {
+        let c = cmp_val(a[i], b[i])
+        if !(c is .Equal) {
+            return c
+        }
+    }
+    .Equal
+}
+
+priv fn cmp_set_interval(elems: [Val], lo: i64, hi: i64) -> Ordering {
+    let na = elems.len()
+    let nb = interval_len(lo, hi)
+    if na != nb {
+        return na.cmp(nb)
+    }
+    for i in 0..na {
+        let c = cmp_val_to_int(elems[i], interval_elem(lo, i))
+        if !(c is .Equal) {
+            return c
+        }
+    }
+    .Equal
+}
+
+priv fn reverse_ord(o: Ordering) -> Ordering {
+    match o {
+        .Less => .Greater,
+        .Equal => .Equal,
+        .Greater => .Less,
+    }
+}
+
+/// Strict total order on `Val` consistent with mathematical TLA+ equality
+/// (including `Interval(lo, hi)` == `Set([Int(lo), ..., Int(hi)])` and empty intervals == `Set([])`).
+pub fn cmp_val(a: Val, b: Val) -> Ordering {
+    let ra = val_rank(a)
+    let rb = val_rank(b)
+    if ra != rb {
+        return ra.cmp(rb)
+    }
+    match (a, b) {
+        (.Bool(x), .Bool(y)) => {
+            if x == y {
+                .Equal
+            } else if !x {
+                .Less
+            } else {
+                .Greater
+            }
+        },
+        (.Int(x), .Int(y)) => x.cmp(y),
+        (.Str(x), .Str(y)) => x.cmp(y),
+        (.ModelVal(x), .ModelVal(y)) => x.cmp(y),
+        (.Seq(xs), .Seq(ys)) => cmp_slice(xs, ys),
+        (.Set(xs), .Set(ys)) => cmp_slice(xs, ys),
+        (.Set(xs), .Interval(lo, hi)) => cmp_set_interval(xs, lo, hi),
+        (.Interval(lo, hi), .Set(ys)) => reverse_ord(cmp_set_interval(ys, lo, hi)),
+        (.Interval(lo1, hi1), .Interval(lo2, hi2)) => {
+            let n1 = interval_len(lo1, hi1)
+            let n2 = interval_len(lo2, hi2)
+            if n1 != n2 {
+                n1.cmp(n2)
+            } else if n1 == 0 {
+                .Equal
+            } else {
+                lo1.cmp(lo2)
+            }
+        },
+        (.Func(ak, av), .Func(bk, bv)) => {
+            let ck = cmp_slice(ak, bk)
+            if !(ck is .Equal) {
+                ck
+            } else {
+                cmp_slice(av, bv)
+            }
+        },
+        _ => .Equal,
+    }
+}
+
+/// Fast equality check on `Val` consistent with `cmp_val` and `fp_val`.
+pub fn eq_val(a: Val, b: Val) -> bool {
+    match (a, b) {
+        (.Bool(x), .Bool(y)) => x == y,
+        (.Int(x), .Int(y)) => x == y,
+        (.Str(x), .Str(y)) => x == y,
+        (.ModelVal(x), .ModelVal(y)) => x == y,
+        (.Seq(xs), .Seq(ys)) => {
+            if xs.len() != ys.len() {
+                return false
+            }
+            for i in 0..xs.len() {
+                if !eq_val(xs[i], ys[i]) {
+                    return false
+                }
+            }
+            true
+        },
+        (.Set(xs), .Set(ys)) => {
+            if xs.len() != ys.len() {
+                return false
+            }
+            for i in 0..xs.len() {
+                if !eq_val(xs[i], ys[i]) {
+                    return false
+                }
+            }
+            true
+        },
+        (.Interval(lo1, hi1), .Interval(lo2, hi2)) => {
+            let n1 = interval_len(lo1, hi1)
+            let n2 = interval_len(lo2, hi2)
+            if n1 != n2 {
+                false
+            } else if n1 == 0 {
+                true
+            } else {
+                lo1 == lo2
+            }
+        },
+        (.Set(xs), .Interval(lo, hi)) => {
+            let n = interval_len(lo, hi)
+            if xs.len() != n {
+                return false
+            }
+            for i in 0..n {
+                if !(xs[i] is .Int(v)) || v != interval_elem(lo, i) {
+                    return false
+                }
+            }
+            true
+        },
+        (.Interval(lo, hi), .Set(ys)) => {
+            let n = interval_len(lo, hi)
+            if ys.len() != n {
+                return false
+            }
+            for i in 0..n {
+                if !(ys[i] is .Int(v)) || v != interval_elem(lo, i) {
+                    return false
+                }
+            }
+            true
+        },
+        (.Func(ak, av), .Func(bk, bv)) => {
+            if ak.len() != bk.len() {
+                return false
+            }
+            for i in 0..ak.len() {
+                if !eq_val(ak[i], bk[i]) {
+                    return false
+                }
+            }
+            for i in 0..av.len() {
+                if !eq_val(av[i], bv[i]) {
+                    return false
+                }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+/// Deep clone of `Val` using Blood's built-in stackless `.clone()`.
+@inline
+pub fn clone_val(v: Val) -> Val {
+    v.clone()
+}
+
+/// Binary search for `target` in a `cmp_val`-sorted slice.
+priv fn binary_search_val(elems: [Val], target: Val) -> Option<u64> {
+    let lo: u64 = 0
+    let hi: u64 = elems.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        match cmp_val(elems[mid], target) {
+            .Less => { lo = mid + 1 },
+            .Greater => { hi = mid },
+            .Equal => { return .Some(mid) },
+        }
+    }
+    .None
+}
+
+/// Construct a canonical sorted, deduplicated `Val.Set` from an arbitrary `Vec<Val>`.
+pub fn val_set_from_vec(move elems: Vec<Val>) -> Val {
+    let n = elems.len()
+    if n <= 1 {
+        return Val.Set(move elems)
+    }
+    elems.sort_by { a, b => cmp_val(a, b) }
+    let has_dup = for i in 1..n {
+        if eq_val(elems[i - 1], elems[i]) {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_dup {
+        return Val.Set(move elems)
+    }
+    let out: Vec<Val> = Vec.with_capacity(n)
+    for e in move elems {
+        if out.is_empty() || !eq_val(out[out.len() - 1], e) {
+            out.push(move e)
+        }
+    }
+    Val.Set(move out)
+}
+
+/// O(1) cardinality for `Set` and `Interval`.
+pub fn val_set_len(s: Val) -> u64 {
+    match s {
+        .Set(elems) => elems.len(),
+        .Interval(lo, hi) => interval_len(lo, hi),
+        _ => 0,
+    }
+}
+
+/// Membership test: O(log n) binary search for `Set`, O(1) bounds check for `Interval`.
+pub fn val_set_contains(s: Val, elem: Val) -> bool {
+    match s {
+        .Interval(lo, hi) => {
+            if elem is .Int(n) {
+                lo <= hi && n >= lo && n <= hi
+            } else {
+                false
+            }
+        },
+        .Set(elems) => binary_search_val(elems, elem).is_some(),
+        _ => false,
+    }
+}
+
+/// Materializes elements of a `Set` or `Interval` in canonical sorted order.
+pub fn val_set_elems(s: Val) -> Vec<Val> {
+    match s {
+        .Set(elems) => elems.clone(),
+        .Interval(lo, hi) => {
+            let n = interval_len(lo, hi)
+            let out: Vec<Val> = Vec.with_capacity(n)
+            for k in 0..n {
+                out.push(Val.Int(interval_elem(lo, k)))
+            }
+            out
+        },
+        _ => [],
+    }
+}
+
+priv fn union_set_interval(elems: [Val], lo: i64, hi: i64) -> Val {
+    let bn = interval_len(lo, hi)
+    if bn == 0 {
+        return Val.Set(elems.to_vec())
+    }
+    if elems.is_empty() {
+        return Val.Interval(lo, hi)
+    }
+    let out: Vec<Val> = Vec.with_capacity(elems.len() + bn)
+    let i: u64 = 0
+    let k: u64 = 0
+    while i < elems.len() && k < bn {
+        let cur = interval_elem(lo, k)
+        match cmp_val_to_int(elems[i], cur) {
+            .Less => {
+                out.push(elems[i].clone())
+                i += 1
+            },
+            .Greater => {
+                out.push(Val.Int(cur))
+                k += 1
+            },
+            .Equal => {
+                out.push(elems[i].clone())
+                i += 1
+                k += 1
+            },
+        }
+    }
+    while i < elems.len() {
+        out.push(elems[i].clone())
+        i += 1
+    }
+    while k < bn {
+        out.push(Val.Int(interval_elem(lo, k)))
+        k += 1
+    }
+    Val.Set(move out)
+}
+
+@overflow(wrap)
+priv fn intervals_touch_or_overlap(lo1: i64, hi1: i64, lo2: i64) -> bool {
+    // Precondition: lo1 <= lo2 and lo1 <= hi1
+    let _ = lo1
+    lo2 <= hi1 || (lo2.to_u64() - hi1.to_u64()) == 1
+}
+
+/// O(n+m) sorted set union (with O(1) fast path for overlapping/adjacent intervals).
+pub fn val_set_union(a: Val, b: Val) -> Val {
+    match (a, b) {
+        (.Set(ae), .Set(be)) => {
+            if ae.is_empty() {
+                return Val.Set(be.clone())
+            }
+            if be.is_empty() {
+                return Val.Set(ae.clone())
+            }
+            let out: Vec<Val> = Vec.with_capacity(ae.len() + be.len())
+            let i: u64 = 0
+            let j: u64 = 0
+            while i < ae.len() && j < be.len() {
+                match cmp_val(ae[i], be[j]) {
+                    .Less => {
+                        out.push(ae[i].clone())
+                        i += 1
+                    },
+                    .Greater => {
+                        out.push(be[j].clone())
+                        j += 1
+                    },
+                    .Equal => {
+                        out.push(ae[i].clone())
+                        i += 1
+                        j += 1
+                    },
+                }
+            }
+            while i < ae.len() {
+                out.push(ae[i].clone())
+                i += 1
+            }
+            while j < be.len() {
+                out.push(be[j].clone())
+                j += 1
+            }
+            Val.Set(move out)
+        },
+        (.Set(ae), .Interval(lo, hi)) => union_set_interval(ae, lo, hi),
+        (.Interval(lo, hi), .Set(be)) => union_set_interval(be, lo, hi),
+        (.Interval(lo1, hi1), .Interval(lo2, hi2)) => {
+            if lo1 > hi1 {
+                return if lo2 > hi2 { Val.Set([]) } else { Val.Interval(lo2, hi2) }
+            }
+            if lo2 > hi2 {
+                return Val.Interval(lo1, hi1)
+            }
+            let a_lo = if lo1 <= lo2 { lo1 } else { lo2 }
+            let a_hi = if lo1 <= lo2 { hi1 } else { hi2 }
+            let b_lo = if lo1 <= lo2 { lo2 } else { lo1 }
+            let b_hi = if lo1 <= lo2 { hi2 } else { hi1 }
+            if intervals_touch_or_overlap(a_lo, a_hi, b_lo) {
+                let top = if a_hi >= b_hi { a_hi } else { b_hi }
+                Val.Interval(a_lo, top)
+            } else {
+                let n1 = interval_len(a_lo, a_hi)
+                let n2 = interval_len(b_lo, b_hi)
+                let out: Vec<Val> = Vec.with_capacity(n1 + n2)
+                for k in 0..n1 {
+                    out.push(Val.Int(interval_elem(a_lo, k)))
+                }
+                for k in 0..n2 {
+                    out.push(Val.Int(interval_elem(b_lo, k)))
+                }
+                Val.Set(move out)
+            }
+        },
+        _ => Val.Set([]),
+    }
+}
+
+priv fn inter_set_interval(elems: [Val], lo: i64, hi: i64) -> Val {
+    if lo > hi || elems.is_empty() {
+        return Val.Set([])
+    }
+    let out: Vec<Val> = []
+    for e in elems {
+        if e is .Int(v) && v >= lo && v <= hi {
+            out.push(Val.Int(v))
+        }
+    }
+    Val.Set(move out)
+}
+
+/// O(n+m) sorted set intersection (O(1) for two intervals).
+pub fn val_set_inter(a: Val, b: Val) -> Val {
+    match (a, b) {
+        (.Set(ae), .Set(be)) => {
+            let out: Vec<Val> = []
+            let i: u64 = 0
+            let j: u64 = 0
+            while i < ae.len() && j < be.len() {
+                match cmp_val(ae[i], be[j]) {
+                    .Less => { i += 1 },
+                    .Greater => { j += 1 },
+                    .Equal => {
+                        out.push(ae[i].clone())
+                        i += 1
+                        j += 1
+                    },
+                }
+            }
+            Val.Set(move out)
+        },
+        (.Set(ae), .Interval(lo, hi)) => inter_set_interval(ae, lo, hi),
+        (.Interval(lo, hi), .Set(be)) => inter_set_interval(be, lo, hi),
+        (.Interval(lo1, hi1), .Interval(lo2, hi2)) => {
+            if lo1 > hi1 || lo2 > hi2 {
+                return Val.Set([])
+            }
+            let lo = if lo1 >= lo2 { lo1 } else { lo2 }
+            let hi = if hi1 <= hi2 { hi1 } else { hi2 }
+            if lo > hi {
+                Val.Set([])
+            } else {
+                Val.Interval(lo, hi)
+            }
+        },
+        _ => Val.Set([]),
+    }
+}
+
+/// O(n+m) sorted set difference `a \ b`.
+pub fn val_set_diff(a: Val, b: Val) -> Val {
+    match (a, b) {
+        (.Set(ae), .Set(be)) => {
+            let out: Vec<Val> = []
+            let i: u64 = 0
+            let j: u64 = 0
+            while i < ae.len() && j < be.len() {
+                match cmp_val(ae[i], be[j]) {
+                    .Less => {
+                        out.push(ae[i].clone())
+                        i += 1
+                    },
+                    .Greater => { j += 1 },
+                    .Equal => {
+                        i += 1
+                        j += 1
+                    },
+                }
+            }
+            while i < ae.len() {
+                out.push(ae[i].clone())
+                i += 1
+            }
+            Val.Set(move out)
+        },
+        (.Set(ae), .Interval(lo, hi)) => {
+            if lo > hi {
+                return Val.Set(ae.clone())
+            }
+            let out: Vec<Val> = []
+            for e in ae {
+                if !(e is .Int(v) && v >= lo && v <= hi) {
+                    out.push(e.clone())
+                }
+            }
+            Val.Set(move out)
+        },
+        (.Interval(lo, hi), .Set(be)) => {
+            let an = interval_len(lo, hi)
+            if an == 0 {
+                return Val.Set([])
+            }
+            if be.is_empty() {
+                return Val.Interval(lo, hi)
+            }
+            let out: Vec<Val> = []
+            let k: u64 = 0
+            let j: u64 = 0
+            while k < an && j < be.len() {
+                let cur = interval_elem(lo, k)
+                match cmp_val_to_int(be[j], cur) {
+                    .Less => { j += 1 },
+                    .Greater => {
+                        out.push(Val.Int(cur))
+                        k += 1
+                    },
+                    .Equal => {
+                        k += 1
+                        j += 1
+                    },
+                }
+            }
+            while k < an {
+                out.push(Val.Int(interval_elem(lo, k)))
+                k += 1
+            }
+            Val.Set(move out)
+        },
+        (.Interval(lo1, hi1), .Interval(lo2, hi2)) => {
+            if lo1 > hi1 {
+                return Val.Set([])
+            }
+            if lo2 > hi2 || hi2 < lo1 || lo2 > hi1 {
+                return Val.Interval(lo1, hi1)
+            }
+            if lo2 <= lo1 && hi2 >= hi1 {
+                return Val.Set([])
+            }
+            if lo2 <= lo1 {
+                return Val.Interval(hi2 + 1, hi1)
+            }
+            if hi2 >= hi1 {
+                return Val.Interval(lo1, lo2 - 1)
+            }
+            let n_left = interval_len(lo1, lo2 - 1)
+            let n_right = interval_len(hi2 + 1, hi1)
+            let out: Vec<Val> = Vec.with_capacity(n_left + n_right)
+            for k in 0..n_left {
+                out.push(Val.Int(interval_elem(lo1, k)))
+            }
+            for k in 0..n_right {
+                out.push(Val.Int(interval_elem(hi2 + 1, k)))
+            }
+            Val.Set(move out)
+        },
+        _ => Val.Set([]),
+    }
+}
+
+/// O(n+m) sorted subset check `a \subseteq b`.
+pub fn val_set_subseteq(a: Val, b: Val) -> bool {
+    match (a, b) {
+        (.Set(ae), .Set(be)) => {
+            if ae.len() > be.len() {
+                return false
+            }
+            let i: u64 = 0
+            let j: u64 = 0
+            while i < ae.len() && j < be.len() {
+                match cmp_val(ae[i], be[j]) {
+                    .Less => { return false },
+                    .Greater => { j += 1 },
+                    .Equal => {
+                        i += 1
+                        j += 1
+                    },
+                }
+            }
+            i == ae.len()
+        },
+        (.Set(ae), .Interval(lo, hi)) => {
+            if ae.is_empty() {
+                return true
+            }
+            if lo > hi {
+                return false
+            }
+            for e in ae {
+                if !(e is .Int(v) && v >= lo && v <= hi) {
+                    return false
+                }
+            }
+            true
+        },
+        (.Interval(lo, hi), .Set(be)) => {
+            let an = interval_len(lo, hi)
+            if an == 0 {
+                return true
+            }
+            if an > be.len() {
+                return false
+            }
+            let .Some(start) = binary_search_val(be, Val.Int(lo)) else {
+                return false
+            }
+            if start + an > be.len() {
+                return false
+            }
+            for k in 1..an {
+                if !(be[start + k] is .Int(v)) || v != interval_elem(lo, k) {
+                    return false
+                }
+            }
+            true
+        },
+        (.Interval(lo1, hi1), .Interval(lo2, hi2)) => {
+            if lo1 > hi1 {
+                true
+            } else if lo2 > hi2 {
+                false
+            } else {
+                lo1 >= lo2 && hi1 <= hi2
+            }
+        },
+        _ => false,
+    }
+}
+
+priv struct KvEntry {
+    key: Val,
+    val: Val,
+    ord: u64,
+}
+
+/// Construct a canonical `Val.Func` with `keys` sorted by `cmp_val` and aligned `vals`.
+/// Fast path: if `keys` is already strictly sorted, moves both vectors with zero allocations.
+pub fn val_func_from_pairs(move keys: Vec<Val>, move vals: Vec<Val>) -> Val {
+    let n = if keys.len() <= vals.len() { keys.len() } else { vals.len() }
+    if keys.len() > n {
+        keys.truncate(n)
+    }
+    if vals.len() > n {
+        vals.truncate(n)
+    }
+    if n <= 1 {
+        return Val.Func(move keys, move vals)
+    }
+    let sorted = for i in 1..n {
+        if !(cmp_val(keys[i - 1], keys[i]) is .Less) {
+            break false
+        }
+    } else {
+        true
+    }
+    if sorted {
+        return Val.Func(move keys, move vals)
+    }
+    let entries: Vec<KvEntry> = Vec.with_capacity(n)
+    let idx: u64 = n
+    while idx > 0 {
+        idx -= 1
+        let k = keys.pop() catch { NotFound {} => break }
+        let v = vals.pop() catch { NotFound {} => break }
+        entries.push(KvEntry { key: move k, val: move v, ord: idx })
+    }
+    entries.sort_by { a, b =>
+        let c = cmp_val(a.key, b.key)
+        if !(c is .Equal) { c } else { a.ord.cmp(b.ord) }
+    }
+    let out_k: Vec<Val> = Vec.with_capacity(entries.len())
+    let out_v: Vec<Val> = Vec.with_capacity(entries.len())
+    for entry in move entries {
+        let KvEntry { key, val, ord } = move entry
+        let _ = ord
+        if !out_k.is_empty() && eq_val(out_k[out_k.len() - 1], key) {
+            let last = out_v.len() - 1
+            out_v[last] = move val
+        } else {
+            out_k.push(move key)
+            out_v.push(move val)
+        }
+    }
+    Val.Func(move out_k, move out_v)
+}
+
+/// Binary-search lookup in `Val.Func` (also supports 1-indexed lookup in `Val.Seq`).
+pub fn val_func_get(f: Val, key: Val) -> Option<Val> {
+    match f {
+        .Func(keys, vals) => {
+            if binary_search_val(keys, key) is .Some(idx) {
+                .Some(vals[idx].clone())
+            } else {
+                .None
+            }
+        },
+        .Seq(elems) => {
+            if key is .Int(i) && i >= 1 && i.to_u64() <= elems.len() {
+                .Some(elems[i.to_u64() - 1].clone())
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+}
+
+/// Copy-on-update single slot of `Val.Func` without re-sorting (also supports 1-indexed `Val.Seq`).
+pub fn val_func_except(f: Val, key: Val, move new_val: Val) -> Option<Val> {
+    match f {
+        .Func(keys, vals) => {
+            let .Some(idx) = binary_search_val(keys, key) else {
+                return .None
+            }
+            let new_keys = keys.clone()
+            let new_vals = vals.clone()
+            new_vals[idx] = move new_val
+            .Some(Val.Func(move new_keys, move new_vals))
+        },
+        .Seq(elems) => {
+            if key is .Int(i) && i >= 1 && i.to_u64() <= elems.len() {
+                let new_elems = elems.clone()
+                new_elems[i.to_u64() - 1] = move new_val
+                .Some(Val.Seq(move new_elems))
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+}
+
+/// Returns `DOMAIN f` as a canonical `Val.Set` (or `Val.Interval(1, len)` for non-empty `Val.Seq`).
+pub fn val_func_domain(f: Val) -> Val {
+    match f {
+        .Func(keys, _) => Val.Set(keys.clone()),
+        .Seq(elems) => {
+            if elems.is_empty() {
+                Val.Set([])
+            } else {
+                Val.Interval(1, elems.len().to_i64())
+            }
+        },
+        _ => Val.Set([]),
+    }
+}
+
+/// Sequence `Append(s, v)`.
+pub fn val_seq_append(s: Val, move v: Val) -> Val {
+    match s {
+        .Seq(elems) => {
+            let out: Vec<Val> = Vec.with_capacity(elems.len() + 1)
+            for e in elems {
+                out.push(e.clone())
+            }
+            out.push(move v)
+            Val.Seq(move out)
+        },
+        _ => Val.Seq([move v]),
+    }
+}
+
+/// Sequence `Head(s)` (1st element).
+pub fn val_seq_head(s: Val) -> Option<Val> {
+    match s {
+        .Seq(elems) => {
+            if elems.is_empty() {
+                .None
+            } else {
+                .Some(elems[0].clone())
+            }
+        },
+        _ => .None,
+    }
+}
+
+/// Sequence `Tail(s)` (elements 2..=Len(s)).
+pub fn val_seq_tail(s: Val) -> Option<Val> {
+    match s {
+        .Seq(elems) => {
+            if elems.is_empty() {
+                .None
+            } else {
+                .Some(Val.Seq(elems.slice(1, elems.len())))
+            }
+        },
+        _ => .None,
+    }
+}
+
+/// Sequence `Len(s)`.
+pub fn val_seq_len(s: Val) -> u64 {
+    match s {
+        .Seq(elems) => elems.len(),
+        _ => 0,
+    }
+}
+
+/// Sequence concatenation `a \o b`.
+pub fn val_seq_concat(a: Val, b: Val) -> Val {
+    match (a, b) {
+        (.Seq(ae), .Seq(be)) => {
+            let out: Vec<Val> = Vec.with_capacity(ae.len() + be.len())
+            for e in ae {
+                out.push(e.clone())
+            }
+            for e in be {
+                out.push(e.clone())
+            }
+            Val.Seq(move out)
+        },
+        _ => Val.Seq([]),
+    }
+}
+
+/// Sequence `SubSeq(s, m, n)` (1-indexed inclusive).
+pub fn val_seq_subseq(s: Val, m: i64, n: i64) -> Val {
+    match s {
+        .Seq(elems) => {
+            if m > n || n < 1 || m > elems.len().to_i64() {
+                return Val.Seq([])
+            }
+            let start: u64 = if m <= 1 { 0 } else { m.to_u64() - 1 }
+            let end_excl: u64 = if n.to_u64() > elems.len() { elems.len() } else { n.to_u64() }
+            if start >= end_excl {
+                Val.Seq([])
+            } else {
+                Val.Seq(elems.slice(start, end_excl))
+            }
+        },
+        _ => Val.Seq([]),
+    }
+}
+
+priv fn is_record_keys(keys: [Val]) -> bool {
+    if keys.is_empty() {
+        return false
+    }
+    for k in keys {
+        if !(k is .Str(s)) || s.is_empty() {
+            return false
+        }
+    }
+    true
+}
+
+priv fn push_escaped_str(mut out: str, s: str) {
+    out.push("\"")
+    let start: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' || b == '\\' || b == '\n' || b == '\t' {
+            if i > start {
+                out.push(s[start..i])
+            }
+            if b == '"' {
+                out.push("\\\"")
+            } else if b == '\\' {
+                out.push("\\\\")
+            } else if b == '\n' {
+                out.push("\\n")
+            } else {
+                out.push("\\t")
+            }
+            start = i + 1
+        }
+    }
+    if start < s.len() {
+        out.push(s[start..s.len()])
+    }
+    out.push("\"")
+}
+
+priv fn format_val_into(v: Val, interner: ModelInterner, mut out: str) {
+    match v {
+        .Bool(b) => {
+            if b {
+                out.push("TRUE")
+            } else {
+                out.push("FALSE")
+            }
+        },
+        .Int(n) => {
+            std.text.push_i64(mut out, n)
+        },
+        .Str(s) => {
+            push_escaped_str(mut out, s)
+        },
+        .ModelVal(id) => {
+            out.push(interner.name(id))
+        },
+        .Seq(elems) => {
+            out.push("<<")
+            for i in 0..elems.len() {
+                if i > 0 {
+                    out.push(", ")
+                }
+                format_val_into(elems[i], interner, mut out)
+            }
+            out.push(">>")
+        },
+        .Set(elems) => {
+            out.push("{")
+            for i in 0..elems.len() {
+                if i > 0 {
+                    out.push(", ")
+                }
+                format_val_into(elems[i], interner, mut out)
+            }
+            out.push("}")
+        },
+        .Interval(lo, hi) => {
+            let n = interval_len(lo, hi)
+            if n == 0 {
+                out.push("{}")
+            } else if n <= 64 {
+                out.push("{")
+                for k in 0..n {
+                    if k > 0 {
+                        out.push(", ")
+                    }
+                    std.text.push_i64(mut out, interval_elem(lo, k))
+                }
+                out.push("}")
+            } else {
+                std.text.push_i64(mut out, lo)
+                out.push("..")
+                std.text.push_i64(mut out, hi)
+            }
+        },
+        .Func(keys, vals) => {
+            if keys.is_empty() {
+                out.push("<<>>")
+            } else if is_record_keys(keys) {
+                out.push("[")
+                for i in 0..keys.len() {
+                    if i > 0 {
+                        out.push(", ")
+                    }
+                    if keys[i] is .Str(field) {
+                        out.push(field)
+                    }
+                    out.push(" |-> ")
+                    format_val_into(vals[i], interner, mut out)
+                }
+                out.push("]")
+            } else {
+                out.push("(")
+                for i in 0..keys.len() {
+                    if i > 0 {
+                        out.push(" @@ ")
+                    }
+                    format_val_into(keys[i], interner, mut out)
+                    out.push(" :> ")
+                    format_val_into(vals[i], interner, mut out)
+                }
+                out.push(")")
+            }
+        },
+    }
+}
+
+/// Formats `v` in TLC notation (`<<1, 2>>`, `{a, b}`, `[k |-> v]`, `(0 :> "thinking" @@ ...)`).
+pub fn format_val(v: Val, interner: ModelInterner) -> str {
+    let out = ""
+    format_val_into(v, interner, mut out)
+    out
+}

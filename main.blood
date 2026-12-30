@@ -1,0 +1,326 @@
+namespace tla_blood
+
+priv struct CliArgs {
+    spec_path: str
+    cfg_path: Option<str>
+    workers: u64
+    deadlock_override: Option<bool>
+    use_packed: bool
+    show_help: bool
+}
+
+priv struct CliError {
+    msg: str
+}
+
+priv fn usage_text() -> str {
+    "Usage: tla-blood <Spec.tla> [-config <Spec.cfg>] [-workers <N>] [-deadlock | -nodeadlock] [-no-packed]\n"
+}
+
+priv fn parse_cli_args(args: [str]) -> CliArgs fails { CliError } {
+    let spec_path: Option<str> = .None
+    let cfg_path: Option<str> = .None
+    let workers: u64 = 1
+    let deadlock_override: Option<bool> = .None
+    let use_packed = true
+    let show_help = false
+
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            show_help = true
+            i += 1
+        } else if a == "-config" || a == "--config" {
+            if i + 1 >= args.len() {
+                fail CliError { msg: "missing value for -config" }
+            }
+            cfg_path = .Some(args[i + 1].clone())
+            i += 2
+        } else if a == "-workers" || a == "--workers" {
+            if i + 1 >= args.len() {
+                fail CliError { msg: "missing value for -workers" }
+            }
+            let raw = args[i + 1]
+            let parsed = std.num.parse_u64(raw) catch {
+                std.Malformed { .. } => fail CliError { msg: "invalid -workers value: $raw" },
+                std.Overflow { .. } => fail CliError { msg: "invalid -workers value: $raw" },
+            }
+            if parsed == 0 {
+                fail CliError { msg: "-workers must be >= 1" }
+            }
+            workers = parsed
+            i += 2
+        } else if a == "-deadlock" || a == "--deadlock" {
+            deadlock_override = .Some(true)
+            i += 1
+        } else if a == "-nodeadlock" || a == "--nodeadlock" {
+            deadlock_override = .Some(false)
+            i += 1
+        } else if a == "-no-packed" || a == "--no-packed" {
+            use_packed = false
+            i += 1
+        } else if a.starts_with("-") {
+            fail CliError { msg: "unknown option: $a" }
+        } else if spec_path.is_none() {
+            spec_path = .Some(a.clone())
+            i += 1
+        } else {
+            fail CliError { msg: "unexpected extra argument: $a" }
+        }
+    }
+
+    if show_help {
+        return CliArgs {
+            spec_path: "",
+            cfg_path: .None,
+            workers,
+            deadlock_override: .None,
+            use_packed,
+            show_help: true,
+        }
+    }
+
+    let .Some(spec) = spec_path else {
+        fail CliError { msg: "missing <Spec.tla> argument" }
+    }
+
+    CliArgs {
+        spec_path: move spec,
+        cfg_path: move cfg_path,
+        workers,
+        deadlock_override,
+        use_packed,
+        show_help: false,
+    }
+}
+
+priv fn derive_cfg_path(spec_path: str) -> str {
+    if spec_path.ends_with(".tla") {
+        let prefix = spec_path[0..(spec_path.len() - 4)]
+        let out = prefix.clone()
+        out.push(".cfg")
+        out
+    } else {
+        let out = spec_path.clone()
+        out.push(".cfg")
+        out
+    }
+}
+
+priv fn format_trace(
+    trace: [Vec<Val>],
+    var_names: [str],
+    interner: ModelInterner,
+) -> str {
+    let out = ""
+    let step: u64 = 0
+    while step < trace.len() {
+        let state_num = step + 1
+        if step == 0 {
+            out.push("State $state_num: <Initial predicate>\n")
+        } else {
+            out.push("State $state_num: <Action>\n")
+        }
+        let state = trace[step]
+        let v: u64 = 0
+        while v < var_names.len() && v < state.len() {
+            let formatted = format_val(state[v], interner)
+            out.push("/\\ ${var_names[v]} = $formatted\n")
+            v += 1
+        }
+        out.push("\n")
+        step += 1
+    }
+    out
+}
+
+priv fn write_stdout(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(s) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("Error: failed writing to stdout")
+        }
+    }
+}
+
+priv fn resolve_cfg_path(cli: CliArgs) -> str needs { std.sys.Fs } {
+    match cli.cfg_path {
+        .Some(p) => {
+            let exists = std.sys.Fs.exists(p) catch {
+                std.sys.IoError { .. } => false,
+            }
+            if exists || p.ends_with(".cfg") {
+                p.clone()
+            } else {
+                let with_ext = p.clone()
+                with_ext.push(".cfg")
+                let ext_exists = std.sys.Fs.exists(with_ext) catch {
+                    std.sys.IoError { .. } => false,
+                }
+                if ext_exists { with_ext } else { p.clone() }
+            }
+        }
+        .None => derive_cfg_path(cli.spec_path),
+    }
+}
+
+priv fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let cli = parse_cli_args(args) catch {
+        CliError { msg } => {
+            std.sys.Stdio.eprintln("Error: $msg")
+            std.sys.Stdio.eprintln(usage_text())
+            return 1
+        }
+    }
+
+    if cli.show_help {
+        write_stdout(usage_text())
+        return 0
+    }
+
+    let spec_src = std.sys.Fs.read_text(cli.spec_path) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("Error: failed to read spec file '${cli.spec_path}'")
+            return 1
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("Error: spec file '${cli.spec_path}' is not valid UTF-8")
+            return 1
+        }
+    }
+
+    let cfg_path = resolve_cfg_path(cli)
+    let cfg_src = std.sys.Fs.read_text(cfg_path) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("Error: failed to read config file '$cfg_path'")
+            return 1
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("Error: config file '$cfg_path' is not valid UTF-8")
+            return 1
+        }
+    }
+
+    let module = parse_module(spec_src) catch {
+        ParseError { msg, line, col } => {
+            std.sys.Stdio.eprintln("Error: parse error in ${cli.spec_path}:$line:$col: $msg")
+            return 1
+        }
+    }
+
+    let config = parse_config(cfg_src) catch {
+        ParseError { msg, line, col } => {
+            std.sys.Stdio.eprintln("Error: config parse error in $cfg_path:$line:$col: $msg")
+            return 1
+        }
+    }
+
+    let cm = compile_module(module, config) catch {
+        EvalError { msg } => {
+            std.sys.Stdio.eprintln("Error: $msg")
+            return 1
+        }
+    }
+
+    let check_deadlock = match cli.deadlock_override {
+        .Some(v) => {
+            cm.check_deadlock = v
+            v
+        }
+        .None => cm.check_deadlock,
+    }
+
+    let out = "tla-blood v0.1.0 (native Blood TLA+ model checker)\n"
+    out.push("Running breadth-first search Model-Checking with ${cli.workers} worker(s)\n")
+    write_stdout(out)
+
+    let opts = CheckOptions {
+        workers: cli.workers,
+        check_deadlock,
+        max_states: 0,
+        use_packed: cli.use_packed,
+    }
+    let res = check_model(cm, opts)
+    let elapsed_ms = res.elapsed_ns / 1_000_000
+
+    if res.ok {
+        let summary = "Model checking completed. No error has been found.\n"
+        summary.push("${res.generated} states generated, ${res.distinct} distinct states found, 0 states left on queue.\n")
+        summary.push("Finished in ${elapsed_ms}ms\n")
+        write_stdout(summary)
+        return 0
+    }
+
+    if res.violation is .Some(viol) {
+        match viol.kind {
+            .Invariant(name) => {
+                let body = "Error: Invariant $name is violated.\n"
+                body.push("Error: The behavior up to this point is:\n")
+                body.push(format_trace(viol.trace, cm.var_names, cm.interner))
+                body.push("${res.generated} states generated, ${res.distinct} distinct states found.\n")
+                body.push("Finished in ${elapsed_ms}ms\n")
+                write_stdout(body)
+                return 12
+            }
+            .Deadlock => {
+                let body = "Error: Deadlock reached.\n"
+                body.push("Error: The behavior up to this point is:\n")
+                body.push(format_trace(viol.trace, cm.var_names, cm.interner))
+                body.push("${res.generated} states generated, ${res.distinct} distinct states found.\n")
+                body.push("Finished in ${elapsed_ms}ms\n")
+                write_stdout(body)
+                return 11
+            }
+            .EvalError(msg) => {
+                std.sys.Stdio.eprintln("Error: $msg")
+                return 1
+            }
+        }
+    }
+
+    std.sys.Stdio.eprintln("Error: model checking failed without violation details")
+    1
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        run_cli(args)
+    }
+}
+
+test "cli_parse_args" {
+    let a = parse_cli_args(["benchmarks/queue/Queue.tla", "-workers", "4", "-nodeadlock"])?
+    assert a.spec_path == "benchmarks/queue/Queue.tla"
+    assert a.cfg_path.is_none()
+    assert a.workers == 4
+    assert a.deadlock_override == .Some(false)
+    assert a.use_packed
+    assert !a.show_help
+
+    let b = parse_cli_args(["Spec.tla", "-config", "Custom.cfg", "-deadlock", "-no-packed"])?
+    assert b.cfg_path == .Some("Custom.cfg")
+    assert b.workers == 1
+    assert b.deadlock_override == .Some(true)
+    assert !b.use_packed
+
+    let c = parse_cli_args(["Spec.tla", "--no-packed"])?
+    assert !c.use_packed
+}
+
+test "cli_derive_cfg_path" {
+    assert derive_cfg_path("benchmarks/queue/Queue.tla") == "benchmarks/queue/Queue.cfg"
+    assert derive_cfg_path("Foo") == "Foo.cfg"
+}
+
+test "cli_format_trace" {
+    let interner = ModelInterner.new()
+    let id_a = interner.intern("a")
+    let trace: Vec<Vec<Val>> = [
+        [Val.Int(0), Val.ModelVal(id_a)],
+        [Val.Int(1), Val.ModelVal(id_a)],
+    ]
+    let text = format_trace(trace, ["x", "item"], interner)
+    assert text.contains("State 1: <Initial predicate>\n/\\ x = 0\n/\\ item = a\n")
+    assert text.contains("State 2: <Action>\n/\\ x = 1\n/\\ item = a\n")
+}

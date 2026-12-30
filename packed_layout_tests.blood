@@ -1,0 +1,438 @@
+namespace tla_blood
+
+priv fn compile_from_files(
+    tla_path: str,
+    cfg_path: str,
+) -> CompiledModule needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, ParseError, EvalError } {
+    let tla_src = std.sys.Fs.read_text(tla_path)?
+    let cfg_src = std.sys.Fs.read_text(cfg_path)?
+    let m = parse_module(tla_src)?
+    let c = parse_config(cfg_src)?
+    compile_module(m, c)?
+}
+
+priv fn compile_from_str(
+    tla_src: str,
+    cfg_src: str,
+) -> CompiledModule fails { ParseError, EvalError } {
+    let m = parse_module(tla_src)?
+    let c = parse_config(cfg_src)?
+    compile_module(m, c)?
+}
+
+priv fn run_init_states(cm: CompiledModule) -> Vec<Vec<Val>> fails { EvalError } {
+    let scratch = EvalScratch.new(cm.num_vars)
+    let out: Vec<Vec<Val>> = []
+    eval_init(cm, mut scratch, mut out)?
+    out
+}
+
+priv fn states_equal(a: [Val], b: [Val]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if !eq_val(a[i], b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fp_packed_zero_alloc(ps: PackedState, stride: u64) -> u64 {
+    fp_packed(ps, stride)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn seq_ops_zero_alloc(mut ps: PackedState) -> u64 {
+    let ok1 = packed_seq_append_raw(mut ps, 0, 1, 7, 2)
+    let ok2 = packed_seq_append_raw(mut ps, 0, 1, 7, 0)
+    let ok3 = packed_seq_append_raw(mut ps, 0, 1, 7, 1)
+    let h = packed_seq_head_raw(ps, 0)
+    let ok4 = packed_seq_tail(mut ps, 0, 1)
+    let l = packed_seq_len(ps, 0)
+    let at1 = packed_seq_at_raw(ps, 0, 1)
+    if ok1 && ok2 && ok3 && ok4 { h * 100 + l * 10 + at1 } else { 999 }
+}
+
+test "packed_layout Queue 2 words and Init roundtrip" {
+    provide { std.sys.Host } {
+        let cm = compile_from_files(
+            "benchmarks/queue/Queue.tla",
+            "benchmarks/queue/Queue.cfg",
+        )?
+        let .Some(layout) = infer_packed_layout(cm) else {
+            assert false
+            return
+        }
+        assert layout.stride == 2
+        assert layout.vars.len() == 2
+
+        // var 0: queue -> BoundedSeq(3 elems, max_len=4, cap_len=7, word 0, 1 word)
+        if layout.vars[0] is .BoundedSeq { elem_universe, elem_kind: _, max_len, cap_len, word_idx, num_words } {
+            assert elem_universe.len() == 3
+            assert max_len == 4
+            assert cap_len == 7
+            assert word_idx == 0
+            assert num_words == 1
+        } else {
+            assert false
+        }
+
+        // var 1: received -> BoundedSeq(3 elems, max_len=5, cap_len=7, word 1, 1 word)
+        if layout.vars[1] is .BoundedSeq { elem_universe, elem_kind: _, max_len, cap_len, word_idx, num_words } {
+            assert elem_universe.len() == 3
+            assert max_len == 5
+            assert cap_len == 7
+            assert word_idx == 1
+            assert num_words == 1
+        } else {
+            assert false
+        }
+
+        // Round-trip Init states
+        let inits = run_init_states(cm)?
+        assert inits.len() == 1
+        let .Some(ps) = pack_state(layout, inits[0]) else {
+            assert false
+            return
+        }
+        let unpacked = unpack_state(layout, ps)
+        assert states_equal(inits[0], unpacked)
+        assert fp_packed_zero_alloc(ps, layout.stride) != 0
+
+        // Verify Queue + ReceivedIsShort (without INVARIANT TypeOK in cfg) also infers 2 words
+        let tla_src = std.sys.Fs.read_text("benchmarks/queue/Queue.tla")?
+        let cfg_short = """
+SPECIFICATION Spec
+CONSTANTS
+  Items = {a, b, c}
+  Capacity = 4
+CONSTRAINT ReceivedIsBounded
+INVARIANT ReceivedIsShort
+CHECK_DEADLOCK FALSE
+"""
+        let cm_short = compile_from_str(tla_src, cfg_short)?
+        let .Some(layout_short) = infer_packed_layout(cm_short) else {
+            assert false
+            return
+        }
+        assert layout_short.stride == 2
+    }
+}
+
+test "packed_layout Philosophers 3 words and Init roundtrip" {
+    provide { std.sys.Host } {
+        let cm = compile_from_files(
+            "benchmarks/philosophers/Philosophers.tla",
+            "benchmarks/philosophers/Philosophers.cfg",
+        )?
+        let .Some(layout) = infer_packed_layout(cm) else {
+            assert false
+            return
+        }
+        assert layout.stride == 3
+        assert layout.vars.len() == 3
+
+        // phase: DenseFunc(0..4 -> {"eating","hungry","thinking"})
+        if layout.vars[0] is .DenseFunc { domain, domain_kind, range, word_idx, num_words, len } {
+            assert domain.len() == 5
+            assert len == 5
+            assert word_idx == 0
+            assert num_words == 1
+            assert domain_kind is .IntRange(0, 4)
+            assert range is .Enum(vs) && vs.len() == 3
+        } else {
+            assert false
+        }
+
+        // owner: DenseFunc(0..4 -> 0..5)
+        if layout.vars[1] is .DenseFunc { domain, domain_kind, range, word_idx, num_words, len } {
+            assert domain.len() == 5
+            assert len == 5
+            assert word_idx == 1
+            assert num_words == 1
+            assert domain_kind is .IntRange(0, 4)
+            assert range is .IntRange(0, 5)
+        } else {
+            assert false
+        }
+
+        // meals: DenseFunc(0..4 -> 0..2)
+        if layout.vars[2] is .DenseFunc { domain, domain_kind, range, word_idx, num_words, len } {
+            assert domain.len() == 5
+            assert len == 5
+            assert word_idx == 2
+            assert num_words == 1
+            assert domain_kind is .IntRange(0, 4)
+            assert range is .IntRange(0, 2)
+        } else {
+            assert false
+        }
+
+        let inits = run_init_states(cm)?
+        assert inits.len() == 1
+        let .Some(ps) = pack_state(layout, inits[0]) else {
+            assert false
+            return
+        }
+        let unpacked = unpack_state(layout, ps)
+        assert states_equal(inits[0], unpacked)
+        assert fp_packed_zero_alloc(ps, layout.stride) != 0
+    }
+}
+
+test "packed_layout Commit 4 words and Init roundtrip" {
+    provide { std.sys.Host } {
+        let cm = compile_from_files(
+            "benchmarks/commit/Commit.tla",
+            "benchmarks/commit/Commit.cfg",
+        )?
+        let .Some(layout) = infer_packed_layout(cm) else {
+            assert false
+            return
+        }
+        assert layout.stride == 4
+        assert layout.vars.len() == 4
+
+        // participantState: DenseFunc(7 -> 4) in 1 word
+        if layout.vars[0] is .DenseFunc { domain, domain_kind: _, range, word_idx, num_words, len } {
+            assert domain.len() == 7
+            assert len == 7
+            assert word_idx == 0
+            assert num_words == 1
+            assert range is .Enum(vs) && vs.len() == 4
+        } else {
+            assert false
+        }
+
+        // coordinatorState: Scalar(Enum(2)) in word 1
+        if layout.vars[1] is .Scalar { kind, word_idx } {
+            assert word_idx == 1
+            assert kind is .Enum(vs) && vs.len() == 2
+        } else {
+            assert false
+        }
+
+        // prepared: BitSet(7) in word 2
+        if layout.vars[2] is .BitSet { universe, word_idx } {
+            assert universe.len() == 7
+            assert word_idx == 2
+        } else {
+            assert false
+        }
+
+        // messages: BitSet(9) in word 3
+        if layout.vars[3] is .BitSet { universe, word_idx } {
+            assert universe.len() == 9
+            assert word_idx == 3
+        } else {
+            assert false
+        }
+
+        let inits = run_init_states(cm)?
+        assert inits.len() == 1
+        let .Some(ps) = pack_state(layout, inits[0]) else {
+            assert false
+            return
+        }
+        let unpacked = unpack_state(layout, ps)
+        assert states_equal(inits[0], unpacked)
+        assert fp_packed_zero_alloc(ps, layout.stride) != 0
+    }
+}
+
+test "packed_layout Counter bounded vs unbounded" {
+    let counter_tla = r#"
+---- MODULE Counter ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x < 5 /\ x' = x + 1
+Spec == Init /\ [][Next]_x
+====
+"#
+    let cfg = """
+SPECIFICATION Spec
+CHECK_DEADLOCK FALSE
+"""
+    let cm = compile_from_str(counter_tla, cfg)?
+    let .Some(layout) = infer_packed_layout(cm) else {
+        assert false
+        return
+    }
+    assert layout.stride == 1
+    assert layout.vars[0] is .Scalar { kind: .IntRange(0, 5), word_idx: 0 }
+
+    let inits = run_init_states(cm)?
+    let .Some(ps) = pack_state(layout, inits[0]) else {
+        assert false
+        return
+    }
+    assert states_equal(inits[0], unpack_state(layout, ps))
+
+    // Unbounded counter must return .None
+    let unbounded_tla = r#"
+---- MODULE Unbounded ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x' = x + 1
+Spec == Init /\ [][Next]_x
+====
+"#
+    let cm_unb = compile_from_str(unbounded_tla, cfg)?
+    assert infer_packed_layout(cm_unb) is .None
+
+    // TypeOK-constrained spec keeps TypeOK domain (0..3) and does not widen to Next's x < 5
+    let typeok_viol_tla = r#"
+---- MODULE TypeOKViol ----
+EXTENDS Naturals
+VARIABLE x
+TypeOK == x \in 0..3
+Init == x = 0
+Next == x < 5 /\ x' = x + 1
+Spec == Init /\ [][Next]_x
+====
+"#
+    let cfg_typeok = """
+SPECIFICATION Spec
+INVARIANT TypeOK
+CHECK_DEADLOCK FALSE
+"""
+    let cm_tv = compile_from_str(typeok_viol_tla, cfg_typeok)?
+    let .Some(layout_tv) = infer_packed_layout(cm_tv) else {
+        assert false
+        return
+    }
+    assert layout_tv.vars[0] is .Scalar { kind: .IntRange(0, 3), word_idx: 0 }
+    assert !scalar_kind_in_bounds(ScalarKind.IntRange(0, 3), 4)
+}
+
+test "packed BoundedSeq 1-word and multi-word ops and zero alloc" {
+    let ps = PackedState.zero()
+    let code = seq_ops_zero_alloc(mut ps)
+    // appended [2, 0, 1], head=2, tail -> [0, 1], len=2, at(1)=1 => 200 + 20 + 1 = 221
+    assert code == 221
+    assert packed_seq_len(ps, 0) == 2
+    assert packed_seq_head_raw(ps, 0) == 0
+    assert packed_seq_at_raw(ps, 0, 0) == 0
+    assert packed_seq_at_raw(ps, 0, 1) == 1
+    // Tail twice -> empty, canonical word == 0
+    assert packed_seq_tail(mut ps, 0, 1)
+    assert packed_seq_len(ps, 0) == 1
+    assert packed_seq_head_raw(ps, 0) == 1
+    assert packed_seq_tail(mut ps, 0, 1)
+    assert packed_seq_len(ps, 0) == 0
+    assert ps.words[0] == 0
+    // Tail on empty returns false
+    assert !packed_seq_tail(mut ps, 0, 1)
+
+    // Capacity overflow at cap_len=7 (6th element succeeds for Queue constraint headroom, 7th succeeds, 8th fails)
+    for k in 0..7 {
+        assert packed_seq_append_raw(mut ps, 0, 1, 7, k)
+    }
+    assert packed_seq_len(ps, 0) == 7
+    assert !packed_seq_append_raw(mut ps, 0, 1, 7, 1)
+    packed_seq_clear(mut ps, 0, 1)
+    assert ps.words[0] == 0
+
+    // Multi-word sequence (num_words = 2, cap_len = 15)
+    let ps2 = PackedState.zero()
+    for k in 0..10 {
+        assert packed_seq_append_raw(mut ps2, 0, 2, 15, k + 10)
+    }
+    assert packed_seq_len(ps2, 0) == 10
+    assert packed_seq_head_raw(ps2, 0) == 10
+    assert packed_seq_at_raw(ps2, 0, 9) == 19
+    assert packed_seq_tail(mut ps2, 0, 2)
+    assert packed_seq_len(ps2, 0) == 9
+    assert packed_seq_head_raw(ps2, 0) == 11
+    assert packed_seq_at_raw(ps2, 0, 8) == 19
+    for _k in 0..9 {
+        assert packed_seq_tail(mut ps2, 0, 2)
+    }
+    assert ps2.words[0] == 0 && ps2.words[1] == 0
+
+    // IntRange element encode/decode
+    let ek = ScalarKind.IntRange(-2, 2)
+    assert packed_seq_encode_elem(ek, -2) is .Some(0)
+    assert packed_seq_encode_elem(ek, 2) is .Some(4)
+    assert packed_seq_encode_elem(ek, 3) is .None
+    assert packed_seq_decode_elem(ek, 0) == -2
+    assert packed_seq_decode_elem(ek, 4) == 2
+}
+
+test "packed DenseFunc and BitSet ops" {
+    let ps = PackedState.zero()
+    let rng = ScalarKind.IntRange(-10, 10)
+    for k in 0..10 {
+        assert packed_func_set(mut ps, 0, k, rng, k.to_i64() - 5)
+    }
+    for k in 0..10 {
+        assert packed_func_get(ps, 0, k, rng) == k.to_i64() - 5
+    }
+    // Out-of-range write returns false
+    assert !packed_func_set(mut ps, 0, 0, rng, 11)
+    assert !packed_func_set(mut ps, 0, 0, rng, -11)
+
+    // BitSet ops in word 2
+    assert !packed_bitset_has(ps, 2, 0)
+    assert !packed_bitset_has(ps, 2, 6)
+    packed_bitset_insert(mut ps, 2, 0)
+    packed_bitset_insert(mut ps, 2, 6)
+    assert packed_bitset_has(ps, 2, 0)
+    assert packed_bitset_has(ps, 2, 6)
+    assert !packed_bitset_has(ps, 2, 3)
+    packed_bitset_remove(mut ps, 2, 0)
+    assert !packed_bitset_has(ps, 2, 0)
+    assert packed_bitset_has(ps, 2, 6)
+    assert packed_bitset_full_mask(0) == 0
+    assert packed_bitset_full_mask(7) == 0x7f
+    assert packed_bitset_full_mask(64) == 0xffffffffffffffff
+}
+
+test "lookup_val_index and eval_const_set" {
+    let univ: Vec<Val> = [Val.Int(1), Val.Int(5), Val.Str("a"), Val.Str("z")]
+    assert lookup_val_index(univ, Val.Int(1)) is .Some(0)
+    assert lookup_val_index(univ, Val.Int(5)) is .Some(1)
+    assert lookup_val_index(univ, Val.Str("a")) is .Some(2)
+    assert lookup_val_index(univ, Val.Str("z")) is .Some(3)
+    assert lookup_val_index(univ, Val.Int(3)) is .None
+
+    let fp1 = fp_packed_zero_alloc(PackedState.zero(), 1)
+    let fp2 = fp_packed_zero_alloc(PackedState.zero(), 2)
+    assert fp1 != 0
+    assert fp2 != 0
+    assert fp1 != fp2
+}
+
+test "pack_state rejects out-of-domain values and DeadlockCounter packs to 1 word" {
+    let dl_tla = r#"
+---- MODULE DeadlockCounter ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x < 2 /\ x' = x + 1
+Spec == Init /\ [][Next]_x
+====
+"#
+    let cfg = """
+SPECIFICATION Spec
+CHECK_DEADLOCK TRUE
+"""
+    let cm = compile_from_str(dl_tla, cfg)?
+    let .Some(layout) = infer_packed_layout(cm) else {
+        assert false
+        return
+    }
+    assert layout.stride == 1
+    assert layout.vars[0] is .Scalar { kind: .IntRange(0, 2), word_idx: 0 }
+    assert pack_state(layout, [Val.Int(0)]) is .Some(_)
+    assert pack_state(layout, [Val.Int(2)]) is .Some(_)
+    assert pack_state(layout, [Val.Int(3)]) is .None
+    assert pack_state(layout, [Val.Int(-1)]) is .None
+    assert pack_state(layout, [Val.Bool(true)]) is .None
+}
+

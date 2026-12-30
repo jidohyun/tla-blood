@@ -1,0 +1,1548 @@
+namespace tla_blood
+
+/// Maximum number of 64-bit words per packed state (64 bytes = 1 cache line).
+pub const MAX_PACKED_WORDS: u64 = 8
+
+priv const MAX_CONST_SET_SIZE: u64 = 1024
+priv const MAX_EVAL_DEPTH: u32 = 16
+
+/// Fixed-width, stack-allocated, cache-line-sized packed TLA+ state.
+/// Unused words (`stride..MAX_PACKED_WORDS`) and unused bits within words are always `0`.
+@derive(Copy, Eq)
+pub struct PackedState {
+    pub words: [u64; 8]
+}
+
+@inline
+pub fn PackedState.zero() -> PackedState {
+    PackedState { words: [0, 0, 0, 0, 0, 0, 0, 0] }
+}
+
+/// Scalar finite domain kind.
+///
+/// Representation in `i64` registers and `Scalar` words:
+/// - `Bool`: `0` = false, `1` = true
+/// - `Enum(vals)`: canonical index `0..(vals.len() - 1)`
+/// - `IntRange(lo, hi)`: actual integer value `n` (`lo <= n <= hi`)
+///
+/// Inside byte-packed `DenseFunc` / `BoundedSeq` slots, `IntRange(lo, hi)` is stored as
+/// the 1-byte offset `(n - lo)` (`0..=(hi - lo)`), and decoded back to `lo + byte` on read.
+pub enum ScalarKind {
+    Bool
+    Enum(Vec<Val>)
+    IntRange(i64, i64)
+}
+
+/// Per-variable packed storage layout within `PackedState.words`.
+pub enum VarLayout {
+    Scalar {
+        kind: ScalarKind
+        word_idx: u64
+    }
+    BitSet {
+        universe: Vec<Val>
+        word_idx: u64
+    }
+    DenseFunc {
+        domain: Vec<Val>
+        domain_kind: ScalarKind
+        range: ScalarKind
+        word_idx: u64
+        num_words: u64
+        len: u64
+    }
+    BoundedSeq {
+        elem_universe: Vec<Val>
+        elem_kind: ScalarKind
+        max_len: u64
+        cap_len: u64
+        word_idx: u64
+        num_words: u64
+    }
+}
+
+/// Complete fixed-width state layout for a `CompiledModule`.
+/// Invariant: `1 <= stride <= MAX_PACKED_WORDS`.
+pub struct PackedLayout {
+    pub vars: Vec<VarLayout>
+    pub stride: u64
+}
+
+// ============================================================================
+// Zero-allocation packed fingerprinting & slot primitives
+// ============================================================================
+
+/// Non-zero 64-bit fingerprint over `ps.words[0..stride]` with zero heap allocations.
+@overflow(wrap)
+@inline
+priv fn fp_packed(ps: PackedState, stride: u64) -> u64 {
+    let h = mix64(0x9e3779b97f4a7c15 ^ stride)
+    for i in 0..stride {
+        h = combine_hash(h, ps.words[i])
+    }
+    if h == 0 { 1 } else { h }
+}
+
+@overflow(wrap)
+@inline
+pub fn packed_scalar_get(ps: PackedState, word_idx: u64) -> i64 {
+    ps.words[word_idx].to_i64()
+}
+
+@overflow(wrap)
+@inline
+pub fn packed_scalar_set(mut ps: PackedState, word_idx: u64, val: i64) {
+    ps.words[word_idx] = val.to_u64()
+}
+
+@inline
+priv fn packed_bitset_has(ps: PackedState, word_idx: u64, bit: u64) -> bool {
+    ((ps.words[word_idx] >> bit) & 1) != 0
+}
+
+@inline
+pub fn packed_bitset_insert(mut ps: PackedState, word_idx: u64, bit: u64) {
+    ps.words[word_idx] = ps.words[word_idx] | (1u64 << bit)
+}
+
+@inline
+pub fn packed_bitset_remove(mut ps: PackedState, word_idx: u64, bit: u64) {
+    ps.words[word_idx] = ps.words[word_idx] & ((1u64 << bit) ^ 0xffffffffffffffff)
+}
+
+@inline
+pub fn packed_bitset_full_mask(len: u64) -> u64 {
+    if len == 0 {
+        0
+    } else if len >= 64 {
+        0xffffffffffffffff
+    } else {
+        (1u64 << len) - 1
+    }
+}
+
+/// Reads the raw stored byte (`0..=255`) at `slot` of a byte-packed `DenseFunc`.
+@overflow(wrap)
+@inline
+pub fn packed_func_get_raw(ps: PackedState, word_idx: u64, slot: u64) -> u64 {
+    let w = ps.words[word_idx + (slot >> 3)]
+    (w >> ((slot & 7) << 3)) & 0xff
+}
+
+/// Writes a raw byte (`0..=255`) into `slot` of a byte-packed `DenseFunc`.
+@overflow(wrap)
+@inline
+pub fn packed_func_set_raw(mut ps: PackedState, word_idx: u64, slot: u64, byte_val: u64) {
+    let wi = word_idx + (slot >> 3)
+    let shift = (slot & 7) << 3
+    let mask = (0xffu64 << shift) ^ 0xffffffffffffffff
+    ps.words[wi] = (ps.words[wi] & mask) | ((byte_val & 0xff) << shift)
+}
+
+/// Reads slot `slot` of a `DenseFunc` and decodes it to its register `i64` representation.
+@overflow(wrap)
+@inline
+pub fn packed_func_get(ps: PackedState, word_idx: u64, slot: u64, range: ScalarKind) -> i64 {
+    let raw = packed_func_get_raw(ps, word_idx, slot)
+    match range {
+        .IntRange(lo, _) => (lo.to_u64() + raw).to_i64(),
+        .Bool | .Enum(_) => raw.to_i64(),
+    }
+}
+
+/// Bounds-checks `val` against `range` and writes it into `slot`. Returns `false` if out of bounds.
+@overflow(wrap)
+@inline
+pub fn packed_func_set(mut ps: PackedState, word_idx: u64, slot: u64, range: ScalarKind, val: i64) -> bool {
+    match range {
+        .Bool => {
+            if val != 0 && val != 1 {
+                return false
+            }
+            packed_func_set_raw(mut ps, word_idx, slot, val.to_u64())
+            true
+        },
+        .Enum(vals) => {
+            if val < 0 || val.to_u64() >= vals.len() {
+                return false
+            }
+            packed_func_set_raw(mut ps, word_idx, slot, val.to_u64())
+            true
+        },
+        .IntRange(lo, hi) => {
+            if val < lo || val > hi {
+                return false
+            }
+            let offset = val.to_u64() - lo.to_u64()
+            packed_func_set_raw(mut ps, word_idx, slot, offset)
+            true
+        },
+    }
+}
+
+/// Length of a packed `BoundedSeq` (`w & 0xff`).
+@inline
+pub fn packed_seq_len(ps: PackedState, word_idx: u64) -> u64 {
+    ps.words[word_idx] & 0xff
+}
+
+/// Raw byte index of the first element (`Head`) of a non-empty packed `BoundedSeq`.
+@inline
+priv fn packed_seq_head_raw(ps: PackedState, word_idx: u64) -> u64 {
+    (ps.words[word_idx] >> 8) & 0xff
+}
+
+/// Raw byte index of the 0-based `idx`-th element of a packed `BoundedSeq`.
+@overflow(wrap)
+@inline
+pub fn packed_seq_at_raw(ps: PackedState, word_idx: u64, idx: u64) -> u64 {
+    let pos = idx + 1
+    (ps.words[word_idx + (pos >> 3)] >> ((pos & 7) << 3)) & 0xff
+}
+
+/// Appends a raw element byte (`0..=255`) to a packed `BoundedSeq`.
+/// Returns `false` if `len >= cap_len` (caller must deopt).
+/// Fast path (`num_words == 1`): 3 bitwise ops, canonical zeros preserved.
+@overflow(wrap)
+@inline
+pub fn packed_seq_append_raw(
+    mut ps: PackedState,
+    word_idx: u64,
+    num_words: u64,
+    cap_len: u64,
+    elem_byte: u64,
+) -> bool {
+    let w0 = ps.words[word_idx]
+    let len = w0 & 0xff
+    if len >= cap_len {
+        return false
+    }
+    if num_words == 1 {
+        ps.words[word_idx] = (w0 + 1) | ((elem_byte & 0xff) << ((len + 1) << 3))
+        return true
+    }
+    ps.words[word_idx] = w0 + 1
+    let pos = len + 1
+    let wi = word_idx + (pos >> 3)
+    let shift = (pos & 7) << 3
+    ps.words[wi] = ps.words[wi] | ((elem_byte & 0xff) << shift)
+    true
+}
+
+/// Replaces a packed `BoundedSeq` with its `Tail` (drops element 0, shifts left by 1 byte).
+/// Returns `false` if `len == 0` (caller must deopt).
+/// Fast path (`num_words == 1`): `((w >> 8) & 0xffffffffffffff00) | (len - 1)` (3 instructions).
+@overflow(wrap)
+@inline
+pub fn packed_seq_tail(mut ps: PackedState, word_idx: u64, num_words: u64) -> bool {
+    let w0 = ps.words[word_idx]
+    let len = w0 & 0xff
+    if len == 0 {
+        return false
+    }
+    if num_words == 1 {
+        ps.words[word_idx] = ((w0 >> 8) & 0xffffffffffffff00) | (len - 1)
+        return true
+    }
+    for j in 0..num_words {
+        let wi = word_idx + j
+        let next_low = if j + 1 < num_words {
+            (ps.words[wi + 1] & 0xff) << 56
+        } else {
+            0u64
+        }
+        let shifted = (ps.words[wi] >> 8) | next_low
+        if j == 0 {
+            ps.words[wi] = (shifted & 0xffffffffffffff00) | (len - 1)
+        } else {
+            ps.words[wi] = shifted
+        }
+    }
+    true
+}
+
+/// Resets a packed `BoundedSeq` to `<<>>` (canonical all-zero words).
+@inline
+pub fn packed_seq_clear(mut ps: PackedState, word_idx: u64, num_words: u64) {
+    for j in 0..num_words {
+        ps.words[word_idx + j] = 0
+    }
+}
+
+/// Decodes a raw `BoundedSeq` element byte using `elem_kind`.
+@overflow(wrap)
+@inline
+priv fn packed_seq_decode_elem(elem_kind: ScalarKind, raw: u64) -> i64 {
+    match elem_kind {
+        .IntRange(lo, _) => (lo.to_u64() + raw).to_i64(),
+        .Bool | .Enum(_) => raw.to_i64(),
+    }
+}
+
+/// Encodes a register `i64` value into a raw `BoundedSeq` element byte, checking `elem_kind` bounds.
+@overflow(wrap)
+@inline
+priv fn packed_seq_encode_elem(elem_kind: ScalarKind, val: i64) -> Option<u64> {
+    match elem_kind {
+        .Bool => {
+            if val == 0 || val == 1 { .Some(val.to_u64()) } else { .None }
+        },
+        .Enum(vals) => {
+            if val >= 0 && val.to_u64() < vals.len() { .Some(val.to_u64()) } else { .None }
+        },
+        .IntRange(lo, hi) => {
+            if val >= lo && val <= hi { .Some(val.to_u64() - lo.to_u64()) } else { .None }
+        },
+    }
+}
+
+// ============================================================================
+// ScalarKind & universe lookup helpers
+// ============================================================================
+
+/// Binary search for `v` in a `cmp_val`-sorted universe slice.
+pub fn lookup_val_index(universe: [Val], v: Val) -> Option<u64> {
+    let lo: u64 = 0
+    let hi: u64 = universe.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        match cmp_val(universe[mid], v) {
+            .Less => { lo = mid + 1 },
+            .Greater => { hi = mid },
+            .Equal => { return .Some(mid) },
+        }
+    }
+    .None
+}
+
+/// Checks whether a register `i64` value lies within `kind`'s domain.
+priv fn scalar_kind_in_bounds(kind: ScalarKind, val: i64) -> bool {
+    match kind {
+        .Bool => val == 0 || val == 1,
+        .Enum(vals) => val >= 0 && val.to_u64() < vals.len(),
+        .IntRange(lo, hi) => val >= lo && val <= hi,
+    }
+}
+
+/// Encodes a runtime `Val` into its register `i64` representation under `kind`.
+pub fn scalar_kind_encode(kind: ScalarKind, v: Val) -> Option<i64> {
+    match kind {
+        .Bool => {
+            if v is .Bool(b) {
+                .Some(if b { 1 } else { 0 })
+            } else {
+                .None
+            }
+        },
+        .Enum(vals) => {
+            if lookup_val_index(vals, v) is .Some(idx) {
+                .Some(idx.to_i64())
+            } else {
+                .None
+            }
+        },
+        .IntRange(lo, hi) => {
+            if v is .Int(n) && n >= lo && n <= hi {
+                .Some(n)
+            } else {
+                .None
+            }
+        },
+    }
+}
+
+/// Decodes a register `i64` value back into its canonical `Val` under `kind`.
+pub fn scalar_kind_decode(kind: ScalarKind, raw: i64) -> Val {
+    match kind {
+        .Bool => Val.Bool(raw != 0),
+        .Enum(vals) => {
+            let idx = raw.to_u64()
+            if idx < vals.len() {
+                clone_val(vals[idx])
+            } else {
+                Val.Bool(false)
+            }
+        },
+        .IntRange(_, _) => Val.Int(raw),
+    }
+}
+
+priv fn scalar_kind_fits_u8(kind: ScalarKind) -> bool {
+    match kind {
+        .Bool => true,
+        .Enum(vals) => !vals.is_empty() && vals.len() <= 255,
+        .IntRange(lo, hi) => lo <= hi && interval_len(lo, hi) <= 255,
+    }
+}
+
+priv fn scalar_kind_from_vals(move elems: Vec<Val>) -> Option<ScalarKind> {
+    let n = elems.len()
+    if n == 0 {
+        return .None
+    }
+    if n == 2 && elems[0] is .Bool(false) && elems[1] is .Bool(true) {
+        return .Some(.Bool)
+    }
+    if elems[0] is .Int(first) {
+        let contiguous = for i in 1..n {
+            let .Int(cur) = elems[i] else {
+                break false
+            }
+            if cur != interval_elem(first, i) {
+                break false
+            }
+        } else {
+            true
+        }
+        if contiguous {
+            let last = interval_elem(first, n - 1)
+            return .Some(.IntRange(first, last))
+        }
+    }
+    .Some(.Enum(move elems))
+}
+
+// ============================================================================
+// Constant evaluation for static domain inference
+// ============================================================================
+
+priv fn tla_div_const(a: i64, b: i64) -> Option<i64> {
+    if b == 0 {
+        return .None
+    }
+    let q = a / b
+    let r = a % b
+    if r != 0 && ((r < 0) != (b < 0)) {
+        .Some(q - 1)
+    } else {
+        .Some(q)
+    }
+}
+
+priv fn tla_mod_const(a: i64, b: i64) -> Option<i64> {
+    if b <= 0 {
+        return .None
+    }
+    let r = a % b
+    if r < 0 { .Some(r + b) } else { .Some(r) }
+}
+
+priv fn eval_const_val_rec(cm: CompiledModule, expr_id: u32, depth: u32) -> Option<Val> {
+    if depth > MAX_EVAL_DEPTH {
+        return .None
+    }
+    let idx = expr_id.to_u64()
+    if idx >= cm.exprs.len() {
+        return .None
+    }
+    match cm.exprs[idx] {
+        .Lit(v) => .Some(clone_val(v)),
+        .BuiltinSet(bs) => {
+            if bs == .Boolean {
+                .Some(Val.Set([Val.Bool(false), Val.Bool(true)]))
+            } else {
+                .None
+            }
+        },
+        .CallOp(op_id, args) => {
+            if !args.is_empty() {
+                return .None
+            }
+            let oi = op_id.to_u64()
+            if oi >= cm.ops.len() || cm.ops[oi].param_count != 0 {
+                return .None
+            }
+            eval_const_val_rec(cm, cm.ops[oi].body, depth + 1)
+        },
+        .Unary(op, inner) => {
+            let .Some(v) = eval_const_val_rec(cm, inner, depth + 1) else {
+                return .None
+            }
+            match op {
+                .Neg => {
+                    if v is .Int(n) { .Some(Val.Int(-n)) } else { .None }
+                },
+                .Not => {
+                    if v is .Bool(b) { .Some(Val.Bool(!b)) } else { .None }
+                },
+                .Domain => .Some(val_func_domain(v)),
+                .Union => {
+                    let elems = val_set_elems(v)
+                    let acc = Val.Set([])
+                    for sub in elems {
+                        acc = val_set_union(acc, sub)
+                    }
+                    .Some(move acc)
+                },
+                _ => .None,
+            }
+        },
+        .Bin(op, lhs_id, rhs_id) => {
+            let .Some(lv) = eval_const_val_rec(cm, lhs_id, depth + 1) else {
+                return .None
+            }
+            let .Some(rv) = eval_const_val_rec(cm, rhs_id, depth + 1) else {
+                return .None
+            }
+            match op {
+                .Add => {
+                    if lv is .Int(a) && rv is .Int(b) { .Some(Val.Int(a + b)) } else { .None }
+                },
+                .Sub => {
+                    if lv is .Int(a) && rv is .Int(b) { .Some(Val.Int(a - b)) } else { .None }
+                },
+                .Mul => {
+                    if lv is .Int(a) && rv is .Int(b) { .Some(Val.Int(a * b)) } else { .None }
+                },
+                .Div => {
+                    if lv is .Int(a) && rv is .Int(b) {
+                        if tla_div_const(a, b) is .Some(q) { .Some(Val.Int(q)) } else { .None }
+                    } else {
+                        .None
+                    }
+                },
+                .Mod => {
+                    if lv is .Int(a) && rv is .Int(b) {
+                        if tla_mod_const(a, b) is .Some(m) { .Some(Val.Int(m)) } else { .None }
+                    } else {
+                        .None
+                    }
+                },
+                .DotDot => {
+                    if lv is .Int(a) && rv is .Int(b) { .Some(Val.Interval(a, b)) } else { .None }
+                },
+                .Cup => .Some(val_set_union(lv, rv)),
+                .Cap => .Some(val_set_inter(lv, rv)),
+                .SetMinus => .Some(val_set_diff(lv, rv)),
+                .Eq => .Some(Val.Bool(eq_val(lv, rv))),
+                .Neq => .Some(Val.Bool(!eq_val(lv, rv))),
+                .Lt => {
+                    if lv is .Int(a) && rv is .Int(b) { .Some(Val.Bool(a < b)) } else { .None }
+                },
+                .Le => {
+                    if lv is .Int(a) && rv is .Int(b) { .Some(Val.Bool(a <= b)) } else { .None }
+                },
+                .Gt => {
+                    if lv is .Int(a) && rv is .Int(b) { .Some(Val.Bool(a > b)) } else { .None }
+                },
+                .Ge => {
+                    if lv is .Int(a) && rv is .Int(b) { .Some(Val.Bool(a >= b)) } else { .None }
+                },
+                _ => .None,
+            }
+        },
+        .SetEnum(ids) => {
+            let elems: Vec<Val> = Vec.with_capacity(ids.len())
+            for id in ids {
+                let .Some(v) = eval_const_val_rec(cm, id, depth + 1) else {
+                    return .None
+                }
+                elems.push(move v)
+            }
+            .Some(val_set_from_vec(move elems))
+        },
+        .Tuple(ids) => {
+            let elems: Vec<Val> = Vec.with_capacity(ids.len())
+            for id in ids {
+                let .Some(v) = eval_const_val_rec(cm, id, depth + 1) else {
+                    return .None
+                }
+                elems.push(move v)
+            }
+            .Some(Val.Seq(move elems))
+        },
+        .Record(fields) => {
+            let keys: Vec<Val> = Vec.with_capacity(fields.len())
+            let vals: Vec<Val> = Vec.with_capacity(fields.len())
+            for f in fields {
+                let .Some(v) = eval_const_val_rec(cm, f.expr, depth + 1) else {
+                    return .None
+                }
+                keys.push(Val.Str(f.name.clone()))
+                vals.push(move v)
+            }
+            .Some(val_func_from_pairs(move keys, move vals))
+        },
+        .RecordSet(fields) => {
+            let .Some(elems) = eval_record_set_elems(cm, fields, depth + 1) else {
+                return .None
+            }
+            .Some(Val.Set(move elems))
+        },
+        .CallBuiltin(bop, args) => {
+            if bop == .Cardinality && args.len() == 1 {
+                let .Some(v) = eval_const_val_rec(cm, args[0], depth + 1) else {
+                    return .None
+                }
+                if v is .Set(_) || v is .Interval(_, _) {
+                    return .Some(Val.Int(val_set_len(v).to_i64()))
+                }
+                return .None
+            }
+            if bop == .Len && args.len() == 1 {
+                let .Some(v) = eval_const_val_rec(cm, args[0], depth + 1) else {
+                    return .None
+                }
+                if v is .Seq(xs) {
+                    return .Some(Val.Int(xs.len().to_i64()))
+                }
+                return .None
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn eval_record_set_elems(
+    cm: CompiledModule,
+    fields: [CRecField],
+    depth: u32,
+) -> Option<Vec<Val>> {
+    let field_names: Vec<Val> = Vec.with_capacity(fields.len())
+    let field_domains: Vec<Vec<Val>> = Vec.with_capacity(fields.len())
+    let total: u64 = 1
+    for f in fields {
+        let .Some(dom) = eval_const_set_rec(cm, f.expr, depth + 1) else {
+            return .None
+        }
+        let dlen = dom.len()
+        if dlen == 0 {
+            return .Some([])
+        }
+        if total > MAX_CONST_SET_SIZE / dlen {
+            return .None
+        }
+        total = total * dlen
+        field_names.push(Val.Str(f.name.clone()))
+        field_domains.push(move dom)
+    }
+    let nf = fields.len()
+    let raw_recs: Vec<Val> = Vec.with_capacity(total)
+    for combo in 0..total {
+        let keys: Vec<Val> = Vec.with_capacity(nf)
+        let vals: Vec<Val> = Vec.with_capacity(nf)
+        let rem = combo
+        for fi in 0..nf {
+            let dlen = field_domains[fi].len()
+            let pick = rem % dlen
+            rem = rem / dlen
+            keys.push(clone_val(field_names[fi]))
+            vals.push(clone_val(field_domains[fi][pick]))
+        }
+        raw_recs.push(val_func_from_pairs(move keys, move vals))
+    }
+    let canon = val_set_from_vec(move raw_recs)
+    .Some(val_set_elems(canon))
+}
+
+priv fn eval_const_set_rec(cm: CompiledModule, expr_id: u32, depth: u32) -> Option<Vec<Val>> {
+    if depth > MAX_EVAL_DEPTH {
+        return .None
+    }
+    let idx = expr_id.to_u64()
+    if idx >= cm.exprs.len() {
+        return .None
+    }
+    match cm.exprs[idx] {
+        .CallOp(op_id, args) => {
+            if !args.is_empty() {
+                return .None
+            }
+            let oi = op_id.to_u64()
+            if oi >= cm.ops.len() || cm.ops[oi].param_count != 0 {
+                return .None
+            }
+            eval_const_set_rec(cm, cm.ops[oi].body, depth + 1)
+        },
+        .RecordSet(fields) => eval_record_set_elems(cm, fields, depth + 1),
+        .Bin(.Cup, a, b) => {
+            let .Some(sa) = eval_const_set_rec(cm, a, depth + 1) else {
+                return .None
+            }
+            let .Some(sb) = eval_const_set_rec(cm, b, depth + 1) else {
+                return .None
+            }
+            let u = val_set_union(Val.Set(move sa), Val.Set(move sb))
+            if val_set_len(u) > MAX_CONST_SET_SIZE {
+                return .None
+            }
+            .Some(val_set_elems(u))
+        },
+        .Bin(.Cap, a, b) => {
+            let .Some(sa) = eval_const_set_rec(cm, a, depth + 1) else {
+                return .None
+            }
+            let .Some(sb) = eval_const_set_rec(cm, b, depth + 1) else {
+                return .None
+            }
+            let inter = val_set_inter(Val.Set(move sa), Val.Set(move sb))
+            .Some(val_set_elems(inter))
+        },
+        .Bin(.SetMinus, a, b) => {
+            let .Some(sa) = eval_const_set_rec(cm, a, depth + 1) else {
+                return .None
+            }
+            let .Some(sb) = eval_const_set_rec(cm, b, depth + 1) else {
+                return .None
+            }
+            let diff = val_set_diff(Val.Set(move sa), Val.Set(move sb))
+            .Some(val_set_elems(diff))
+        },
+        _ => {
+            let .Some(v) = eval_const_val_rec(cm, expr_id, depth) else {
+                return .None
+            }
+            match v {
+                .Set(elems) => {
+                    if elems.len() > MAX_CONST_SET_SIZE {
+                        .None
+                    } else {
+                        .Some(move elems)
+                    }
+                },
+                .Interval(lo, hi) => {
+                    let n = interval_len(lo, hi)
+                    if n > MAX_CONST_SET_SIZE {
+                        .None
+                    } else {
+                        .Some(val_set_elems(Val.Interval(lo, hi)))
+                    }
+                },
+                _ => .None,
+            }
+        },
+    }
+}
+
+/// Evaluates a constant TLA+ expression to a `Val` (no state variables or locals).
+pub fn eval_const_val(cm: CompiledModule, expr_id: u32) -> Option<Val> {
+    eval_const_val_rec(cm, expr_id, 0)
+}
+
+/// Evaluates a constant finite TLA+ set expression (including `RecordSet`, `\cup`, `BOOLEAN`,
+/// `Interval`, `SetEnum`, and 0-arg `CallOp`) to a canonical `cmp_val`-sorted `Vec<Val>`.
+pub fn eval_const_set(cm: CompiledModule, expr_id: u32) -> Option<Vec<Val>> {
+    eval_const_set_rec(cm, expr_id, 0)
+}
+
+priv fn eval_const_int(cm: CompiledModule, expr_id: u32) -> Option<i64> {
+    if eval_const_val_rec(cm, expr_id, 0) is .Some(.Int(n)) {
+        .Some(n)
+    } else {
+        .None
+    }
+}
+
+priv fn infer_scalar_kind_expr(cm: CompiledModule, expr_id: u32, depth: u32) -> Option<ScalarKind> {
+    if depth > MAX_EVAL_DEPTH {
+        return .None
+    }
+    let idx = expr_id.to_u64()
+    if idx >= cm.exprs.len() {
+        return .None
+    }
+    match cm.exprs[idx] {
+        .BuiltinSet(bs) => {
+            if bs == .Boolean { .Some(.Bool) } else { .None }
+        },
+        .Lit(.Interval(lo, hi)) => {
+            if lo <= hi { .Some(.IntRange(lo, hi)) } else { .None }
+        },
+        .Bin(.DotDot, a, b) => {
+            if eval_const_int(cm, a) is .Some(lo) && eval_const_int(cm, b) is .Some(hi) {
+                if lo <= hi { return .Some(.IntRange(lo, hi)) }
+            }
+            .None
+        },
+        .CallOp(op_id, args) => {
+            if args.is_empty() && op_id.to_u64() < cm.ops.len() && cm.ops[op_id.to_u64()].param_count == 0 {
+                return infer_scalar_kind_expr(cm, cm.ops[op_id.to_u64()].body, depth + 1)
+            }
+            .None
+        },
+        _ => {
+            let .Some(elems) = eval_const_set_rec(cm, expr_id, depth) else {
+                return .None
+            }
+            scalar_kind_from_vals(move elems)
+        },
+    }
+}
+
+// ============================================================================
+// Static domain inference (`infer_packed_layout`)
+// ============================================================================
+
+priv enum VarHintKind {
+    None
+    Scalar(ScalarKind)
+    BitSet(Vec<Val>)
+    DenseFunc(Vec<Val>, ScalarKind, ScalarKind)
+    Seq(Vec<Val>, ScalarKind)
+}
+
+priv struct VarHint {
+    kind: VarHintKind
+    seq_max_len: Option<u64>
+    // Fallback scalar-int inference data (used ONLY if explicit domain is absent)
+    init_has_int: bool
+    init_int_lo: i64
+    init_int_hi: i64
+    init_has_bool: bool
+    has_inc: bool
+    max_inc: i64
+    has_dec: bool
+    max_dec: i64
+    has_const_int: bool
+    const_int_lo: i64
+    const_int_hi: i64
+    has_unknown_assign: bool
+    guard_hi: Option<i64>
+    guard_lo: Option<i64>
+}
+
+priv fn VarHint.empty() -> VarHint {
+    VarHint {
+        kind: .None,
+        seq_max_len: .None,
+        init_has_int: false,
+        init_int_lo: 0,
+        init_int_hi: 0,
+        init_has_bool: false,
+        has_inc: false,
+        max_inc: 0,
+        has_dec: false,
+        max_dec: 0,
+        has_const_int: false,
+        const_int_lo: 0,
+        const_int_hi: 0,
+        has_unknown_assign: false,
+        guard_hi: .None,
+        guard_lo: .None,
+    }
+}
+
+priv fn VarHint.record_seq_bound(mut h: VarHint, bound: u64) {
+    match h.seq_max_len {
+        .None => { h.seq_max_len = .Some(bound) },
+        .Some(prev) => {
+            if bound > prev {
+                h.seq_max_len = .Some(bound)
+            }
+        },
+    }
+}
+
+priv fn VarHint.record_init_int(mut h: VarHint, lo: i64, hi: i64) {
+    if !h.init_has_int {
+        h.init_has_int = true
+        h.init_int_lo = lo
+        h.init_int_hi = hi
+    } else {
+        if lo < h.init_int_lo { h.init_int_lo = lo }
+        if hi > h.init_int_hi { h.init_int_hi = hi }
+    }
+}
+
+priv fn VarHint.record_const_int(mut h: VarHint, v: i64) {
+    if !h.has_const_int {
+        h.has_const_int = true
+        h.const_int_lo = v
+        h.const_int_hi = v
+    } else {
+        if v < h.const_int_lo { h.const_int_lo = v }
+        if v > h.const_int_hi { h.const_int_hi = v }
+    }
+}
+
+priv fn VarHint.record_guard_hi(mut h: VarHint, hi: i64) {
+    match h.guard_hi {
+        .None => { h.guard_hi = .Some(hi) },
+        .Some(prev) => {
+            if hi > prev { h.guard_hi = .Some(hi) }
+        },
+    }
+}
+
+priv fn VarHint.record_guard_lo(mut h: VarHint, lo: i64) {
+    match h.guard_lo {
+        .None => { h.guard_lo = .Some(lo) },
+        .Some(prev) => {
+            if lo < prev { h.guard_lo = .Some(lo) }
+        },
+    }
+}
+
+priv fn unwrap_zero_arg_op(cm: CompiledModule, expr_id: u32, depth: u32) -> u32 {
+    if depth > MAX_EVAL_DEPTH {
+        return expr_id
+    }
+    let idx = expr_id.to_u64()
+    if idx < cm.exprs.len() {
+        if cm.exprs[idx] is .CallOp(op_id, args) {
+            if args.is_empty() && op_id.to_u64() < cm.ops.len() && cm.ops[op_id.to_u64()].param_count == 0 {
+                return unwrap_zero_arg_op(cm, cm.ops[op_id.to_u64()].body, depth + 1)
+            }
+        }
+    }
+    expr_id
+}
+
+priv fn match_len_of_var(cm: CompiledModule, expr_id: u32) -> Option<u32> {
+    let idx = expr_id.to_u64()
+    if idx < cm.exprs.len() {
+        if cm.exprs[idx] is .CallBuiltin(bop, args) {
+            if bop == .Len && args.len() == 1 {
+                if cm.exprs[args[0].to_u64()] is .Var(v) {
+                    return .Some(v)
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn try_apply_membership_hint(
+    cm: CompiledModule,
+    var_idx: u64,
+    rhs_id: u32,
+    mut hints: Vec<VarHint>,
+) {
+    if var_idx >= hints.len() {
+        return
+    }
+    if !(hints[var_idx].kind is .None) {
+        return
+    }
+    let resolved = unwrap_zero_arg_op(cm, rhs_id, 0)
+    match cm.exprs[resolved.to_u64()] {
+        .SeqSet(elem_expr) => {
+            if eval_const_set(cm, elem_expr) is .Some(elems) {
+                if !elems.is_empty() && elems.len() <= 255 {
+                    if scalar_kind_from_vals(elems.clone()) is .Some(ek) {
+                        hints[var_idx].kind = .Seq(move elems, move ek)
+                    }
+                }
+            }
+        },
+        .FuncSet(dom_expr, rng_expr) => {
+            if eval_const_set(cm, dom_expr) is .Some(dom_vals) {
+                if !dom_vals.is_empty() && dom_vals.len() <= 64 {
+                    if scalar_kind_from_vals(dom_vals.clone()) is .Some(dk) {
+                        if infer_scalar_kind_expr(cm, rng_expr, 0) is .Some(rk) {
+                            if scalar_kind_fits_u8(rk) {
+                                hints[var_idx].kind = .DenseFunc(move dom_vals, move dk, move rk)
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        .Unary(op, inner) => {
+            if op == .Subset {
+                if eval_const_set(cm, inner) is .Some(univ) {
+                    if univ.len() <= 64 {
+                        hints[var_idx].kind = .BitSet(move univ)
+                    }
+                }
+            }
+        },
+        _ => {
+            if infer_scalar_kind_expr(cm, resolved, 0) is .Some(sk) {
+                hints[var_idx].kind = .Scalar(move sk)
+            }
+        },
+    }
+}
+
+priv fn collect_domain_constraints(
+    cm: CompiledModule,
+    expr_id: u32,
+    depth: u32,
+    mut hints: Vec<VarHint>,
+) {
+    if depth > MAX_EVAL_DEPTH {
+        return
+    }
+    let idx = expr_id.to_u64()
+    if idx >= cm.exprs.len() {
+        return
+    }
+    match cm.exprs[idx] {
+        .AndList(items) => {
+            for it in items {
+                collect_domain_constraints(cm, it, depth + 1, mut hints)
+            }
+        },
+        .CallOp(op_id, args) => {
+            if args.is_empty() && op_id.to_u64() < cm.ops.len() && cm.ops[op_id.to_u64()].param_count == 0 {
+                collect_domain_constraints(cm, cm.ops[op_id.to_u64()].body, depth + 1, mut hints)
+            }
+        },
+        .Bin(op, lhs, rhs) => {
+            if op == .And {
+                collect_domain_constraints(cm, lhs, depth + 1, mut hints)
+                collect_domain_constraints(cm, rhs, depth + 1, mut hints)
+                return
+            }
+            if op == .In {
+                if cm.exprs[lhs.to_u64()] is .Var(v) {
+                    try_apply_membership_hint(cm, v.to_u64(), rhs, mut hints)
+                }
+                return
+            }
+            if op == .Subseteq {
+                if cm.exprs[lhs.to_u64()] is .Var(v) {
+                    let vi = v.to_u64()
+                    if vi < hints.len() && hints[vi].kind is .None {
+                        if eval_const_set(cm, rhs) is .Some(univ) {
+                            if univ.len() <= 64 {
+                                hints[vi].kind = .BitSet(move univ)
+                            }
+                        }
+                    }
+                }
+                return
+            }
+            // Sequence length bounds: Len(v) <= K, Len(v) < K, K >= Len(v), K > Len(v)
+            if op == .Le || op == .Lt {
+                if match_len_of_var(cm, lhs) is .Some(v) {
+                    if eval_const_int(cm, rhs) is .Some(k) {
+                        let bound = if op == .Le { k } else { k - 1 }
+                        if bound >= 0 && v.to_u64() < hints.len() {
+                            hints[v.to_u64()].record_seq_bound(bound.to_u64())
+                        }
+                    }
+                }
+                return
+            }
+            if op == .Ge || op == .Gt {
+                if match_len_of_var(cm, rhs) is .Some(v) {
+                    if eval_const_int(cm, lhs) is .Some(k) {
+                        let bound = if op == .Ge { k } else { k - 1 }
+                        if bound >= 0 && v.to_u64() < hints.len() {
+                            hints[v.to_u64()].record_seq_bound(bound.to_u64())
+                        }
+                    }
+                }
+                return
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn collect_init_hints(
+    cm: CompiledModule,
+    expr_id: u32,
+    depth: u32,
+    mut hints: Vec<VarHint>,
+) {
+    if depth > MAX_EVAL_DEPTH {
+        return
+    }
+    let idx = expr_id.to_u64()
+    if idx >= cm.exprs.len() {
+        return
+    }
+    match cm.exprs[idx] {
+        .AndList(items) | .OrList(items) => {
+            for it in items {
+                collect_init_hints(cm, it, depth + 1, mut hints)
+            }
+        },
+        .CallOp(op_id, args) => {
+            if args.is_empty() && op_id.to_u64() < cm.ops.len() && cm.ops[op_id.to_u64()].param_count == 0 {
+                collect_init_hints(cm, cm.ops[op_id.to_u64()].body, depth + 1, mut hints)
+            }
+        },
+        .Bin(op, lhs, rhs) => {
+            if op == .And || op == .Or {
+                collect_init_hints(cm, lhs, depth + 1, mut hints)
+                collect_init_hints(cm, rhs, depth + 1, mut hints)
+                return
+            }
+            if op == .Eq {
+                if cm.exprs[lhs.to_u64()] is .Var(v) {
+                    if eval_const_val(cm, rhs) is .Some(val) {
+                        let vi = v.to_u64()
+                        if vi < hints.len() {
+                            match val {
+                                .Int(n) => hints[vi].record_init_int(n, n),
+                                .Bool(_) => { hints[vi].init_has_bool = true },
+                                _ => {},
+                            }
+                        }
+                    }
+                } else if cm.exprs[rhs.to_u64()] is .Var(v) {
+                    if eval_const_val(cm, lhs) is .Some(val) {
+                        let vi = v.to_u64()
+                        if vi < hints.len() {
+                            match val {
+                                .Int(n) => hints[vi].record_init_int(n, n),
+                                .Bool(_) => { hints[vi].init_has_bool = true },
+                                _ => {},
+                            }
+                        }
+                    }
+                }
+                return
+            }
+            if op == .In {
+                if cm.exprs[lhs.to_u64()] is .Var(v) {
+                    let vi = v.to_u64()
+                    if vi < hints.len() {
+                        if infer_scalar_kind_expr(cm, rhs, 0) is .Some(sk) {
+                            match sk {
+                                .IntRange(lo, hi) => hints[vi].record_init_int(lo, hi),
+                                .Bool => { hints[vi].init_has_bool = true },
+                                _ => {},
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn collect_next_hints(
+    cm: CompiledModule,
+    expr_id: u32,
+    depth: u32,
+    mut hints: Vec<VarHint>,
+) {
+    if depth > MAX_EVAL_DEPTH {
+        return
+    }
+    let idx = expr_id.to_u64()
+    if idx >= cm.exprs.len() {
+        return
+    }
+    match cm.exprs[idx] {
+        .AndList(items) | .OrList(items) => {
+            for it in items {
+                collect_next_hints(cm, it, depth + 1, mut hints)
+            }
+        },
+        .Exists(_, body) => {
+            collect_next_hints(cm, body, depth + 1, mut hints)
+        },
+        .CallOp(op_id, _) => {
+            let oi = op_id.to_u64()
+            if oi < cm.ops.len() {
+                collect_next_hints(cm, cm.ops[oi].body, depth + 1, mut hints)
+            }
+        },
+        .Bin(op, lhs, rhs) => {
+            if op == .And || op == .Or {
+                collect_next_hints(cm, lhs, depth + 1, mut hints)
+                collect_next_hints(cm, rhs, depth + 1, mut hints)
+                return
+            }
+            // Fallback Len(v) < K / <= K guards in Next (only if no bound from invariants/constraints)
+            if op == .Lt || op == .Le {
+                if match_len_of_var(cm, lhs) is .Some(v) {
+                    let vi = v.to_u64()
+                    if vi < hints.len() && hints[vi].seq_max_len.is_none() {
+                        if eval_const_int(cm, rhs) is .Some(k) && k >= 0 {
+                            let bound = if op == .Lt { k } else { k + 1 }
+                            hints[vi].record_seq_bound(bound.to_u64())
+                        }
+                    }
+                    return
+                }
+                if cm.exprs[lhs.to_u64()] is .Var(v) {
+                    if eval_const_int(cm, rhs) is .Some(k) {
+                        let vi = v.to_u64()
+                        if vi < hints.len() {
+                            let hi = if op == .Lt { k - 1 } else { k }
+                            hints[vi].record_guard_hi(hi)
+                        }
+                    }
+                } else if cm.exprs[rhs.to_u64()] is .Var(v) {
+                    if eval_const_int(cm, lhs) is .Some(k) {
+                        let vi = v.to_u64()
+                        if vi < hints.len() {
+                            let lo = if op == .Lt { k + 1 } else { k }
+                            hints[vi].record_guard_lo(lo)
+                        }
+                    }
+                }
+                return
+            }
+            if op == .Gt || op == .Ge {
+                if match_len_of_var(cm, rhs) is .Some(v) {
+                    let vi = v.to_u64()
+                    if vi < hints.len() && hints[vi].seq_max_len.is_none() {
+                        if eval_const_int(cm, lhs) is .Some(k) && k >= 0 {
+                            let bound = if op == .Gt { k } else { k + 1 }
+                            hints[vi].record_seq_bound(bound.to_u64())
+                        }
+                    }
+                    return
+                }
+                if cm.exprs[lhs.to_u64()] is .Var(v) {
+                    if eval_const_int(cm, rhs) is .Some(k) {
+                        let vi = v.to_u64()
+                        if vi < hints.len() {
+                            let lo = if op == .Gt { k + 1 } else { k }
+                            hints[vi].record_guard_lo(lo)
+                        }
+                    }
+                } else if cm.exprs[rhs.to_u64()] is .Var(v) {
+                    if eval_const_int(cm, lhs) is .Some(k) {
+                        let vi = v.to_u64()
+                        if vi < hints.len() {
+                            let hi = if op == .Gt { k - 1 } else { k }
+                            hints[vi].record_guard_hi(hi)
+                        }
+                    }
+                }
+                return
+            }
+        },
+        .PrimedEq(v, rhs) => {
+            let vi = v.to_u64()
+            if vi >= hints.len() {
+                return
+            }
+            if eval_const_int(cm, rhs) is .Some(k) {
+                hints[vi].record_const_int(k)
+                return
+            }
+            if cm.exprs[rhs.to_u64()] is .Bin(bop, a, b) {
+                if bop == .Add {
+                    if cm.exprs[a.to_u64()] is .Var(av) && av == v {
+                        if eval_const_int(cm, b) is .Some(d) {
+                            if d > 0 {
+                                hints[vi].has_inc = true
+                                if d > hints[vi].max_inc { hints[vi].max_inc = d }
+                            } else if d < 0 {
+                                hints[vi].has_dec = true
+                                if -d > hints[vi].max_dec { hints[vi].max_dec = -d }
+                            }
+                            return
+                        }
+                    }
+                    if cm.exprs[b.to_u64()] is .Var(bv) && bv == v {
+                        if eval_const_int(cm, a) is .Some(d) {
+                            if d > 0 {
+                                hints[vi].has_inc = true
+                                if d > hints[vi].max_inc { hints[vi].max_inc = d }
+                            } else if d < 0 {
+                                hints[vi].has_dec = true
+                                if -d > hints[vi].max_dec { hints[vi].max_dec = -d }
+                            }
+                            return
+                        }
+                    }
+                }
+                if bop == .Sub {
+                    if cm.exprs[a.to_u64()] is .Var(av) && av == v {
+                        if eval_const_int(cm, b) is .Some(d) {
+                            if d > 0 {
+                                hints[vi].has_dec = true
+                                if d > hints[vi].max_dec { hints[vi].max_dec = d }
+                            } else if d < 0 {
+                                hints[vi].has_inc = true
+                                if -d > hints[vi].max_inc { hints[vi].max_inc = -d }
+                            }
+                            return
+                        }
+                    }
+                }
+            }
+            hints[vi].has_unknown_assign = true
+        },
+        .PrimedIn(v, _) => {
+            let vi = v.to_u64()
+            if vi < hints.len() {
+                hints[vi].has_unknown_assign = true
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn finalize_fallback_scalar(h: VarHint) -> Option<ScalarKind> {
+    if h.init_has_int && !h.has_unknown_assign {
+        let lo = h.init_int_lo
+        let hi = h.init_int_hi
+        if h.has_const_int {
+            if h.const_int_lo < lo { lo = h.const_int_lo }
+            if h.const_int_hi > hi { hi = h.const_int_hi }
+        }
+        if h.has_inc {
+            let .Some(ghi) = h.guard_hi else {
+                return .None
+            }
+            let top = ghi + h.max_inc
+            if top > hi { hi = top }
+        }
+        if h.has_dec {
+            let .Some(glo) = h.guard_lo else {
+                return .None
+            }
+            let bot = glo - h.max_dec
+            if bot < lo { lo = bot }
+        }
+        if lo <= hi {
+            return .Some(.IntRange(lo, hi))
+        }
+    }
+    .None
+}
+
+/// Infers a fixed-width bit-packed state layout (`1..=MAX_PACKED_WORDS` words) for `cm`.
+/// Returns `.None` if any variable lacks a sound finite packed representation or if the
+/// total state exceeds `MAX_PACKED_WORDS` words.
+pub fn infer_packed_layout(cm: CompiledModule) -> Option<PackedLayout> {
+    let n = cm.num_vars
+    if n == 0 {
+        return .None
+    }
+    let hints: Vec<VarHint> = Vec.with_capacity(n)
+    for _i in 0..n {
+        hints.push(VarHint.empty())
+    }
+
+    // Pass 1: Explicit domain constraints from configured INVARIANTs and CONSTRAINTs.
+    for inv in cm.invariants {
+        collect_domain_constraints(cm, inv.expr, 0, mut hints)
+    }
+    for con in cm.constraints {
+        collect_domain_constraints(cm, con.expr, 0, mut hints)
+    }
+
+    // Pass 2: If any variable still lacks a domain (e.g., Queue + ReceivedIsShort where
+    // TypeOK is defined in the module but not listed in INVARIANTS), consult a 0-arg TypeOK
+    // operator as a non-overriding layout hint. Runtime write guards keep this 100% sound.
+    let need_hint = for i in 0..n {
+        if hints[i].kind is .None || (hints[i].kind is .Seq(_, _) && hints[i].seq_max_len.is_none()) {
+            break true
+        }
+    } else {
+        false
+    }
+    if need_hint {
+        for op in cm.ops {
+            if op.param_count == 0 && op.name == "TypeOK" {
+                collect_domain_constraints(cm, op.body, 0, mut hints)
+            }
+        }
+    }
+
+    // Pass 3: Bounded scalar fallback from Init + Next (e.g., Counter without TypeOK)
+    // and missing Seq length guards from Next.
+    let need_fallback = for i in 0..n {
+        if hints[i].kind is .None || (hints[i].kind is .Seq(_, _) && hints[i].seq_max_len.is_none()) {
+            break true
+        }
+    } else {
+        false
+    }
+    if need_fallback {
+        collect_init_hints(cm, cm.init_expr, 0, mut hints)
+        collect_next_hints(cm, cm.next_expr, 0, mut hints)
+    }
+
+    // Assign packed word offsets and validate total stride <= MAX_PACKED_WORDS.
+    let vars: Vec<VarLayout> = Vec.with_capacity(n)
+    let cursor: u64 = 0
+    for h in move hints {
+        if h.kind is .None {
+            let .Some(sk) = finalize_fallback_scalar(h) else {
+                return .None
+            }
+            if cursor + 1 > MAX_PACKED_WORDS {
+                return .None
+            }
+            vars.push(.Scalar { kind: move sk, word_idx: cursor })
+            cursor += 1
+            continue
+        }
+        let seq_ml = h.seq_max_len
+        match move h.kind {
+            .Scalar(sk) => {
+                if cursor + 1 > MAX_PACKED_WORDS {
+                    return .None
+                }
+                vars.push(.Scalar { kind: move sk, word_idx: cursor })
+                cursor += 1
+            },
+            .BitSet(univ) => {
+                if cursor + 1 > MAX_PACKED_WORDS {
+                    return .None
+                }
+                vars.push(.BitSet { universe: move univ, word_idx: cursor })
+                cursor += 1
+            },
+            .DenseFunc(dom, dk, rk) => {
+                let dlen = dom.len()
+                let nw = (dlen + 7) / 8
+                if nw == 0 || cursor + nw > MAX_PACKED_WORDS {
+                    return .None
+                }
+                vars.push(.DenseFunc {
+                    domain: move dom,
+                    domain_kind: move dk,
+                    range: move rk,
+                    word_idx: cursor,
+                    num_words: nw,
+                    len: dlen,
+                })
+                cursor += nw
+            },
+            .Seq(elems, ek) => {
+                let .Some(ml) = seq_ml else {
+                    return .None
+                }
+                if ml > 254 {
+                    return .None
+                }
+                // Reserve at least `max_len + 1` physical element slots (+1 byte for length)
+                // so a Next action that temporarily produces `max_len + 1` before a CONSTRAINT
+                // rejects it (e.g., Queue's Consume at Len(received) == 5) never causes a spurious deopt.
+                let nw = (ml + 9) / 8
+                if cursor + nw > MAX_PACKED_WORDS {
+                    return .None
+                }
+                let raw_cap = nw * 8 - 1
+                let cap = if raw_cap > 255 { 255 } else { raw_cap }
+                vars.push(.BoundedSeq {
+                    elem_universe: move elems,
+                    elem_kind: move ek,
+                    max_len: ml,
+                    cap_len: cap,
+                    word_idx: cursor,
+                    num_words: nw,
+                })
+                cursor += nw
+            },
+            .None => {
+                return .None
+            },
+        }
+    }
+    if cursor == 0 || cursor > MAX_PACKED_WORDS {
+        return .None
+    }
+    .Some(PackedLayout { vars: move vars, stride: cursor })
+}
+
+// ============================================================================
+// State packing & unpacking (`Val` <-> `PackedState`)
+// ============================================================================
+
+/// Packs a general `[Val]` state vector into a canonical `PackedState`.
+/// Returns `.None` if any value falls outside the inferred layout domain.
+pub fn pack_state(layout: PackedLayout, state: [Val]) -> Option<PackedState> {
+    if state.len() != layout.vars.len() {
+        return .None
+    }
+    let ps = PackedState.zero()
+    for i in 0..layout.vars.len() {
+        match layout.vars[i] {
+            .Scalar { kind, word_idx } => {
+                let .Some(v) = scalar_kind_encode(kind, state[i]) else {
+                    return .None
+                }
+                packed_scalar_set(mut ps, word_idx, v)
+            },
+            .BitSet { universe, word_idx } => {
+                if !(state[i] is .Set(_) || state[i] is .Interval(_, _)) {
+                    return .None
+                }
+                let elems = val_set_elems(state[i])
+                for e in elems {
+                    let .Some(bit) = lookup_val_index(universe, e) else {
+                        return .None
+                    }
+                    packed_bitset_insert(mut ps, word_idx, bit)
+                }
+            },
+            .DenseFunc { domain, domain_kind: _, range, word_idx, num_words: _, len } => {
+                let Val.Func(keys, vals) = state[i] else {
+                    return .None
+                }
+                if keys.len() != len || vals.len() != len {
+                    return .None
+                }
+                for k in 0..len {
+                    if !eq_val(keys[k], domain[k]) {
+                        return .None
+                    }
+                    let .Some(encoded) = scalar_kind_encode(range, vals[k]) else {
+                        return .None
+                    }
+                    if !packed_func_set(mut ps, word_idx, k, range, encoded) {
+                        return .None
+                    }
+                }
+            },
+            .BoundedSeq { elem_universe, elem_kind: _, max_len: _, cap_len, word_idx, num_words } => {
+                let Val.Seq(elems) = state[i] else {
+                    return .None
+                }
+                if elems.len() > cap_len {
+                    return .None
+                }
+                for e in elems {
+                    let .Some(idx) = lookup_val_index(elem_universe, e) else {
+                        return .None
+                    }
+                    if !packed_seq_append_raw(mut ps, word_idx, num_words, cap_len, idx) {
+                        return .None
+                    }
+                }
+            },
+        }
+    }
+    .Some(ps)
+}
+
+/// Unpacks a `PackedState` back into a canonical `Vec<Val>` state vector.
+pub fn unpack_state(layout: PackedLayout, ps: PackedState) -> Vec<Val> {
+    let out: Vec<Val> = Vec.with_capacity(layout.vars.len())
+    for vl in layout.vars {
+        match vl {
+            .Scalar { kind, word_idx } => {
+                out.push(scalar_kind_decode(kind, packed_scalar_get(ps, word_idx)))
+            },
+            .BitSet { universe, word_idx } => {
+                let mask = ps.words[word_idx]
+                let elems: Vec<Val> = []
+                for b in 0..universe.len() {
+                    if ((mask >> b) & 1) != 0 {
+                        elems.push(clone_val(universe[b]))
+                    }
+                }
+                out.push(Val.Set(move elems))
+            },
+            .DenseFunc { domain, domain_kind: _, range, word_idx, num_words: _, len } => {
+                let keys = domain.clone()
+                let vals: Vec<Val> = Vec.with_capacity(len)
+                for k in 0..len {
+                    let raw = packed_func_get(ps, word_idx, k, range)
+                    vals.push(scalar_kind_decode(range, raw))
+                }
+                out.push(Val.Func(move keys, move vals))
+            },
+            .BoundedSeq { elem_universe, elem_kind: _, max_len: _, cap_len: _, word_idx, num_words: _ } => {
+                let n = packed_seq_len(ps, word_idx)
+                let elems: Vec<Val> = Vec.with_capacity(n)
+                for k in 0..n {
+                    let idx = packed_seq_at_raw(ps, word_idx, k)
+                    if idx < elem_universe.len() {
+                        elems.push(clone_val(elem_universe[idx]))
+                    }
+                }
+                out.push(Val.Seq(move elems))
+            },
+        }
+    }
+    out
+}

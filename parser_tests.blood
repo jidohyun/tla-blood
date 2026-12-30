@@ -1,0 +1,488 @@
+namespace tla_blood
+
+priv fn find_def(m: Module, name: str) -> Option<view OpDef> {
+    for i in 0..m.defs.len() {
+        if m.defs[i].name == name {
+            return m.defs.get_view(i)
+        }
+    }
+    .None
+}
+
+priv fn count_bin_chain(e: Expr, target: BinOp) -> u64 {
+    match e {
+        .Bin(op, lhs, rhs) if op == target => {
+            count_bin_chain(lhs.view(), target) + count_bin_chain(rhs.view(), target)
+        }
+        _ => 1
+    }
+}
+
+test "parse Queue.tla and Queue.cfg" {
+    provide { std.sys.Host } {
+        let tla_src = std.sys.Fs.read_text("benchmarks/queue/Queue.tla")?
+        let m = parse_module(tla_src)?
+
+        assert m.name == "Queue"
+        assert m.extends.len() == 2
+        assert m.extends[0] == "Naturals"
+        assert m.extends[1] == "Sequences"
+        assert m.constants.len() == 2
+        assert m.constants[0] == "Items"
+        assert m.constants[1] == "Capacity"
+        assert m.variables.len() == 2
+        assert m.variables[0] == "queue"
+        assert m.variables[1] == "received"
+        assert m.defs.len() == 9
+
+        let .Some(produce) = find_def(m, "Produce") else { assert false; return }
+        assert produce.params.len() == 1
+        assert produce.params[0] == "item"
+        assert count_bin_chain(produce.body, .And) == 3
+
+        let .Some(spec) = find_def(m, "Spec") else { assert false; return }
+        assert spec.body == .Bin(
+            .And,
+            Box.new(.Ident("Init")),
+            Box.new(.BoxAction(Box.new(.Ident("Next")), Box.new(.Ident("vars"))))
+        )
+
+        let .Some(consume) = find_def(m, "Consume") else { assert false; return }
+        assert count_bin_chain(consume.body, .And) == 3
+
+        let cfg_src = std.sys.Fs.read_text("benchmarks/queue/Queue.cfg")?
+        let cfg = parse_config(cfg_src)?
+        assert cfg.specification == .Some("Spec")
+        assert cfg.init == .None
+        assert cfg.next == .None
+        assert cfg.constants.len() == 2
+        assert cfg.constants[0].name == "Items"
+        assert cfg.constants[0].value == .Set([.ModelVal("a"), .ModelVal("b"), .ModelVal("c")])
+        assert cfg.constants[1].name == "Capacity"
+        assert cfg.constants[1].value == .Int(4)
+        assert cfg.constraints.len() == 1
+        assert cfg.constraints[0] == "ReceivedIsBounded"
+        assert cfg.invariants.len() == 1
+        assert cfg.invariants[0] == "TypeOK"
+        assert !cfg.check_deadlock
+    }
+}
+
+test "parse Philosophers.tla and Philosophers.cfg" {
+    provide { std.sys.Host } {
+        let tla_src = std.sys.Fs.read_text("benchmarks/philosophers/Philosophers.tla")?
+        let m = parse_module(tla_src)?
+
+        assert m.name == "Philosophers"
+        assert m.extends.len() == 1
+        assert m.extends[0] == "Naturals"
+        assert m.constants.len() == 1
+        assert m.constants[0] == "Count"
+        assert m.variables.len() == 3
+        assert m.variables[0] == "phase"
+        assert m.variables[1] == "owner"
+        assert m.variables[2] == "meals"
+        assert m.defs.len() == 13
+
+        let .Some(seats) = find_def(m, "Seats") else { assert false; return }
+        assert seats.body == .Bin(
+            .DotDot,
+            Box.new(.IntLit(0)),
+            Box.new(.Bin(.Sub, Box.new(.Ident("Count")), Box.new(.IntLit(1))))
+        )
+
+        let .Some(right) = find_def(m, "Right") else { assert false; return }
+        assert right.params.len() == 1
+        assert right.body == .Bin(
+            .Mod,
+            Box.new(.Bin(.Add, Box.new(.Ident("seat")), Box.new(.IntLit(1)))),
+            Box.new(.Ident("Count"))
+        )
+
+        let .Some(eat) = find_def(m, "Eat") else { assert false; return }
+        assert count_bin_chain(eat.body, .And) == 6
+
+        // Verify Next is \E seat \in Seats : (Hunger \/ (\E fork : Pick) \/ Eat \/ Finish)
+        let .Some(next_def) = find_def(m, "Next") else { assert false; return }
+        match next_def.body {
+            .Exists(bounds, body) => {
+                assert bounds.len() == 1
+                assert bounds[0].names.len() == 1
+                assert bounds[0].names[0] == "seat"
+                assert count_bin_chain(body.view(), .Or) == 4
+            }
+            _ => { assert false }
+        }
+
+        // Verify NoSharedFork precedence: \A seat \in Seats : (eq => (a /\ b))
+        let .Some(nsf) = find_def(m, "NoSharedFork") else { assert false; return }
+        match nsf.body {
+            .Forall(_, body) => {
+                match body.view() {
+                    .Bin(.Implies, _, rhs) => {
+                        assert rhs.view() is .Bin(.And, _, _)
+                    }
+                    _ => { assert false }
+                }
+            }
+            _ => { assert false }
+        }
+
+        let cfg_src = std.sys.Fs.read_text("benchmarks/philosophers/Philosophers.cfg")?
+        let cfg = parse_config(cfg_src)?
+        assert cfg.specification == .Some("Spec")
+        assert cfg.constants.len() == 1
+        assert cfg.constants[0].name == "Count"
+        assert cfg.constants[0].value == .Int(5)
+        assert cfg.invariants.len() == 2
+        assert cfg.invariants[0] == "TypeOK"
+        assert cfg.invariants[1] == "NoSharedFork"
+        assert !cfg.check_deadlock
+    }
+}
+
+test "parse Commit.tla and Commit.cfg" {
+    provide { std.sys.Host } {
+        let tla_src = std.sys.Fs.read_text("benchmarks/commit/Commit.tla")?
+        let m = parse_module(tla_src)?
+
+        assert m.name == "Commit"
+        assert m.extends.is_empty()
+        assert m.constants.len() == 1
+        assert m.constants[0] == "Participants"
+        assert m.variables.len() == 4
+        assert m.defs.len() == 12
+
+        // Messages == [kind : {"prepared"}, from : Participants] \cup [kind : {"commit", "abort"}]
+        let .Some(msgs) = find_def(m, "Messages") else { assert false; return }
+        match msgs.body {
+            .Bin(.Cup, lhs, rhs) => {
+                match lhs.view() {
+                    .RecordSet(fs) => {
+                        assert fs.len() == 2
+                        assert fs[0].name == "kind"
+                        assert fs[1].name == "from"
+                    }
+                    _ => { assert false }
+                }
+                match rhs.view() {
+                    .RecordSet(fs) => {
+                        assert fs.len() == 1
+                        assert fs[0].name == "kind"
+                    }
+                    _ => { assert false }
+                }
+            }
+            _ => { assert false }
+        }
+
+        // Decide has nested \/ of /\ (2 disjunction arms, each with 3 conjuncts)
+        let .Some(decide) = find_def(m, "Decide") else { assert false; return }
+        match decide.body {
+            .Bin(.Or, arm1, arm2) => {
+                assert count_bin_chain(arm1.view(), .And) == 3
+                assert count_bin_chain(arm2.view(), .And) == 3
+            }
+            _ => { assert false }
+        }
+
+        // Next has 3 disjunction arms, third is \E participant \in Participants : (A \/ B \/ C)
+        let .Some(next_def) = find_def(m, "Next") else { assert false; return }
+        match next_def.body {
+            .Bin(.Or, left_or, arm3) => {
+                assert count_bin_chain(left_or.view(), .Or) == 2
+                match arm3.view() {
+                    .Exists(bounds, body) => {
+                        assert bounds.len() == 1
+                        assert bounds[0].names[0] == "participant"
+                        assert count_bin_chain(body.view(), .Or) == 3
+                    }
+                    _ => { assert false }
+                }
+            }
+            _ => { assert false }
+        }
+
+        // Consistent has multi-variable quantifier: \A first, second \in Participants : ~(...)
+        let .Some(cons) = find_def(m, "Consistent") else { assert false; return }
+        match cons.body {
+            .Forall(bounds, body) => {
+                assert bounds.len() == 1
+                assert bounds[0].names.len() == 2
+                assert bounds[0].names[0] == "first"
+                assert bounds[0].names[1] == "second"
+                assert body.view() is .Unary(.Not, _)
+            }
+            _ => { assert false }
+        }
+
+        let cfg_src = std.sys.Fs.read_text("benchmarks/commit/Commit.cfg")?
+        let cfg = parse_config(cfg_src)?
+        assert cfg.specification == .Some("Spec")
+        assert cfg.constants.len() == 1
+        assert cfg.constants[0].name == "Participants"
+        assert cfg.constants[0].value == .Set([
+            .ModelVal("p1"), .ModelVal("p2"), .ModelVal("p3"),
+            .ModelVal("p4"), .ModelVal("p5"), .ModelVal("p6"), .ModelVal("p7")
+        ])
+        assert cfg.invariants.len() == 2
+        assert cfg.invariants[0] == "TypeOK"
+        assert cfg.invariants[1] == "Consistent"
+        assert !cfg.check_deadlock
+    }
+}
+
+test "nested indentation junctions 3 levels deep" {
+    let src =
+        "---- MODULE Nest ----\n"
+    src.push("Op ==\n")
+    src.push("  /\\ a = 1\n")
+    src.push("  /\\ \\/ /\\ b = 2\n")
+    src.push("        /\\ c = 3\n")
+    src.push("     \\/ /\\ d = 4\n")
+    src.push("        /\\ e = 5\n")
+    src.push("  /\\ f = 6\n")
+    src.push("====\n")
+
+    let m = parse_module(src)?
+    assert m.defs.len() == 1
+    // (a = 1 /\ ((b = 2 /\ c = 3) \/ (d = 4 /\ e = 5))) /\ f = 6
+    match m.defs[0].body {
+        .Bin(.And, left, f_eq) => {
+            assert f_eq.view() == .Bin(.Eq, Box.new(.Ident("f")), Box.new(.IntLit(6)))
+            match left.view() {
+                .Bin(.And, a_eq, mid_or) => {
+                    assert a_eq.view() == .Bin(.Eq, Box.new(.Ident("a")), Box.new(.IntLit(1)))
+                    match mid_or.view() {
+                        .Bin(.Or, bc, de) => {
+                            assert count_bin_chain(bc.view(), .And) == 2
+                            assert count_bin_chain(de.view(), .And) == 2
+                        }
+                        _ => { assert false }
+                    }
+                }
+                _ => { assert false }
+            }
+        }
+        _ => { assert false }
+    }
+}
+
+test "comments and trailing prose after footer" {
+    let src =
+        "(* outer (* nested *) comment *)\n"
+    src.push("---- MODULE Com ----\n")
+    src.push("\\* line comment\n")
+    src.push("VARIABLE x (* inline *)\n")
+    src.push("Init == x = 0 \\* trailing\n")
+    src.push("====\n")
+    src.push("Arbitrary prose after footer with $$$ invalid tokens!\n")
+
+    let m = parse_module(src)?
+    assert m.name == "Com"
+    assert m.variables.len() == 1
+    assert m.variables[0] == "x"
+    assert m.defs.len() == 1
+    assert m.defs[0].name == "Init"
+}
+
+test "EXCEPT with @, chained indices, and record fields" {
+    let e = parse_expr("[f EXCEPT ![a][b] = @ + 1, !.name = \"hi\"]")?
+    match e {
+        .Except(base, updates) => {
+            assert base.view() == .Ident("f")
+            assert updates.len() == 2
+            assert updates[0].path.len() == 2
+            assert updates[0].path[0] == .Index([.Ident("a")])
+            assert updates[0].path[1] == .Index([.Ident("b")])
+            assert updates[0].value == .Bin(.Add, Box.new(.At), Box.new(.IntLit(1)))
+            assert updates[1].path.len() == 1
+            assert updates[1].path[0] == .Field("name")
+            assert updates[1].value == .StrLit("hi")
+        }
+        _ => { assert false }
+    }
+}
+
+test "Record, RecordSet, FuncLit, FuncSet, SetFilter, SetMap, SetEnum" {
+    let rec = parse_expr("[a |-> 1, b |-> \"two\"]")?
+    assert rec == .Record([
+        RecField { name: "a", value: .IntLit(1) },
+        RecField { name: "b", value: .StrLit("two") }
+    ])
+
+    let rec_set = parse_expr("[a : 1..3, b : {\"x\", \"y\"}]")?
+    assert rec_set is .RecordSet(_)
+
+    let flit = parse_expr("[x, y \\in S |-> x + y]")?
+    match flit {
+        .FuncLit(bounds, _) => {
+            assert bounds.len() == 1
+            assert bounds[0].names.len() == 2
+            assert bounds[0].names[0] == "x"
+            assert bounds[0].names[1] == "y"
+        }
+        _ => { assert false }
+    }
+
+    let fset = parse_expr("[S -> T \\cup U]")?
+    assert fset is .FuncSet(_, _)
+
+    let sfilt = parse_expr("{x \\in 1..5 : x % 2 = 0}")?
+    assert sfilt is .SetFilter(_, _, _)
+
+    let smap = parse_expr("{x * 2 : x \\in 1..5}")?
+    assert smap is .SetMap(_, _)
+
+    // Boolean membership inside SetEnum (not SetFilter because no ':')
+    let sbool = parse_expr("{x \\in S}")?
+    assert sbool == .SetEnum([.Bin(.In, Box.new(.Ident("x")), Box.new(.Ident("S")))])
+}
+
+test "operators, precedence, LET, CHOOSE, BoxAction, UNCHANGED" {
+    // ~ binds tighter than /\ and looser than =
+    let neg_eq = parse_expr("~a = b /\\ c /= d")?
+    assert neg_eq == .Bin(
+        .And,
+        Box.new(.Unary(.Not, Box.new(.Bin(.Eq, Box.new(.Ident("a")), Box.new(.Ident("b")))))),
+        Box.new(.Bin(.Neq, Box.new(.Ident("c")), Box.new(.Ident("d"))))
+    )
+
+    // Let expression
+    let let_e = parse_expr("LET a == 1 f(x) == x + a IN f(2)")?
+    match let_e {
+        .Let(defs, body) => {
+            assert defs.len() == 2
+            assert defs[0].name == "a"
+            assert defs[1].name == "f"
+            assert defs[1].params.len() == 1
+            assert body.view() == .Call("f", [.IntLit(2)])
+        }
+        _ => { assert false }
+    }
+
+    // Choose
+    let ch = parse_expr("CHOOSE x \\in S : x > 0")?
+    assert ch == .Choose("x", Box.new(.Ident("S")), Box.new(.Bin(.Gt, Box.new(.Ident("x")), Box.new(.IntLit(0)))))
+
+    // BoxAction with tuple subscript
+    let ba = parse_expr("[][Next]_<<a, b>>")?
+    assert ba == .BoxAction(Box.new(.Ident("Next")), Box.new(.Tuple([.Ident("a"), .Ident("b")])))
+
+    // Unary DOMAIN, SUBSET, UNION, ENABLED, Neg, \o, \div, \notin, \cap, \, <=>
+    let u1 = parse_expr("DOMAIN f \\cup SUBSET S \\cap (UNION T \\ U)")?
+    match u1 {
+        .Bin(.Cap, lhs, rhs) => {
+            assert lhs.view() is .Bin(.Cup, _, _)
+            assert rhs.view() is .Bin(.SetMinus, _, _)
+        }
+        _ => { assert false }
+    }
+
+    let seq_cat = parse_expr("s \\o <<1>>")?
+    assert seq_cat == .Bin(.Concat, Box.new(.Ident("s")), Box.new(.Tuple([.IntLit(1)])))
+
+    let arith = parse_expr("-x + y \\div 2")?
+    assert arith == .Bin(
+        .Add,
+        Box.new(.Unary(.Neg, Box.new(.Ident("x")))),
+        Box.new(.Bin(.Div, Box.new(.Ident("y")), Box.new(.IntLit(2))))
+    )
+
+    let fld = parse_expr("r.kind = \"ok\" <=> x \\notin S")?
+    assert fld is .Bin(.Iff, _, _)
+}
+
+test "cfg parser edge cases" {
+    let src =
+        "\\* comment\n"
+    src.push("(* block (* nested *) *)\n")
+    src.push("INIT MyInit\n")
+    src.push("NEXT MyNext\n")
+    src.push("CONSTANTS\n")
+    src.push("  N = -5\n")
+    src.push("  Flag = TRUE\n")
+    src.push("  Name = \"alpha\"\n")
+    src.push("  Empty = {}\n")
+    src.push("  SelfModel\n")
+    src.push("INVARIANTS\n")
+    src.push("  Inv1\n")
+    src.push("  Inv2\n")
+    src.push("CONSTRAINTS C1 C2\n")
+
+    let cfg = parse_config(src)?
+    assert cfg.specification == .None
+    assert cfg.init == .Some("MyInit")
+    assert cfg.next == .Some("MyNext")
+    assert cfg.check_deadlock
+    assert cfg.constants.len() == 5
+    assert cfg.constants[0] == ConstAssign { name: "N", value: .Int(-5) }
+    assert cfg.constants[1] == ConstAssign { name: "Flag", value: .Bool(true) }
+    assert cfg.constants[2] == ConstAssign { name: "Name", value: .Str("alpha") }
+    assert cfg.constants[3] == ConstAssign { name: "Empty", value: .Set([]) }
+    assert cfg.constants[4] == ConstAssign { name: "SelfModel", value: .ModelVal("SelfModel") }
+    assert cfg.invariants.len() == 2
+    assert cfg.constraints.len() == 2
+}
+
+test "parse errors report line and col" {
+    let err1 = try parse_module("(* unterminated")
+    assert err1.is_err()
+
+    let err2 = try parse_expr("\"unterminated")
+    assert err2.is_err()
+
+    let err3 = try parse_config("UNKNOWN_DIRECTIVE Foo")
+    assert err3.is_err()
+}
+
+test "inline junctions, parenthesized bullets, IF/LET inside bullets, CASE, multi-bound quantifiers" {
+    let src =
+        "---- MODULE Edge ----\n"
+    src.push("A == /\\ x = 1 /\\ y = 2\n")
+    src.push("     /\\ z = 3\n")
+    src.push("B == (/\\ a = 1\n")
+    src.push("      /\\ b = 2) \\/ c = 3\n")
+    src.push("C == /\\ x' = IF a THEN b ELSE c\n")
+    src.push("     /\\ LET t == 1 IN y' = t\n")
+    src.push("D == CASE x = 1 -> \"a\" [] x = 2 -> \"b\" [] OTHER -> \"c\"\n")
+    src.push("E == \\E a, b \\in S, c \\in T : a + b = c\n")
+    src.push("====\n")
+
+    let m = parse_module(src)?
+    assert m.defs.len() == 5
+
+    let .Some(da) = find_def(m, "A") else { assert false; return }
+    assert count_bin_chain(da.body, .And) == 3
+
+    let .Some(db) = find_def(m, "B") else { assert false; return }
+    match db.body {
+        .Bin(.Or, lhs, rhs) => {
+            assert count_bin_chain(lhs.view(), .And) == 2
+            assert rhs.view() == .Bin(.Eq, Box.new(.Ident("c")), Box.new(.IntLit(3)))
+        }
+        _ => { assert false }
+    }
+
+    let .Some(dc) = find_def(m, "C") else { assert false; return }
+    match dc.body {
+        .Bin(.And, lhs, rhs) => {
+            assert lhs.view() is .Bin(.Eq, _, _)
+            assert rhs.view() is .Let(_, _)
+        }
+        _ => { assert false }
+    }
+
+    let .Some(dd) = find_def(m, "D") else { assert false; return }
+    assert dd.body is .If(_, _, _)
+
+    let .Some(de) = find_def(m, "E") else { assert false; return }
+    match de.body {
+        .Exists(bounds, _) => {
+            assert bounds.len() == 2
+            assert bounds[0].names.len() == 2
+            assert bounds[1].names.len() == 1
+        }
+        _ => { assert false }
+    }
+}

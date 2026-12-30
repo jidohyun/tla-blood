@@ -1,0 +1,223 @@
+namespace tla_blood
+
+priv fn run_spec_str(
+    tla_src: str,
+    cfg_src: str,
+    options: CheckOptions,
+) -> CheckResult needs { std.tasks.Tasks, std.sys.Clock } fails { ParseError, EvalError } {
+    let m = parse_module(tla_src)?
+    let c = parse_config(cfg_src)?
+    let cm = compile_module(m, c)?
+    check_model(cm, options)
+}
+
+priv fn run_spec_files(
+    tla_path: str,
+    cfg_path: str,
+    options: CheckOptions,
+) -> CheckResult needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { std.sys.IoError, std.Malformed, ParseError, EvalError } {
+    let tla_src = std.sys.Fs.read_text(tla_path)?
+    let cfg_src = std.sys.Fs.read_text(cfg_path)?
+    run_spec_str(tla_src, cfg_src, options)?
+}
+
+test "counter passing and failing 4-state trace" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tla = r#"
+---- MODULE Counter ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x < 5 /\ x' = x + 1
+Spec == Init /\ [][Next]_x
+Small == x < 3
+====
+"#
+        let cfg_ok = """
+SPECIFICATION Spec
+CHECK_DEADLOCK FALSE
+"""
+        let r_ok = run_spec_str(tla, cfg_ok, CheckOptions { workers: 1 })?
+        assert r_ok.ok
+        assert r_ok.distinct == 6
+
+        let cfg_fail = """
+SPECIFICATION Spec
+INVARIANT Small
+CHECK_DEADLOCK FALSE
+"""
+        let r_fail = run_spec_str(tla, cfg_fail, CheckOptions { workers: 1 })?
+        assert !r_fail.ok
+        let .Some(v) = r_fail.violation else { assert false; return }
+        assert v.kind == ViolationKind.Invariant("Small")
+        // Exact 4-state counterexample trace: x=0 -> x=1 -> x=2 -> x=3
+        assert v.trace.len() == 4
+        assert v.trace[0][0] == Val.Int(0)
+        assert v.trace[1][0] == Val.Int(1)
+        assert v.trace[2][0] == Val.Int(2)
+        assert v.trace[3][0] == Val.Int(3)
+    }
+}
+
+test "counter deadlock detection" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tla = r#"
+---- MODULE DeadlockCounter ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x < 2 /\ x' = x + 1
+Spec == Init /\ [][Next]_x
+====
+"#
+        let cfg = """
+SPECIFICATION Spec
+CHECK_DEADLOCK TRUE
+"""
+        let r = run_spec_str(tla, cfg, CheckOptions { workers: 1, check_deadlock: true })?
+        assert !r.ok
+        let .Some(v) = r.violation else { assert false; return }
+        assert v.kind == ViolationKind.Deadlock
+        assert v.trace.len() == 3
+        assert v.trace[0][0] == Val.Int(0)
+        assert v.trace[1][0] == Val.Int(1)
+        assert v.trace[2][0] == Val.Int(2)
+    }
+}
+
+test "tla builtins math sets sequences functions let choose" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tla = r#"
+---- MODULE Builtins ----
+EXTENDS Naturals, Integers, Sequences, FiniteSets
+VARIABLE x
+IsEven(n) == n % 2 = 0
+Init ==
+    /\ LET a == (-7) \div 3
+           b == (-7) % 3
+           s == <<1, 2, 3>> \o <<4>>
+           evens == SelectSeq(s, IsEven)
+           c == CHOOSE k \in {5, 2, 8} : k > 3
+           f == [i \in 1..3 |-> i * 10]
+           f2 == [f EXCEPT ![2] = @ + 5]
+           r == [a |-> 1, b |-> 2]
+           r2 == [r EXCEPT !.b = @ + 10]
+           sub == {k \in 1..5 : k > 3}
+           mapped == {k * 2 : k \in 1..3}
+       IN /\ a = -3
+          /\ b = 2
+          /\ Len(s) = 4
+          /\ Head(s) = 1
+          /\ Tail(s) = <<2, 3, 4>>
+          /\ SubSeq(s, 2, 3) = <<2, 3>>
+          /\ evens = <<2, 4>>
+          /\ c = 5
+          /\ f2[2] = 25
+          /\ DOMAIN f2 = 1..3
+          /\ r2.b = 12
+          /\ Cardinality(sub) = 2
+          /\ mapped = {2, 4, 6}
+          /\ IsFiniteSet({1, 2})
+          /\ x = 1
+Next == UNCHANGED x
+Spec == Init /\ [][Next]_x
+====
+"#
+        let cfg = """
+SPECIFICATION Spec
+CHECK_DEADLOCK FALSE
+"""
+        let r = run_spec_str(tla, cfg, CheckOptions { workers: 1 })?
+        assert r.ok
+        assert r.distinct == 1
+    }
+}
+
+test "benchmark Queue exact 44044 states (1 worker and 4 workers)" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r1 = run_spec_files(
+            "benchmarks/queue/Queue.tla",
+            "benchmarks/queue/Queue.cfg",
+            CheckOptions { workers: 1 },
+        )?
+        assert r1.ok
+        assert r1.distinct == 44044
+
+        let r4 = run_spec_files(
+            "benchmarks/queue/Queue.tla",
+            "benchmarks/queue/Queue.cfg",
+            CheckOptions { workers: 4 },
+        )?
+        assert r4.ok
+        assert r4.distinct == 44044
+        std.sys.Stdio.eprintln("Queue: 1w=${r1.elapsed_ns / 1000000}ms (${r1.generated} gen, ${r1.distinct} dist) | 4w=${r4.elapsed_ns / 1000000}ms (${r4.generated} gen, ${r4.distinct} dist)")
+    }
+}
+
+test "benchmark Queue failing invariant ReceivedIsShort" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tla_src = std.sys.Fs.read_text("benchmarks/queue/Queue.tla")?
+        let cfg_src = """
+SPECIFICATION Spec
+CONSTANTS
+  Items = {a, b, c}
+  Capacity = 4
+CONSTRAINT ReceivedIsBounded
+INVARIANT ReceivedIsShort
+CHECK_DEADLOCK FALSE
+"""
+        let r = run_spec_str(tla_src, cfg_src, CheckOptions { workers: 1 })?
+        assert !r.ok
+        let .Some(v) = r.violation else { assert false; return }
+        assert v.kind == ViolationKind.Invariant("ReceivedIsShort")
+        assert v.trace.len() >= 2
+        // First state has empty queue and received
+        assert v.trace[0][0] == Val.Seq([])
+        assert v.trace[0][1] == Val.Seq([])
+        // Final state has Len(received) == 3 (violating Len(received) < 3)
+        let last = v.trace[v.trace.len() - 1]
+        assert val_seq_len(last[1]) == 3
+    }
+}
+
+test "benchmark Philosophers exact 128889 states (1 worker and 4 workers)" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r1 = run_spec_files(
+            "benchmarks/philosophers/Philosophers.tla",
+            "benchmarks/philosophers/Philosophers.cfg",
+            CheckOptions { workers: 1 },
+        )?
+        assert r1.ok
+        assert r1.distinct == 128889
+
+        let r4 = run_spec_files(
+            "benchmarks/philosophers/Philosophers.tla",
+            "benchmarks/philosophers/Philosophers.cfg",
+            CheckOptions { workers: 4 },
+        )?
+        assert r4.ok
+        assert r4.distinct == 128889
+        std.sys.Stdio.eprintln("Philosophers: 1w=${r1.elapsed_ns / 1000000}ms (${r1.generated} gen, ${r1.distinct} dist) | 4w=${r4.elapsed_ns / 1000000}ms (${r4.generated} gen, ${r4.distinct} dist)")
+    }
+}
+
+test "benchmark Commit exact 282251 states (1 worker and 4 workers)" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r1 = run_spec_files(
+            "benchmarks/commit/Commit.tla",
+            "benchmarks/commit/Commit.cfg",
+            CheckOptions { workers: 1 },
+        )?
+        assert r1.ok
+        assert r1.distinct == 282251
+
+        let r4 = run_spec_files(
+            "benchmarks/commit/Commit.tla",
+            "benchmarks/commit/Commit.cfg",
+            CheckOptions { workers: 4 },
+        )?
+        assert r4.ok
+        assert r4.distinct == 282251
+        std.sys.Stdio.eprintln("Commit: 1w=${r1.elapsed_ns / 1000000}ms (${r1.generated} gen, ${r1.distinct} dist) | 4w=${r4.elapsed_ns / 1000000}ms (${r4.generated} gen, ${r4.distinct} dist)")
+    }
+}

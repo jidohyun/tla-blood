@@ -1,0 +1,180 @@
+namespace tla_blood
+
+/// Sentinel parent ID for initial states in `TraceStore`.
+priv const NO_PARENT: u32 = 0xffffffff
+
+priv fn next_pow2(n: u64) -> u64 {
+    let cap: u64 = 16
+    while cap < n {
+        cap = cap << 1
+    }
+    cap
+}
+
+/// Flat open-addressing hash set for non-zero 64-bit fingerprints.
+/// Uses linear probing, power-of-two capacity, and auto-resizes at 70% load factor.
+/// `slots[i] == 0` marks an empty slot; `ids[i]` stores the dense state index for trace recovery.
+pub struct StateTable {
+    slots: Vec<u64>,
+    ids: Vec<u32>,
+    count: u64,
+    mask: u64,
+    max_load: u64,
+}
+
+pub fn StateTable.with_capacity(cap: u64) -> StateTable {
+    let actual = next_pow2(cap)
+    StateTable {
+        slots: Vec.filled(actual, 0),
+        ids: Vec.filled(actual, 0),
+        count: 0,
+        mask: actual - 1,
+        max_load: (actual * 7) / 10,
+    }
+}
+
+pub fn StateTable.len(t: StateTable) -> u64 {
+    t.count
+}
+
+pub fn StateTable.capacity(t: StateTable) -> u64 {
+    t.slots.len()
+}
+
+@overflow(wrap)
+priv fn StateTable.grow(mut t: StateTable) {
+    let old_cap = t.slots.len()
+    let new_cap = old_cap << 1
+    let new_mask = new_cap - 1
+    let new_slots: Vec<u64> = Vec.filled(new_cap, 0)
+    let new_ids: Vec<u32> = Vec.filled(new_cap, 0)
+    for i in 0..old_cap {
+        let key = t.slots[i]
+        if key != 0 {
+            let id = t.ids[i]
+            let idx = key & new_mask
+            while new_slots[idx] != 0 {
+                idx = (idx + 1) & new_mask
+            }
+            new_slots[idx] = key
+            new_ids[idx] = id
+        }
+    }
+    t.slots = move new_slots
+    t.ids = move new_ids
+    t.mask = new_mask
+    t.max_load = (new_cap * 7) / 10
+}
+
+/// Inserts `(fp, state_id)`. Returns `true` if newly inserted, `false` if `fp` was already present.
+@overflow(wrap)
+pub fn StateTable.insert(mut t: StateTable, fp: u64, state_id: u32) -> bool {
+    let key = if fp == 0 { 1 } else { fp }
+    if t.count >= t.max_load {
+        t.grow()
+    }
+    let idx = key & t.mask
+    loop {
+        let cur = t.slots[idx]
+        if cur == 0 {
+            t.slots[idx] = key
+            t.ids[idx] = state_id
+            t.count += 1
+            break true
+        }
+        if cur == key {
+            break false
+        }
+        idx = (idx + 1) & t.mask
+    }
+}
+
+/// Returns `true` if `fp` is present in the table.
+@overflow(wrap)
+pub fn StateTable.contains(t: StateTable, fp: u64) -> bool {
+    let key = if fp == 0 { 1 } else { fp }
+    let idx = key & t.mask
+    loop {
+        let cur = t.slots[idx]
+        if cur == 0 {
+            break false
+        }
+        if cur == key {
+            break true
+        }
+        idx = (idx + 1) & t.mask
+    }
+}
+
+/// Looks up the dense `state_id` associated with `fp`, if present.
+@overflow(wrap)
+priv fn state_table_get_id(t: StateTable, fp: u64) -> Option<u32> {
+    let key = if fp == 0 { 1 } else { fp }
+    let idx = key & t.mask
+    loop {
+        let cur = t.slots[idx]
+        if cur == 0 {
+            break .None
+        }
+        if cur == key {
+            break .Some(t.ids[idx])
+        }
+        idx = (idx + 1) & t.mask
+    }
+}
+
+/// Compact parent-pointer + state table for exact shortest BFS counterexample reconstruction.
+priv struct TraceStore {
+    pub parents: Vec<u32>,
+    pub states: Vec<Vec<Val>>,
+}
+
+priv fn trace_store_with_capacity(cap: u64) -> TraceStore {
+    TraceStore {
+        parents: Vec.with_capacity(cap),
+        states: Vec.with_capacity(cap),
+    }
+}
+
+/// Appends a state with its parent ID (`NO_PARENT` for initial states) and returns its dense `u32` ID.
+priv fn trace_store_push(mut s: TraceStore, move state: Vec<Val>, parent: u32) -> u32 {
+    let id = s.states.len().to_u32()
+    s.states.push(move state)
+    s.parents.push(parent)
+    id
+}
+
+/// Reconstructs the shortest BFS trace from initial state (index 0) to `state_id` (inclusive).
+priv fn trace_store_reconstruct(s: TraceStore, state_id: u32) -> Vec<Vec<Val>> {
+    let ids: Vec<u32> = []
+    let cur = state_id
+    let limit = s.states.len()
+    let steps: u64 = 0
+    while cur != NO_PARENT && cur.to_u64() < limit && steps < limit {
+        ids.push(cur)
+        cur = s.parents[cur.to_u64()]
+        steps += 1
+    }
+    let n = ids.len()
+    let trace: Vec<Vec<Val>> = Vec.with_capacity(n)
+    let i = n
+    while i > 0 {
+        i -= 1
+        trace.push(s.states[ids[i].to_u64()].clone())
+    }
+    trace
+}
+
+/// Reconstructs the trace up to `parent_id` and appends `final_state` as the violating terminal state.
+priv fn trace_store_reconstruct_with_final(
+    s: TraceStore,
+    parent_id: u32,
+    move final_state: Vec<Val>,
+) -> Vec<Vec<Val>> {
+    if parent_id == NO_PARENT {
+        return [move final_state]
+    }
+    let trace = trace_store_reconstruct(s, parent_id)
+    trace.push(move final_state)
+    trace
+}

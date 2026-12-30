@@ -1,0 +1,850 @@
+namespace tla_blood
+
+/// Compact precomputed per-variable metadata (`Copy`, 32 bytes) for branchless packed execution.
+@derive(Copy)
+priv struct VarMeta {
+    word_idx: u64
+    num_words: u64
+    cap_len: u64
+    val_lo: i64
+    val_hi: i64
+    full_mask: u64
+}
+
+/// Mutable per-worker execution state passed as a single pointer register (`x2`) across calls,
+/// eliminating 64-byte `PackedState` copies and register spills on every recursive call!
+priv struct ExecState {
+    curr: PackedState
+    locals: [i64; 16]
+    deopt: bool
+}
+
+@inline
+priv fn exec_state_new() -> ExecState {
+    ExecState {
+        curr: PackedState.zero(),
+        locals: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        deopt: false,
+    }
+}
+
+priv fn scalar_kind_bounds(kind: ScalarKind) -> (i64, i64) {
+    match kind {
+        .Bool => (0, 1),
+        .Enum(vals) => {
+            if vals.is_empty() {
+                (0, -1)
+            } else {
+                (0, vals.len().to_i64() - 1)
+            }
+        },
+        .IntRange(lo, hi) => (lo, hi),
+    }
+}
+
+priv fn build_var_metas(layout: PackedLayout) -> Vec<VarMeta> {
+    let metas: Vec<VarMeta> = Vec.with_capacity(layout.vars.len())
+    for v in layout.vars {
+        match v {
+            .Scalar { kind, word_idx } => {
+                let (lo, hi) = scalar_kind_bounds(kind)
+                metas.push(VarMeta {
+                    word_idx,
+                    num_words: 1,
+                    cap_len: 0,
+                    val_lo: lo,
+                    val_hi: hi,
+                    full_mask: 0,
+                })
+            },
+            .BitSet { universe, word_idx } => {
+                let ulen = universe.len()
+                metas.push(VarMeta {
+                    word_idx,
+                    num_words: 1,
+                    cap_len: ulen,
+                    val_lo: 0,
+                    val_hi: 0,
+                    full_mask: packed_bitset_full_mask(ulen),
+                })
+            },
+            .DenseFunc { domain: _, domain_kind: _, range, word_idx, num_words, len } => {
+                let (lo, hi) = scalar_kind_bounds(range)
+                metas.push(VarMeta {
+                    word_idx,
+                    num_words,
+                    cap_len: len,
+                    val_lo: lo,
+                    val_hi: hi,
+                    full_mask: 0,
+                })
+            },
+            .BoundedSeq { elem_universe: _, elem_kind, max_len: _, cap_len, word_idx, num_words } => {
+                let (lo, hi) = scalar_kind_bounds(elem_kind)
+                metas.push(VarMeta {
+                    word_idx,
+                    num_words,
+                    cap_len,
+                    val_lo: lo,
+                    val_hi: hi,
+                    full_mask: 0,
+                })
+            },
+        }
+    }
+    metas
+}
+
+/// Non-recursive inline fast path for leaf & 1-hop `PExpr` operands (`Const`, `Local`, `VarScalar`,
+/// `VarSeqLen`, `VarSeqHead`, `VarBitSet`, `BitSetEqConst`, `VarFuncAt`, `LookupTable`).
+/// Eliminates ~70% of recursive calls in `eval_pexpr`!
+@overflow(wrap)
+@inline
+priv fn eval_arg(
+    prog: PackedProgram,
+    metas: [VarMeta],
+    mut st: ExecState,
+    expr_id: u32,
+) -> i64 {
+    match prog.exprs[expr_id.to_u64()] {
+        .AlwaysTrue => 1,
+        .Const(v) => v,
+        .Local(slot) => st.locals[slot.to_u64()],
+        .VarScalar(vi) => st.curr.words[metas[vi.to_u64()].word_idx].to_i64(),
+        .VarBitSet(vi) => st.curr.words[metas[vi.to_u64()].word_idx].to_i64(),
+        .VarSeqLen(vi) => (st.curr.words[metas[vi.to_u64()].word_idx] & 0xff).to_i64(),
+        .VarSeqHead(vi) => {
+            let m = metas[vi.to_u64()]
+            let w = st.curr.words[m.word_idx]
+            if (w & 0xff) == 0 {
+                st.deopt = true
+                return 0
+            }
+            (m.val_lo.to_u64() + ((w >> 8) & 0xff)).to_i64()
+        },
+        .BitSetEqConst(vi, mask) => {
+            if st.curr.words[metas[vi.to_u64()].word_idx] == mask { 1 } else { 0 }
+        },
+        .VarFuncAt(vi, key_e) => {
+            let k = match prog.exprs[key_e.to_u64()] {
+                .Local(slot) => st.locals[slot.to_u64()],
+                .Const(v) => v,
+                _ => eval_pexpr(prog, metas, mut st, key_e),
+            }
+            if st.deopt {
+                return 0
+            }
+            let m = metas[vi.to_u64()]
+            if k < 0 || k.to_u64() >= m.cap_len {
+                st.deopt = true
+                return 0
+            }
+            let raw = packed_func_get_raw(st.curr, m.word_idx, k.to_u64())
+            (m.val_lo.to_u64() + raw).to_i64()
+        },
+        .LookupTable(tid, arg_e) => {
+            let idx = match prog.exprs[arg_e.to_u64()] {
+                .Local(slot) => st.locals[slot.to_u64()],
+                .Const(v) => v,
+                _ => eval_pexpr(prog, metas, mut st, arg_e),
+            }
+            if st.deopt {
+                return 0
+            }
+            let tbl = prog.tables[tid.to_u64()]
+            if idx < 0 || idx.to_u64() >= tbl.len() {
+                -1
+            } else {
+                tbl[idx.to_u64()]
+            }
+        },
+        _ => eval_pexpr(prog, metas, mut st, expr_id),
+    }
+}
+
+/// Evaluates a flat `PExpr` purely on stack (`ExecState`), zero heap allocations.
+/// Only 4 register arguments (`prog`, `metas`, `st`, `expr_id`) -> zero stack spills on arm64!
+@overflow(wrap)
+priv fn eval_pexpr(
+    prog: PackedProgram,
+    metas: [VarMeta],
+    mut st: ExecState,
+    expr_id: u32,
+) -> i64 {
+    match prog.exprs[expr_id.to_u64()] {
+        .AlwaysTrue => 1,
+        .Const(v) => v,
+        .Local(slot) => st.locals[slot.to_u64()],
+        .VarScalar(vi) => st.curr.words[metas[vi.to_u64()].word_idx].to_i64(),
+        .VarBitSet(vi) => st.curr.words[metas[vi.to_u64()].word_idx].to_i64(),
+        .VarFuncAt(vi, key_e) => {
+            let k = eval_arg(prog, metas, mut st, key_e)
+            if st.deopt {
+                return 0
+            }
+            let m = metas[vi.to_u64()]
+            if k < 0 || k.to_u64() >= m.cap_len {
+                st.deopt = true
+                return 0
+            }
+            let raw = packed_func_get_raw(st.curr, m.word_idx, k.to_u64())
+            (m.val_lo.to_u64() + raw).to_i64()
+        },
+        .VarSeqLen(vi) => (st.curr.words[metas[vi.to_u64()].word_idx] & 0xff).to_i64(),
+        .VarSeqHead(vi) => {
+            let m = metas[vi.to_u64()]
+            let w = st.curr.words[m.word_idx]
+            if (w & 0xff) == 0 {
+                st.deopt = true
+                return 0
+            }
+            (m.val_lo.to_u64() + ((w >> 8) & 0xff)).to_i64()
+        },
+        .VarSeqAt(vi, idx_e) => {
+            let idx = eval_arg(prog, metas, mut st, idx_e)
+            if st.deopt {
+                return 0
+            }
+            let m = metas[vi.to_u64()]
+            let len = st.curr.words[m.word_idx] & 0xff
+            if idx < 1 || idx.to_u64() > len {
+                st.deopt = true
+                return 0
+            }
+            let raw = packed_seq_at_raw(st.curr, m.word_idx, (idx - 1).to_u64())
+            (m.val_lo.to_u64() + raw).to_i64()
+        },
+        .BitSetHas(vi, bit_e) => {
+            let b = eval_arg(prog, metas, mut st, bit_e)
+            if st.deopt {
+                return 0
+            }
+            if b < 0 || b >= 64 {
+                return 0
+            }
+            let w = st.curr.words[metas[vi.to_u64()].word_idx]
+            if ((w >> b.to_u64()) & 1) != 0 { 1 } else { 0 }
+        },
+        .BitSetEqConst(vi, mask) => {
+            if st.curr.words[metas[vi.to_u64()].word_idx] == mask { 1 } else { 0 }
+        },
+        .LookupTable(tid, arg_e) => {
+            let idx = eval_arg(prog, metas, mut st, arg_e)
+            if st.deopt {
+                return 0
+            }
+            let tbl = prog.tables[tid.to_u64()]
+            if idx < 0 || idx.to_u64() >= tbl.len() {
+                -1
+            } else {
+                tbl[idx.to_u64()]
+            }
+        },
+        .Unary(op, inner) => {
+            let v = eval_arg(prog, metas, mut st, inner)
+            if st.deopt {
+                return 0
+            }
+            match op {
+                .Not => if v == 0 { 1 } else { 0 },
+                .Neg => -v,
+            }
+        },
+        .Bin(op, lhs_e, rhs_e) => {
+            match op {
+                .And => {
+                    let lv = eval_arg(prog, metas, mut st, lhs_e)
+                    if st.deopt || lv == 0 {
+                        return 0
+                    }
+                    let rv = eval_arg(prog, metas, mut st, rhs_e)
+                    if st.deopt || rv == 0 { 0 } else { 1 }
+                },
+                .Or => {
+                    let lv = eval_arg(prog, metas, mut st, lhs_e)
+                    if st.deopt {
+                        return 0
+                    }
+                    if lv != 0 {
+                        return 1
+                    }
+                    let rv = eval_arg(prog, metas, mut st, rhs_e)
+                    if st.deopt || rv == 0 { 0 } else { 1 }
+                },
+                .Implies => {
+                    let lv = eval_arg(prog, metas, mut st, lhs_e)
+                    if st.deopt {
+                        return 0
+                    }
+                    if lv == 0 {
+                        return 1
+                    }
+                    let rv = eval_arg(prog, metas, mut st, rhs_e)
+                    if st.deopt || rv == 0 { 0 } else { 1 }
+                },
+                _ => {
+                    let lv = eval_arg(prog, metas, mut st, lhs_e)
+                    if st.deopt {
+                        return 0
+                    }
+                    let rv = eval_arg(prog, metas, mut st, rhs_e)
+                    if st.deopt {
+                        return 0
+                    }
+                    match op {
+                        .Iff => if (lv != 0) == (rv != 0) { 1 } else { 0 },
+                        .Eq => if lv == rv { 1 } else { 0 },
+                        .Neq => if lv != rv { 1 } else { 0 },
+                        .Lt => if lv < rv { 1 } else { 0 },
+                        .Le => if lv <= rv { 1 } else { 0 },
+                        .Gt => if lv > rv { 1 } else { 0 },
+                        .Ge => if lv >= rv { 1 } else { 0 },
+                        .Add => lv + rv,
+                        .Sub => lv - rv,
+                        .Mul => lv * rv,
+                        .Div => {
+                            if rv <= 0 {
+                                st.deopt = true
+                                return 0
+                            }
+                            let q = lv / rv
+                            let r = lv % rv
+                            if r < 0 { q - 1 } else { q }
+                        },
+                        .Mod => {
+                            if rv <= 0 {
+                                st.deopt = true
+                                return 0
+                            }
+                            let r = lv % rv
+                            if r < 0 { r + rv } else { r }
+                        },
+                        .BitOr => (lv.to_u64() | rv.to_u64()).to_i64(),
+                        .BitAnd => (lv.to_u64() & rv.to_u64()).to_i64(),
+                        .BitAndNot => (lv.to_u64() & (rv.to_u64() ^ 0xffffffffffffffff)).to_i64(),
+                        .And | .Or | .Implies => 0,
+                    }
+                },
+            }
+        },
+        .If(cond_e, then_e, else_e) => {
+            let c = eval_arg(prog, metas, mut st, cond_e)
+            if st.deopt {
+                return 0
+            }
+            if c != 0 {
+                eval_arg(prog, metas, mut st, then_e)
+            } else {
+                eval_arg(prog, metas, mut st, else_e)
+            }
+        },
+        .LetBind(slot, val_e, body_e) => {
+            let v = eval_arg(prog, metas, mut st, val_e)
+            if st.deopt {
+                return 0
+            }
+            let si = slot.to_u64()
+            let prev = st.locals[si]
+            st.locals[si] = v
+            let res = eval_arg(prog, metas, mut st, body_e)
+            st.locals[si] = prev
+            res
+        },
+        .ForallRange(slot, lo, hi, body_e) => {
+            if lo > hi {
+                return 1
+            }
+            let si = slot.to_u64()
+            let prev = st.locals[si]
+            let x = lo
+            let ok: i64 = 1
+            loop {
+                st.locals[si] = x
+                let b = eval_arg(prog, metas, mut st, body_e)
+                if st.deopt || b == 0 {
+                    ok = 0
+                    break
+                }
+                if x == hi {
+                    break
+                }
+                x += 1
+            }
+            st.locals[si] = prev
+            ok
+        },
+        .ExistsRange(slot, lo, hi, body_e) => {
+            if lo > hi {
+                return 0
+            }
+            let si = slot.to_u64()
+            let prev = st.locals[si]
+            let x = lo
+            let found: i64 = 0
+            loop {
+                st.locals[si] = x
+                let b = eval_arg(prog, metas, mut st, body_e)
+                if st.deopt {
+                    found = 0
+                    break
+                }
+                if b != 0 {
+                    found = 1
+                    break
+                }
+                if x == hi {
+                    break
+                }
+                x += 1
+            }
+            st.locals[si] = prev
+            found
+        },
+    }
+}
+
+/// Executes a single non-branching `PAction` step (`Guard` or `Assign*`) mutating `next` in place.
+/// Returns `true` if execution should continue; returns `false` if guard failed or `st.deopt` fired.
+@overflow(wrap)
+@inline
+priv fn exec_pstep(
+    prog: PackedProgram,
+    metas: [VarMeta],
+    mut st: ExecState,
+    mut next: PackedState,
+    action_id: u32,
+) -> bool {
+    match prog.actions[action_id.to_u64()] {
+        .Guard(e) => {
+            let b = eval_arg(prog, metas, mut st, e)
+            !st.deopt && b != 0
+        },
+        .AssignScalar(vi, val_e) => {
+            let v = eval_arg(prog, metas, mut st, val_e)
+            if st.deopt {
+                return false
+            }
+            let m = metas[vi.to_u64()]
+            if v < m.val_lo || v > m.val_hi {
+                st.deopt = true
+                return false
+            }
+            next.words[m.word_idx] = v.to_u64()
+            true
+        },
+        .AssignFuncExcept(vi, key_e, val_e) => {
+            let k = eval_arg(prog, metas, mut st, key_e)
+            if st.deopt {
+                return false
+            }
+            let v = eval_arg(prog, metas, mut st, val_e)
+            if st.deopt {
+                return false
+            }
+            let m = metas[vi.to_u64()]
+            if k < 0 || k.to_u64() >= m.cap_len || v < m.val_lo || v > m.val_hi {
+                st.deopt = true
+                return false
+            }
+            let byte_val = v.to_u64() - m.val_lo.to_u64()
+            packed_func_set_raw(mut next, m.word_idx, k.to_u64(), byte_val)
+            true
+        },
+        .AssignFuncMap(vi, slot, val_e) => {
+            let m = metas[vi.to_u64()]
+            let si = slot.to_u64()
+            let prev = st.locals[si]
+            for k in 0..m.cap_len {
+                st.locals[si] = k.to_i64()
+                let v = eval_arg(prog, metas, mut st, val_e)
+                if st.deopt || v < m.val_lo || v > m.val_hi {
+                    st.locals[si] = prev
+                    st.deopt = true
+                    return false
+                }
+                let byte_val = v.to_u64() - m.val_lo.to_u64()
+                packed_func_set_raw(mut next, m.word_idx, k, byte_val)
+            }
+            st.locals[si] = prev
+            true
+        },
+        .AssignBitSetInsert(vi, bit_e) => {
+            let b = eval_arg(prog, metas, mut st, bit_e)
+            if st.deopt {
+                return false
+            }
+            let m = metas[vi.to_u64()]
+            if b < 0 || b.to_u64() >= m.cap_len {
+                st.deopt = true
+                return false
+            }
+            packed_bitset_insert(mut next, m.word_idx, b.to_u64())
+            true
+        },
+        .AssignBitSetRemove(vi, bit_e) => {
+            let b = eval_arg(prog, metas, mut st, bit_e)
+            if st.deopt {
+                return false
+            }
+            let m = metas[vi.to_u64()]
+            if b >= 0 && b.to_u64() < m.cap_len {
+                packed_bitset_remove(mut next, m.word_idx, b.to_u64())
+            }
+            true
+        },
+        .AssignBitSetExpr(vi, mask_e) => {
+            let v = eval_arg(prog, metas, mut st, mask_e)
+            if st.deopt {
+                return false
+            }
+            let m = metas[vi.to_u64()]
+            let bits = v.to_u64()
+            if (bits & (m.full_mask ^ 0xffffffffffffffff)) != 0 {
+                st.deopt = true
+                return false
+            }
+            next.words[m.word_idx] = bits
+            true
+        },
+        .AssignSeqAppend(vi, elem_e) => {
+            let v = eval_arg(prog, metas, mut st, elem_e)
+            if st.deopt {
+                return false
+            }
+            let m = metas[vi.to_u64()]
+            if v < m.val_lo || v > m.val_hi {
+                st.deopt = true
+                return false
+            }
+            let byte_val = v.to_u64() - m.val_lo.to_u64()
+            if !packed_seq_append_raw(mut next, m.word_idx, m.num_words, m.cap_len, byte_val) {
+                st.deopt = true
+                return false
+            }
+            true
+        },
+        .AssignSeqTail(vi) => {
+            let m = metas[vi.to_u64()]
+            if !packed_seq_tail(mut next, m.word_idx, m.num_words) {
+                st.deopt = true
+                return false
+            }
+            true
+        },
+        .AssignSeqEmpty(vi) => {
+            let m = metas[vi.to_u64()]
+            packed_seq_clear(mut next, m.word_idx, m.num_words)
+            true
+        },
+        _ => {
+            st.deopt = true
+            false
+        },
+    }
+}
+
+@inline
+priv fn is_branching_paction(a: PAction) -> bool {
+    match a {
+        .Seq(_) | .Choice(_) | .ExistsRange(_, _, _, _) | .ExistsTwo(_, _, _, _) | .If(_, _, _) | .LetBind(_, _, _) => true,
+        _ => false,
+    }
+}
+
+/// Fast path when `next` has NOT yet been mutated (`next == st.curr`):
+/// traverses `Choice`/`Exists*`/`If`/`LetBind` and evaluates leading `Guard`s in `Seq`
+/// with ZERO 64-byte `PackedState` copies! Only copies `st.curr` once an `Assign*` actually runs.
+@overflow(wrap)
+priv fn exec_paction_fresh(
+    prog: PackedProgram,
+    metas: [VarMeta],
+    mut st: ExecState,
+    action_id: u32,
+    mut out: Vec<PackedState>,
+) {
+    match prog.actions[action_id.to_u64()] {
+        .Seq(steps) => {
+            let n = steps.len()
+            if n == 0 {
+                out.push(st.curr)
+                return
+            }
+            // Evaluate all leading Guards without copying `st.curr`!
+            let idx: u64 = 0
+            while idx < n {
+                if prog.actions[steps[idx].to_u64()] is .Guard(e) {
+                    let b = eval_arg(prog, metas, mut st, e)
+                    if st.deopt || b == 0 {
+                        return
+                    }
+                    idx += 1
+                } else {
+                    break
+                }
+            }
+            if idx == n {
+                // All steps were Guards and all passed -> UNCHANGED transition!
+                out.push(st.curr)
+                return
+            }
+            if idx == n - 1 && is_branching_paction(prog.actions[steps[idx].to_u64()]) {
+                // Tail is branching and nothing was mutated yet -> stay on zero-copy fresh path!
+                exec_paction_fresh(prog, metas, mut st, steps[idx], mut out)
+                return
+            }
+            // All leading guards passed! Copy `st.curr` ONCE and execute mutations.
+            let cur_next = st.curr
+            while idx < n - 1 {
+                if !exec_pstep(prog, metas, mut st, mut cur_next, steps[idx]) {
+                    return
+                }
+                idx += 1
+            }
+            let last_id = steps[n - 1]
+            if is_branching_paction(prog.actions[last_id.to_u64()]) {
+                exec_paction_dirty(prog, metas, mut st, cur_next, last_id, mut out)
+            } else if exec_pstep(prog, metas, mut st, mut cur_next, last_id) {
+                out.push(cur_next)
+            }
+        },
+        .Choice(branches) => {
+            for b in branches {
+                exec_paction_fresh(prog, metas, mut st, b, mut out)
+                if st.deopt {
+                    return
+                }
+            }
+        },
+        .ExistsRange(slot, lo, hi, body) => {
+            if lo <= hi {
+                let si = slot.to_u64()
+                let prev = st.locals[si]
+                let x = lo
+                loop {
+                    st.locals[si] = x
+                    exec_paction_fresh(prog, metas, mut st, body, mut out)
+                    if st.deopt || x == hi {
+                        break
+                    }
+                    x += 1
+                }
+                st.locals[si] = prev
+            }
+        },
+        .ExistsTwo(slot, e0, e1, body) => {
+            let v0 = eval_arg(prog, metas, mut st, e0)
+            if st.deopt {
+                return
+            }
+            let v1 = eval_arg(prog, metas, mut st, e1)
+            if st.deopt {
+                return
+            }
+            let si = slot.to_u64()
+            let prev = st.locals[si]
+            st.locals[si] = v0
+            exec_paction_fresh(prog, metas, mut st, body, mut out)
+            if !st.deopt && v1 != v0 {
+                st.locals[si] = v1
+                exec_paction_fresh(prog, metas, mut st, body, mut out)
+            }
+            st.locals[si] = prev
+        },
+        .If(cond_e, then_a, else_a) => {
+            let c = eval_arg(prog, metas, mut st, cond_e)
+            if st.deopt {
+                return
+            }
+            if c != 0 {
+                exec_paction_fresh(prog, metas, mut st, then_a, mut out)
+            } else {
+                exec_paction_fresh(prog, metas, mut st, else_a, mut out)
+            }
+        },
+        .LetBind(slot, val_e, body_a) => {
+            let v = eval_arg(prog, metas, mut st, val_e)
+            if st.deopt {
+                return
+            }
+            let si = slot.to_u64()
+            let prev = st.locals[si]
+            st.locals[si] = v
+            exec_paction_fresh(prog, metas, mut st, body_a, mut out)
+            st.locals[si] = prev
+        },
+        .Guard(e) => {
+            let b = eval_arg(prog, metas, mut st, e)
+            if !st.deopt && b != 0 {
+                out.push(st.curr)
+            }
+        },
+        _ => {
+            let cur_next = st.curr
+            if exec_pstep(prog, metas, mut st, mut cur_next, action_id) {
+                out.push(cur_next)
+            }
+        },
+    }
+}
+
+/// Slow path when a `Seq` already mutated `next` before entering a branching tail.
+@overflow(wrap)
+priv fn exec_paction_dirty(
+    prog: PackedProgram,
+    metas: [VarMeta],
+    mut st: ExecState,
+    next: PackedState,
+    action_id: u32,
+    mut out: Vec<PackedState>,
+) {
+    match prog.actions[action_id.to_u64()] {
+        .Seq(steps) => {
+            let n = steps.len()
+            if n == 0 {
+                out.push(next)
+                return
+            }
+            let cur_next = next
+            for i in 0..(n - 1) {
+                if !exec_pstep(prog, metas, mut st, mut cur_next, steps[i]) {
+                    return
+                }
+            }
+            let last_id = steps[n - 1]
+            if is_branching_paction(prog.actions[last_id.to_u64()]) {
+                exec_paction_dirty(prog, metas, mut st, cur_next, last_id, mut out)
+            } else if exec_pstep(prog, metas, mut st, mut cur_next, last_id) {
+                out.push(cur_next)
+            }
+        },
+        .Choice(branches) => {
+            for b in branches {
+                exec_paction_dirty(prog, metas, mut st, next, b, mut out)
+                if st.deopt {
+                    return
+                }
+            }
+        },
+        .ExistsRange(slot, lo, hi, body) => {
+            if lo <= hi {
+                let si = slot.to_u64()
+                let prev = st.locals[si]
+                let x = lo
+                loop {
+                    st.locals[si] = x
+                    exec_paction_dirty(prog, metas, mut st, next, body, mut out)
+                    if st.deopt || x == hi {
+                        break
+                    }
+                    x += 1
+                }
+                st.locals[si] = prev
+            }
+        },
+        .ExistsTwo(slot, e0, e1, body) => {
+            let v0 = eval_arg(prog, metas, mut st, e0)
+            if st.deopt {
+                return
+            }
+            let v1 = eval_arg(prog, metas, mut st, e1)
+            if st.deopt {
+                return
+            }
+            let si = slot.to_u64()
+            let prev = st.locals[si]
+            st.locals[si] = v0
+            exec_paction_dirty(prog, metas, mut st, next, body, mut out)
+            if !st.deopt && v1 != v0 {
+                st.locals[si] = v1
+                exec_paction_dirty(prog, metas, mut st, next, body, mut out)
+            }
+            st.locals[si] = prev
+        },
+        .If(cond_e, then_a, else_a) => {
+            let c = eval_arg(prog, metas, mut st, cond_e)
+            if st.deopt {
+                return
+            }
+            if c != 0 {
+                exec_paction_dirty(prog, metas, mut st, next, then_a, mut out)
+            } else {
+                exec_paction_dirty(prog, metas, mut st, next, else_a, mut out)
+            }
+        },
+        .LetBind(slot, val_e, body_a) => {
+            let v = eval_arg(prog, metas, mut st, val_e)
+            if st.deopt {
+                return
+            }
+            let si = slot.to_u64()
+            let prev = st.locals[si]
+            st.locals[si] = v
+            exec_paction_dirty(prog, metas, mut st, next, body_a, mut out)
+            st.locals[si] = prev
+        },
+        _ => {
+            let cur_next = next
+            if exec_pstep(prog, metas, mut st, mut cur_next, action_id) {
+                out.push(cur_next)
+            }
+        },
+    }
+}
+
+/// Top-level packed `Next` transition execution: populates `out` with all successor states.
+@inline
+priv fn exec_paction(
+    prog: PackedProgram,
+    metas: [VarMeta],
+    curr: PackedState,
+    mut st: ExecState,
+    mut out: Vec<PackedState>,
+) {
+    st.curr = curr
+    exec_paction_fresh(prog, metas, mut st, prog.next_action, mut out)
+}
+
+/// Evaluates all packed `CONSTRAINT`s on `state`. Returns `true` iff every constraint holds.
+@inline
+priv fn check_packed_constraints(
+    prog: PackedProgram,
+    metas: [VarMeta],
+    state: PackedState,
+    mut st: ExecState,
+) -> bool {
+    st.curr = state
+    for cid in prog.constraints {
+        let b = eval_arg(prog, metas, mut st, cid)
+        if st.deopt || b == 0 {
+            return false
+        }
+    }
+    true
+}
+
+/// Evaluates all packed `INVARIANT`s on `state`. Returns the index of the first violated invariant,
+/// or `-1` if all hold (or if `st.deopt` fired).
+@inline
+priv fn check_packed_invariants_idx(
+    prog: PackedProgram,
+    metas: [VarMeta],
+    state: PackedState,
+    mut st: ExecState,
+) -> i64 {
+    st.curr = state
+    let n = prog.invariants.len()
+    for i in 0..n {
+        let eid = prog.invariants[i].expr
+        if prog.exprs[eid.to_u64()] is .AlwaysTrue {
+            continue
+        }
+        let b = eval_arg(prog, metas, mut st, eid)
+        if st.deopt {
+            return -1
+        }
+        if b == 0 {
+            return i.to_i64()
+        }
+    }
+    -1
+}

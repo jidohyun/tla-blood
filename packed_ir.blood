@@ -1,0 +1,112 @@
+namespace tla_blood
+
+/// Maximum number of local `i64` registers available in the stack register file (`[i64; 16]`).
+pub const MAX_PACKED_LOCALS: u64 = 16
+
+@derive(Copy, Eq, Show)
+pub enum PUnary {
+    Not
+    Neg
+}
+
+@derive(Copy, Eq, Show)
+pub enum PBin {
+    And
+    Or
+    Implies
+    Iff
+    Eq
+    Neq
+    Lt
+    Le
+    Gt
+    Ge
+    Add
+    Sub
+    Mul
+    Div
+    Mod
+    BitOr
+    BitAnd
+    BitAndNot
+}
+
+/// Flat zero-boxing expression IR.
+///
+/// Every `PExpr` evaluates to an `i64`:
+/// - `Bool`: `0` (false) or `1` (true)
+/// - `Enum`: canonical index `0..(N - 1)`
+/// - `IntRange`: raw signed integer value
+/// - `BitSet`: `u64` bitmask bitcast to `i64`
+///
+/// All variable-reading nodes (`Var*`, `BitSetHas`, `BitSetEqConst`) ALWAYS read from `curr`.
+@derive(Copy, Eq)
+pub enum PExpr {
+    AlwaysTrue
+    Const(i64)
+    Local(u32)
+    VarScalar(u32)
+    VarBitSet(u32)
+    VarFuncAt(u32, u32)
+    VarSeqLen(u32)
+    VarSeqHead(u32)
+    VarSeqAt(u32, u32)
+    BitSetHas(u32, u32)
+    BitSetEqConst(u32, u64)
+    LookupTable(u32, u32)
+    Unary(PUnary, u32)
+    Bin(PBin, u32, u32)
+    If(u32, u32, u32)
+    LetBind(u32, u32, u32)
+    ForallRange(u32, i64, i64, u32)
+    ExistsRange(u32, i64, i64, u32)
+}
+
+/// Flat action IR executed directly on stack `curr`/`next: PackedState` and `locals: [i64; 16]`.
+///
+/// Execution invariants guaranteed by `compile_packed`:
+/// - `next` starts as a copy of `curr`; every variable is written at most once per path,
+///   and every unwritten variable is explicitly `UNCHANGED`.
+/// - All `PExpr` reads read `curr`; all `Assign*` nodes read base state from `curr` and write `next`.
+/// - In `Seq(steps)`, `steps[0..len-1]` are strictly non-branching (`Guard` or `Assign*`), and
+///   ONLY the final item `steps[len-1]` may be a branching node (`Choice`, `ExistsRange`,
+///   `ExistsTwo`, `If`, `LetBind`, `Seq`). If all items are non-branching, `Seq` emits `next`.
+/// - `AssignFuncMap(var_idx, local_slot, val_expr)` iterates `k` in `0..domain_len`, sets
+///   `locals[local_slot] = k.to_i64()`, evaluates `val_expr`, and stores into `next`'s slot `k`.
+/// - Any out-of-domain write, invalid `Head`/`Tail`/`VarSeqAt`/`VarFuncAt` index, `Append` at
+///   `len >= cap_len`, or `Div`/`Mod` by `<= 0` sets `deopt = true` and aborts packed execution.
+pub enum PAction {
+    Guard(u32)
+    Seq(Vec<u32>)
+    Choice(Vec<u32>)
+    ExistsRange(u32, i64, i64, u32)
+    ExistsTwo(u32, u32, u32, u32)
+    If(u32, u32, u32)
+    LetBind(u32, u32, u32)
+    AssignScalar(u32, u32)
+    AssignFuncExcept(u32, u32, u32)
+    AssignFuncMap(u32, u32, u32)
+    AssignBitSetInsert(u32, u32)
+    AssignBitSetRemove(u32, u32)
+    AssignBitSetExpr(u32, u32)
+    AssignSeqAppend(u32, u32)
+    AssignSeqTail(u32)
+    AssignSeqEmpty(u32)
+}
+
+pub struct PackedInvariant {
+    pub name: str
+    pub expr: u32
+}
+
+pub struct PackedProgram {
+    pub layout: PackedLayout
+    pub exprs: Vec<PExpr>
+    pub actions: Vec<PAction>
+    pub tables: Vec<Vec<i64>>
+    pub init_states: Vec<PackedState>
+    pub next_action: u32
+    pub constraints: Vec<u32>
+    pub invariants: Vec<PackedInvariant>
+    pub check_deadlock: bool
+}

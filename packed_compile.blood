@@ -1,0 +1,2814 @@
+namespace tla_blood
+
+priv const MAX_COMPILE_DEPTH: u32 = 16
+priv const MAX_PACKED_ACTIONS: u64 = 4096
+priv const MAX_PACKED_EXPRS: u64 = 8192
+priv const MAX_LOOKUP_DOMAIN: u64 = 64
+
+priv enum PValType {
+    Bool
+    Int
+    Enum(Vec<Val>)
+    BitSet(Vec<Val>)
+}
+
+priv struct TypedExpr {
+    id: u32
+    ty: PValType
+}
+
+priv enum BoundLocal {
+    Reg {
+        slot: u32
+        ty: PValType
+        has_bounds: bool
+        lo: i64
+        hi: i64
+    }
+    ExprAlias {
+        id: u32
+        ty: PValType
+    }
+    ConstAlias(Val)
+}
+
+priv struct CompileEnv {
+    frame: Vec<Option<BoundLocal>>
+    next_reg: u32
+    at_expr: Option<TypedExpr>
+    call_depth: u32
+}
+
+priv struct PendingConj {
+    expr_id: u32
+    frame: Vec<Option<BoundLocal>>
+    call_depth: u32
+}
+
+priv struct PackedCompiler {
+    layout: PackedLayout
+    exprs: Vec<PExpr>
+    actions: Vec<PAction>
+    tables: Vec<Vec<i64>>
+}
+
+priv fn PackedCompiler.push_expr(mut pc: PackedCompiler, e: PExpr) -> Option<u32> {
+    if pc.exprs.len() >= MAX_PACKED_EXPRS {
+        return .None
+    }
+    let id = pc.exprs.len().to_u32()
+    pc.exprs.push(e)
+    .Some(id)
+}
+
+priv fn PackedCompiler.push_action(mut pc: PackedCompiler, move a: PAction) -> Option<u32> {
+    if pc.actions.len() >= MAX_PACKED_ACTIONS {
+        return .None
+    }
+    let id = pc.actions.len().to_u32()
+    pc.actions.push(move a)
+    .Some(id)
+}
+
+priv fn PackedCompiler.intern_table(mut pc: PackedCompiler, move tbl: Vec<i64>) -> u32 {
+    for i in 0..pc.tables.len() {
+        let existing = pc.tables[i]
+        if existing.len() == tbl.len() {
+            let same = for j in 0..existing.len() {
+                if existing[j] != tbl[j] {
+                    break false
+                }
+            } else {
+                true
+            }
+            if same {
+                return i.to_u32()
+            }
+        }
+    }
+    let id = pc.tables.len().to_u32()
+    pc.tables.push(move tbl)
+    id
+}
+
+priv fn CompileEnv.empty() -> CompileEnv {
+    CompileEnv {
+        frame: [],
+        next_reg: 0,
+        at_expr: .None,
+        call_depth: 0,
+    }
+}
+
+priv fn CompileEnv.set_local(mut env: CompileEnv, orig_slot: u32, move b: BoundLocal) {
+    let idx = orig_slot.to_u64()
+    let need = idx + 1
+    if env.frame.len() < need {
+        env.frame.reserve(need - env.frame.len())
+        while env.frame.len() < need {
+            env.frame.push(.None)
+        }
+    }
+    env.frame[idx] = .Some(move b)
+}
+
+priv fn CompileEnv.get_local(env: CompileEnv, orig_slot: u32) -> Option<BoundLocal> {
+    let idx = orig_slot.to_u64()
+    if idx < env.frame.len() {
+        env.frame[idx].clone()
+    } else {
+        .None
+    }
+}
+
+priv fn CompileEnv.alloc_reg(mut env: CompileEnv) -> Option<u32> {
+    if env.next_reg.to_u64() >= MAX_PACKED_LOCALS {
+        return .None
+    }
+    let r = env.next_reg
+    env.next_reg += 1
+    .Some(r)
+}
+
+// ============================================================================
+// Helper utilities on Val slices, ScalarKind, and PValType
+// ============================================================================
+
+priv fn vals_eq_slice(a: [Val], b: [Val]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if !eq_val(a[i], b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn vals_subset_of(sub: [Val], sup: [Val]) -> bool {
+    for v in sub {
+        if lookup_val_index(sup, v).is_none() {
+            return false
+        }
+    }
+    true
+}
+
+priv fn scalar_kind_to_val_type(kind: ScalarKind) -> PValType {
+    match kind {
+        .Bool => .Bool,
+        .IntRange(_, _) => .Int,
+        .Enum(vals) => .Enum(vals.clone()),
+    }
+}
+
+priv fn scalar_kind_subset_of_vals(kind: ScalarKind, sup: [Val]) -> bool {
+    match kind {
+        .Bool => {
+            lookup_val_index(sup, Val.Bool(false)).is_some()
+                && lookup_val_index(sup, Val.Bool(true)).is_some()
+        },
+        .Enum(vals) => vals_subset_of(vals, sup),
+        .IntRange(lo, hi) => {
+            let n = interval_len(lo, hi)
+            if n == 0 || n > sup.len() {
+                return false
+            }
+            for k in 0..n {
+                if lookup_val_index(sup, Val.Int(interval_elem(lo, k))).is_none() {
+                    return false
+                }
+            }
+            true
+        },
+    }
+}
+
+priv fn vals_as_contiguous_int_range(vals: [Val]) -> Option<(i64, i64)> {
+    let n = vals.len()
+    if n == 0 {
+        return .None
+    }
+    let .Int(first) = vals[0] else {
+        return .None
+    }
+    for i in 1..n {
+        let .Int(cur) = vals[i] else {
+            return .None
+        }
+        if cur != interval_elem(first, i) {
+            return .None
+        }
+    }
+    .Some((first, interval_elem(first, n - 1)))
+}
+
+priv fn vals_is_bool_set(vals: [Val]) -> bool {
+    vals.len() == 2 && vals[0] is .Bool(false) && vals[1] is .Bool(true)
+}
+
+priv fn vals_all_ints(vals: [Val]) -> Option<Vec<i64>> {
+    let out: Vec<i64> = Vec.with_capacity(vals.len())
+    for v in vals {
+        let .Int(n) = v else {
+            return .None
+        }
+        out.push(n)
+    }
+    .Some(move out)
+}
+
+priv fn bitset_mask_exact(universe: [Val], elems: [Val]) -> Option<u64> {
+    let mask: u64 = 0
+    for e in elems {
+        let .Some(bit) = lookup_val_index(universe, e) else {
+            return .None
+        }
+        if bit >= 64 {
+            return .None
+        }
+        mask = mask | (1u64 << bit)
+    }
+    .Some(mask)
+}
+
+priv fn bitset_mask_intersect(universe: [Val], elems: [Val]) -> u64 {
+    let mask: u64 = 0
+    for e in elems {
+        if lookup_val_index(universe, e) is .Some(bit) {
+            if bit < 64 {
+                mask = mask | (1u64 << bit)
+            }
+        }
+    }
+    mask
+}
+
+// ============================================================================
+// Constant evaluation with ConstAlias / single-parameter substitution
+// ============================================================================
+
+priv fn tla_div_i64(a: i64, b: i64) -> Option<i64> {
+    if b <= 0 {
+        return .None
+    }
+    let q = a / b
+    let r = a % b
+    if r < 0 { .Some(q - 1) } else { .Some(q) }
+}
+
+priv fn tla_mod_i64(a: i64, b: i64) -> Option<i64> {
+    if b <= 0 {
+        return .None
+    }
+    let r = a % b
+    if r < 0 { .Some(r + b) } else { .Some(r) }
+}
+
+priv fn eval_const_with_subst(
+    cm: CompiledModule,
+    expr_id: u32,
+    frame: [Option<BoundLocal>],
+    has_sub: bool,
+    sub_orig_slot: u32,
+    sub_val: Val,
+    depth: u32,
+) -> Option<Val> {
+    if depth > MAX_COMPILE_DEPTH {
+        return .None
+    }
+    let idx = expr_id.to_u64()
+    if idx >= cm.exprs.len() {
+        return .None
+    }
+    match cm.exprs[idx] {
+        .Lit(v) => .Some(clone_val(v)),
+        .Local(s) => {
+            if has_sub && s == sub_orig_slot {
+                return .Some(clone_val(sub_val))
+            }
+            let si = s.to_u64()
+            if si < frame.len() {
+                if frame[si] is .Some(.ConstAlias(v)) {
+                    return .Some(clone_val(v))
+                }
+            }
+            .None
+        },
+        .BuiltinSet(bs) => {
+            if bs == .Boolean {
+                .Some(Val.Set([Val.Bool(false), Val.Bool(true)]))
+            } else {
+                .None
+            }
+        },
+        .CallOp(op_id, args) => {
+            let oi = op_id.to_u64()
+            if oi >= cm.ops.len() {
+                return .None
+            }
+            let op = cm.ops[oi]
+            if args.len() != op.param_count.to_u64() {
+                return .None
+            }
+            let callee_frame: Vec<Option<BoundLocal>> = Vec.with_capacity(args.len())
+            for a in args {
+                let .Some(av) = eval_const_with_subst(cm, a, frame, has_sub, sub_orig_slot, sub_val, depth + 1) else {
+                    return .None
+                }
+                callee_frame.push(.Some(.ConstAlias(move av)))
+            }
+            eval_const_with_subst(cm, op.body, callee_frame, false, 0, Val.Bool(false), depth + 1)
+        },
+        .Unary(op, inner) => {
+            let .Some(v) = eval_const_with_subst(cm, inner, frame, has_sub, sub_orig_slot, sub_val, depth + 1) else {
+                return .None
+            }
+            match op {
+                .Neg => if v is .Int(n) { .Some(Val.Int(-n)) } else { .None },
+                .Not => if v is .Bool(b) { .Some(Val.Bool(!b)) } else { .None },
+                _ => .None,
+            }
+        },
+        .Bin(op, lhs_id, rhs_id) => {
+            let .Some(lv) = eval_const_with_subst(cm, lhs_id, frame, has_sub, sub_orig_slot, sub_val, depth + 1) else {
+                return .None
+            }
+            let .Some(rv) = eval_const_with_subst(cm, rhs_id, frame, has_sub, sub_orig_slot, sub_val, depth + 1) else {
+                return .None
+            }
+            match op {
+                .Add => if lv is .Int(a) && rv is .Int(b) { .Some(Val.Int(a + b)) } else { .None },
+                .Sub => if lv is .Int(a) && rv is .Int(b) { .Some(Val.Int(a - b)) } else { .None },
+                .Mul => if lv is .Int(a) && rv is .Int(b) { .Some(Val.Int(a * b)) } else { .None },
+                .Div => {
+                    if lv is .Int(a) && rv is .Int(b) {
+                        if tla_div_i64(a, b) is .Some(q) { .Some(Val.Int(q)) } else { .None }
+                    } else {
+                        .None
+                    }
+                },
+                .Mod => {
+                    if lv is .Int(a) && rv is .Int(b) {
+                        if tla_mod_i64(a, b) is .Some(m) { .Some(Val.Int(m)) } else { .None }
+                    } else {
+                        .None
+                    }
+                },
+                .DotDot => if lv is .Int(a) && rv is .Int(b) { .Some(Val.Interval(a, b)) } else { .None },
+                .Cup => .Some(val_set_union(lv, rv)),
+                .Cap => .Some(val_set_inter(lv, rv)),
+                .SetMinus => .Some(val_set_diff(lv, rv)),
+                .Eq => .Some(Val.Bool(eq_val(lv, rv))),
+                .Neq => .Some(Val.Bool(!eq_val(lv, rv))),
+                .Lt => if lv is .Int(a) && rv is .Int(b) { .Some(Val.Bool(a < b)) } else { .None },
+                .Le => if lv is .Int(a) && rv is .Int(b) { .Some(Val.Bool(a <= b)) } else { .None },
+                .Gt => if lv is .Int(a) && rv is .Int(b) { .Some(Val.Bool(a > b)) } else { .None },
+                .Ge => if lv is .Int(a) && rv is .Int(b) { .Some(Val.Bool(a >= b)) } else { .None },
+                .And => if lv is .Bool(a) && rv is .Bool(b) { .Some(Val.Bool(a && b)) } else { .None },
+                .Or => if lv is .Bool(a) && rv is .Bool(b) { .Some(Val.Bool(a || b)) } else { .None },
+                _ => .None,
+            }
+        },
+        .Record(fields) => {
+            let keys: Vec<Val> = Vec.with_capacity(fields.len())
+            let vals: Vec<Val> = Vec.with_capacity(fields.len())
+            for f in fields {
+                let .Some(fv) = eval_const_with_subst(cm, f.expr, frame, has_sub, sub_orig_slot, sub_val, depth + 1) else {
+                    return .None
+                }
+                keys.push(Val.Str(f.name.clone()))
+                vals.push(move fv)
+            }
+            .Some(val_func_from_pairs(move keys, move vals))
+        },
+        .Tuple(ids) => {
+            let elems: Vec<Val> = Vec.with_capacity(ids.len())
+            for id in ids {
+                let .Some(ev) = eval_const_with_subst(cm, id, frame, has_sub, sub_orig_slot, sub_val, depth + 1) else {
+                    return .None
+                }
+                elems.push(move ev)
+            }
+            .Some(Val.Seq(move elems))
+        },
+        .SetEnum(ids) => {
+            let elems: Vec<Val> = Vec.with_capacity(ids.len())
+            for id in ids {
+                let .Some(ev) = eval_const_with_subst(cm, id, frame, has_sub, sub_orig_slot, sub_val, depth + 1) else {
+                    return .None
+                }
+                elems.push(move ev)
+            }
+            .Some(val_set_from_vec(move elems))
+        },
+        .If(c, t, e) => {
+            let .Some(cv) = eval_const_with_subst(cm, c, frame, has_sub, sub_orig_slot, sub_val, depth + 1) else {
+                return .None
+            }
+            let .Bool(b) = cv else {
+                return .None
+            }
+            if b {
+                eval_const_with_subst(cm, t, frame, has_sub, sub_orig_slot, sub_val, depth + 1)
+            } else {
+                eval_const_with_subst(cm, e, frame, has_sub, sub_orig_slot, sub_val, depth + 1)
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn eval_const_in_env(cm: CompiledModule, expr_id: u32, env: CompileEnv) -> Option<Val> {
+    if eval_const_with_subst(cm, expr_id, env.frame, false, 0, Val.Bool(false), 0) is .Some(v) {
+        return .Some(move v)
+    }
+    eval_const_val(cm, expr_id)
+}
+
+priv fn eval_const_set_in_env(cm: CompiledModule, expr_id: u32, env: CompileEnv) -> Option<Vec<Val>> {
+    if eval_const_set(cm, expr_id) is .Some(xs) {
+        return .Some(move xs)
+    }
+    let .Some(v) = eval_const_with_subst(cm, expr_id, env.frame, false, 0, Val.Bool(false), 0) else {
+        return .None
+    }
+    match v {
+        .Set(elems) => .Some(move elems),
+        .Interval(lo, hi) => {
+            if interval_len(lo, hi) <= 1024 {
+                .Some(val_set_elems(Val.Interval(lo, hi)))
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+}
+
+/// Collects the single runtime local slot (in `env.frame`) referenced by a pure parameterized
+/// expression (such as `[kind |-> "prepared", from |-> participant]`).
+/// Returns `false` if the expression references state variables, `@`, >1 distinct runtime locals,
+/// or unsupported nodes.
+priv fn collect_single_runtime_local(
+    cm: CompiledModule,
+    expr_id: u32,
+    env: CompileEnv,
+    mut found: Option<u32>,
+    depth: u32,
+) -> bool {
+    if depth > MAX_COMPILE_DEPTH {
+        return false
+    }
+    let idx = expr_id.to_u64()
+    if idx >= cm.exprs.len() {
+        return false
+    }
+    match cm.exprs[idx] {
+        .Lit(_) | .BuiltinSet(_) => true,
+        .Local(s) => {
+            let .Some(bl) = env.get_local(s) else {
+                return false
+            }
+            match bl {
+                .ConstAlias(_) => true,
+                .Reg { .. } => {
+                    if found is .Some(prev) {
+                        prev == s
+                    } else {
+                        found = .Some(s)
+                        true
+                    }
+                },
+                .ExprAlias { .. } => false,
+            }
+        },
+        .Unary(_, inner) => collect_single_runtime_local(cm, inner, env, mut found, depth + 1),
+        .Bin(_, a, b) => {
+            collect_single_runtime_local(cm, a, env, mut found, depth + 1)
+                && collect_single_runtime_local(cm, b, env, mut found, depth + 1)
+        },
+        .Record(fields) => {
+            for f in fields {
+                if !collect_single_runtime_local(cm, f.expr, env, mut found, depth + 1) {
+                    return false
+                }
+            }
+            true
+        },
+        .Tuple(xs) | .SetEnum(xs) => {
+            for x in xs {
+                if !collect_single_runtime_local(cm, x, env, mut found, depth + 1) {
+                    return false
+                }
+            }
+            true
+        },
+        .If(c, t, e) => {
+            collect_single_runtime_local(cm, c, env, mut found, depth + 1)
+                && collect_single_runtime_local(cm, t, env, mut found, depth + 1)
+                && collect_single_runtime_local(cm, e, env, mut found, depth + 1)
+        },
+        .CallOp(op_id, args) => {
+            let oi = op_id.to_u64()
+            if oi >= cm.ops.len() || args.len() != cm.ops[oi].param_count.to_u64() {
+                return false
+            }
+            for a in args {
+                if !collect_single_runtime_local(cm, a, env, mut found, depth + 1) {
+                    return false
+                }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn cexpr_uses_local_slot(cm: CompiledModule, expr_id: u32, target_slot: u32, depth: u32) -> bool {
+    if depth > MAX_COMPILE_DEPTH {
+        return true
+    }
+    let idx = expr_id.to_u64()
+    if idx >= cm.exprs.len() {
+        return false
+    }
+    match cm.exprs[idx] {
+        .Local(s) => s == target_slot,
+        .Lit(_) | .Var(_) | .PrimedVar(_) | .At | .BuiltinSet(_) | .UnchangedSlots(_) => false,
+        .Unary(_, inner) | .SeqSet(inner) | .UnchangedExpr(inner) | .FieldAccess(inner, _) | .SelectSeq(inner, _) => {
+            cexpr_uses_local_slot(cm, inner, target_slot, depth + 1)
+        },
+        .Bin(_, a, b) | .FuncSet(a, b) => {
+            cexpr_uses_local_slot(cm, a, target_slot, depth + 1)
+                || cexpr_uses_local_slot(cm, b, target_slot, depth + 1)
+        },
+        .PrimedEq(_, b) | .PrimedIn(_, b) => cexpr_uses_local_slot(cm, b, target_slot, depth + 1),
+        .AndList(xs) | .OrList(xs) | .SetEnum(xs) | .Tuple(xs) | .CallOp(_, xs) | .CallBuiltin(_, xs) => {
+            for x in xs {
+                if cexpr_uses_local_slot(cm, x, target_slot, depth + 1) {
+                    return true
+                }
+            }
+            false
+        },
+        .FuncApply(t, args) => {
+            if cexpr_uses_local_slot(cm, t, target_slot, depth + 1) {
+                return true
+            }
+            for a in args {
+                if cexpr_uses_local_slot(cm, a, target_slot, depth + 1) {
+                    return true
+                }
+            }
+            false
+        },
+        .If(c, t, e) => {
+            cexpr_uses_local_slot(cm, c, target_slot, depth + 1)
+                || cexpr_uses_local_slot(cm, t, target_slot, depth + 1)
+                || cexpr_uses_local_slot(cm, e, target_slot, depth + 1)
+        },
+        .LetBind(slot, rhs, body) => {
+            if cexpr_uses_local_slot(cm, rhs, target_slot, depth + 1) {
+                return true
+            }
+            if slot == target_slot {
+                return false
+            }
+            cexpr_uses_local_slot(cm, body, target_slot, depth + 1)
+        },
+        .Choose(slot, dom, pred) | .SetFilter(slot, dom, pred) => {
+            if cexpr_uses_local_slot(cm, dom, target_slot, depth + 1) {
+                return true
+            }
+            if slot == target_slot {
+                return false
+            }
+            cexpr_uses_local_slot(cm, pred, target_slot, depth + 1)
+        },
+        .Exists(bs, body) | .Forall(bs, body) | .FuncLit(bs, body) | .SetMap(body, bs) => {
+            for b in bs {
+                if cexpr_uses_local_slot(cm, b.domain, target_slot, depth + 1) {
+                    return true
+                }
+                for s in b.slots {
+                    if s == target_slot {
+                        return false
+                    }
+                }
+            }
+            cexpr_uses_local_slot(cm, body, target_slot, depth + 1)
+        },
+        .Record(fs) | .RecordSet(fs) => {
+            for f in fs {
+                if cexpr_uses_local_slot(cm, f.expr, target_slot, depth + 1) {
+                    return true
+                }
+            }
+            false
+        },
+        .Except(base, ups) => {
+            if cexpr_uses_local_slot(cm, base, target_slot, depth + 1) {
+                return true
+            }
+            for u in ups {
+                if cexpr_uses_local_slot(cm, u.value, target_slot, depth + 1) {
+                    return true
+                }
+                for seg in u.path {
+                    if seg is .Index(idxs) {
+                        for ie in idxs {
+                            if cexpr_uses_local_slot(cm, ie, target_slot, depth + 1) {
+                                return true
+                            }
+                        }
+                    }
+                }
+            }
+            false
+        },
+    }
+}
+
+// ============================================================================
+// Targeted expression lowering (ScalarKind, DenseFunc domain, BitSet element)
+// ============================================================================
+
+priv fn compile_for_scalar_kind(
+    mut pc: PackedCompiler,
+    cm: CompiledModule,
+    expr_id: u32,
+    target: ScalarKind,
+    env: CompileEnv,
+) -> Option<u32> {
+    let idx = expr_id.to_u64()
+    if idx >= cm.exprs.len() {
+        return .None
+    }
+    // Propagate target into IF branches so `IF c THEN "a" ELSE "b"` resolves cleanly.
+    if cm.exprs[idx] is .If(c_id, t_id, e_id) {
+        let .Some(cid) = compile_bool_pexpr(mut pc, cm, c_id, env) else { return .None }
+        let .Some(tid) = compile_for_scalar_kind(mut pc, cm, t_id, target, env) else { return .None }
+        let .Some(eid) = compile_for_scalar_kind(mut pc, cm, e_id, target, env) else { return .None }
+        return pc.push_expr(.If(cid, tid, eid))
+    }
+    // Constant expression fast path.
+    if eval_const_in_env(cm, expr_id, env) is .Some(v) {
+        if scalar_kind_encode(target, v) is .Some(encoded) {
+            return pc.push_expr(.Const(encoded))
+        }
+        // Preserve raw out-of-range int so runtime write guard triggers clean deopt if reached.
+        if target is .IntRange(_, _) && v is .Int(n) {
+            return pc.push_expr(.Const(n))
+        }
+        // Enum value outside target universe: emit `-1` so runtime write guard deopts if reached.
+        if target is .Enum(_) {
+            return pc.push_expr(.Const(-1))
+        }
+        return .None
+    }
+    // Compile as typed expression and adapt to target ScalarKind.
+    let .Some(te) = compile_pexpr(mut pc, cm, expr_id, env) else {
+        return .None
+    }
+    coerce_typed_to_scalar_kind(mut pc, te, target)
+}
+
+priv fn coerce_typed_to_scalar_kind(
+    mut pc: PackedCompiler,
+    te: TypedExpr,
+    target: ScalarKind,
+) -> Option<u32> {
+    match target {
+        .Bool => {
+            if te.ty is .Bool { .Some(te.id) } else { .None }
+        },
+        .IntRange(_, _) => {
+            match te.ty {
+                .Int => .Some(te.id),
+                .Enum(src_vals) => {
+                    let .Some(tbl) = vals_all_ints(src_vals) else { return .None }
+                    let tid = pc.intern_table(move tbl)
+                    pc.push_expr(.LookupTable(tid, te.id))
+                },
+                _ => .None,
+            }
+        },
+        .Enum(dst_vals) => {
+            match te.ty {
+                .Enum(src_vals) => {
+                    if vals_eq_slice(src_vals, dst_vals) {
+                        return .Some(te.id)
+                    }
+                    let tbl: Vec<i64> = Vec.with_capacity(src_vals.len())
+                    for v in src_vals {
+                        let mapped = if lookup_val_index(dst_vals, v) is .Some(k) {
+                            k.to_i64()
+                        } else {
+                            -1
+                        }
+                        tbl.push(mapped)
+                    }
+                    let tid = pc.intern_table(move tbl)
+                    pc.push_expr(.LookupTable(tid, te.id))
+                },
+                .Int => {
+                    if vals_as_contiguous_int_range(dst_vals) is .Some((lo, _)) {
+                        if lo == 0 {
+                            return .Some(te.id)
+                        }
+                        let .Some(c_lo) = pc.push_expr(.Const(lo)) else { return .None }
+                        return pc.push_expr(.Bin(.Sub, te.id, c_lo))
+                    }
+                    .None
+                },
+                .Bool => {
+                    let i0 = if lookup_val_index(dst_vals, Val.Bool(false)) is .Some(k) { k.to_i64() } else { -1 }
+                    let i1 = if lookup_val_index(dst_vals, Val.Bool(true)) is .Some(k) { k.to_i64() } else { -1 }
+                    if i0 == 0 && i1 == 1 {
+                        return .Some(te.id)
+                    }
+                    let tid = pc.intern_table([i0, i1])
+                    pc.push_expr(.LookupTable(tid, te.id))
+                },
+                _ => .None,
+            }
+        },
+    }
+}
+
+/// Compiles a key expression for `DenseFunc` into a 0-based slot index `0..(domain.len() - 1)`.
+priv fn compile_for_domain(
+    mut pc: PackedCompiler,
+    cm: CompiledModule,
+    key_id: u32,
+    domain: [Val],
+    domain_kind: ScalarKind,
+    env: CompileEnv,
+) -> Option<u32> {
+    if eval_const_in_env(cm, key_id, env) is .Some(v) {
+        let slot = if lookup_val_index(domain, v) is .Some(k) { k.to_i64() } else { -1 }
+        return pc.push_expr(.Const(slot))
+    }
+    let .Some(te) = compile_pexpr(mut pc, cm, key_id, env) else {
+        return .None
+    }
+    match domain_kind {
+        .Bool => {
+            if te.ty is .Bool { .Some(te.id) } else { .None }
+        },
+        .IntRange(lo, _) => {
+            match te.ty {
+                .Int => {
+                    if lo == 0 {
+                        .Some(te.id)
+                    } else {
+                        let .Some(c_lo) = pc.push_expr(.Const(lo)) else { return .None }
+                        pc.push_expr(.Bin(.Sub, te.id, c_lo))
+                    }
+                },
+                .Enum(src_vals) => {
+                    let tbl: Vec<i64> = Vec.with_capacity(src_vals.len())
+                    for v in src_vals {
+                        let mapped = if lookup_val_index(domain, v) is .Some(k) { k.to_i64() } else { -1 }
+                        tbl.push(mapped)
+                    }
+                    let tid = pc.intern_table(move tbl)
+                    pc.push_expr(.LookupTable(tid, te.id))
+                },
+                _ => .None,
+            }
+        },
+        .Enum(dom_vals) => {
+            match te.ty {
+                .Enum(src_vals) => {
+                    if vals_eq_slice(src_vals, dom_vals) {
+                        return .Some(te.id)
+                    }
+                    let tbl: Vec<i64> = Vec.with_capacity(src_vals.len())
+                    for v in src_vals {
+                        let mapped = if lookup_val_index(dom_vals, v) is .Some(k) { k.to_i64() } else { -1 }
+                        tbl.push(mapped)
+                    }
+                    let tid = pc.intern_table(move tbl)
+                    pc.push_expr(.LookupTable(tid, te.id))
+                },
+                _ => .None,
+            }
+        },
+    }
+}
+
+/// Compiles an element expression into a bit index `0..(universe.len() - 1)` (or `-1` if absent).
+/// Handles constant records, enum locals, AND parameterized records (e.g.
+/// `[kind |-> "prepared", from |-> participant]`) via precomputed `LookupTable` with ZERO
+/// runtime record allocation!
+priv fn compile_for_bitset_elem(
+    mut pc: PackedCompiler,
+    cm: CompiledModule,
+    elem_id: u32,
+    universe: [Val],
+    env: CompileEnv,
+) -> Option<u32> {
+    // 1. Constant value fast path (handles `[kind |-> "commit"]`, `[kind |-> "abort"]`, etc.).
+    if eval_const_in_env(cm, elem_id, env) is .Some(v) {
+        let bit = if lookup_val_index(universe, v) is .Some(k) { k.to_i64() } else { -1 }
+        return pc.push_expr(.Const(bit))
+    }
+
+    // 2. Parameterized pure expression over a single bounded local (e.g. Record/Tuple).
+    let found_local: Option<u32> = .None
+    if collect_single_runtime_local(cm, elem_id, env, mut found_local, 0) {
+        if found_local is .Some(orig_slot) {
+            // Only use lookup-table synthesis for compound/parameterized expressions or when
+            // direct typed compilation wouldn't be simpler; try direct Enum identity first if
+            // `elem_id` is directly `Local(orig_slot)`.
+            let is_bare_local = cm.exprs[elem_id.to_u64()] is .Local(_)
+            if !is_bare_local {
+                if compile_param_lookup_table(mut pc, cm, elem_id, orig_slot, universe, env) is .Some(lut_id) {
+                    return .Some(lut_id)
+                }
+            }
+        }
+    }
+
+    // 3. Direct typed expression (e.g. `participant` in `prepared \cup {participant}`).
+    if compile_pexpr(mut pc, cm, elem_id, env) is .Some(te) {
+        match te.ty {
+            .Enum(src_vals) => {
+                if vals_eq_slice(src_vals, universe) {
+                    return .Some(te.id)
+                }
+                let tbl: Vec<i64> = Vec.with_capacity(src_vals.len())
+                for v in src_vals {
+                    let mapped = if lookup_val_index(universe, v) is .Some(k) { k.to_i64() } else { -1 }
+                    tbl.push(mapped)
+                }
+                let tid = pc.intern_table(move tbl)
+                return pc.push_expr(.LookupTable(tid, te.id))
+            },
+            .Bool => {
+                let i0 = if lookup_val_index(universe, Val.Bool(false)) is .Some(k) { k.to_i64() } else { -1 }
+                let i1 = if lookup_val_index(universe, Val.Bool(true)) is .Some(k) { k.to_i64() } else { -1 }
+                if i0 == 0 && i1 == 1 {
+                    return .Some(te.id)
+                }
+                let tid = pc.intern_table([i0, i1])
+                return pc.push_expr(.LookupTable(tid, te.id))
+            },
+            .Int => {
+                if vals_as_contiguous_int_range(universe) is .Some((lo, _)) {
+                    if lo == 0 {
+                        return .Some(te.id)
+                    }
+                    let .Some(c_lo) = pc.push_expr(.Const(lo)) else { return .None }
+                    return pc.push_expr(.Bin(.Sub, te.id, c_lo))
+                }
+                if found_local is .Some(orig_slot) {
+                    return compile_param_lookup_table(mut pc, cm, elem_id, orig_slot, universe, env)
+                }
+                return .None
+            },
+            .BitSet(_) => return .None,
+        }
+    }
+
+    // Fallback to lookup-table synthesis if bare local wasn't handled above.
+    if found_local is .Some(orig_slot) {
+        return compile_param_lookup_table(mut pc, cm, elem_id, orig_slot, universe, env)
+    }
+    .None
+}
+
+priv fn compile_param_lookup_table(
+    mut pc: PackedCompiler,
+    cm: CompiledModule,
+    elem_id: u32,
+    orig_slot: u32,
+    universe: [Val],
+    env: CompileEnv,
+) -> Option<u32> {
+    let .Some(bl) = env.get_local(orig_slot) else {
+        return .None
+    }
+    let .Reg { slot: reg_slot, ty, has_bounds, lo, hi } = bl else {
+        return .None
+    }
+    let dom_vals: Vec<Val> = []
+    let idx_expr: u32 = 0
+    match ty {
+        .Enum(vals) => {
+            if vals.is_empty() || vals.len() > MAX_LOOKUP_DOMAIN {
+                return .None
+            }
+            dom_vals = vals.clone()
+            let .Some(le) = pc.push_expr(.Local(reg_slot)) else { return .None }
+            idx_expr = le
+        },
+        .Bool => {
+            dom_vals = [Val.Bool(false), Val.Bool(true)]
+            let .Some(le) = pc.push_expr(.Local(reg_slot)) else { return .None }
+            idx_expr = le
+        },
+        .Int => {
+            if !has_bounds {
+                return .None
+            }
+            let n = interval_len(lo, hi)
+            if n == 0 || n > MAX_LOOKUP_DOMAIN {
+                return .None
+            }
+            dom_vals = val_set_elems(Val.Interval(lo, hi))
+            let .Some(le) = pc.push_expr(.Local(reg_slot)) else { return .None }
+            if lo == 0 {
+                idx_expr = le
+            } else {
+                let .Some(c_lo) = pc.push_expr(.Const(lo)) else { return .None }
+                let .Some(sub) = pc.push_expr(.Bin(.Sub, le, c_lo)) else { return .None }
+                idx_expr = sub
+            }
+        },
+        .BitSet(_) => return .None,
+    }
+
+    let tbl: Vec<i64> = Vec.with_capacity(dom_vals.len())
+    for dv in dom_vals {
+        let .Some(ev) = eval_const_with_subst(cm, elem_id, env.frame, true, orig_slot, dv, 0) else {
+            return .None
+        }
+        let bit = if lookup_val_index(universe, ev) is .Some(k) { k.to_i64() } else { -1 }
+        tbl.push(bit)
+    }
+    let tid = pc.intern_table(move tbl)
+    pc.push_expr(.LookupTable(tid, idx_expr))
+}
+
+// ============================================================================
+// Expression compilation (`CExpr` -> `PExpr`)
+// ============================================================================
+
+priv fn compile_bool_pexpr(
+    mut pc: PackedCompiler,
+    cm: CompiledModule,
+    expr_id: u32,
+    env: CompileEnv,
+) -> Option<u32> {
+    let .Some(te) = compile_pexpr(mut pc, cm, expr_id, env) else {
+        return .None
+    }
+    if te.ty is .Bool {
+        .Some(te.id)
+    } else {
+        .None
+    }
+}
+
+priv fn compile_int_pexpr(
+    mut pc: PackedCompiler,
+    cm: CompiledModule,
+    expr_id: u32,
+    env: CompileEnv,
+) -> Option<u32> {
+    let .Some(te) = compile_pexpr(mut pc, cm, expr_id, env) else {
+        return .None
+    }
+    match te.ty {
+        .Int => .Some(te.id),
+        .Enum(vals) => {
+            let .Some(tbl) = vals_all_ints(vals) else { return .None }
+            let tid = pc.intern_table(move tbl)
+            pc.push_expr(.LookupTable(tid, te.id))
+        },
+        _ => .None,
+    }
+}
+
+priv fn is_always_true_pexpr(pc: PackedCompiler, id: u32) -> bool {
+    match pc.exprs[id.to_u64()] {
+        .AlwaysTrue => true,
+        .Const(v) => v != 0,
+        _ => false,
+    }
+}
+
+priv fn is_always_false_pexpr(pc: PackedCompiler, id: u32) -> bool {
+    match pc.exprs[id.to_u64()] {
+        .Const(v) => v == 0,
+        _ => false,
+    }
+}
+
+priv fn compile_var_eq_const_seq(
+    mut pc: PackedCompiler,
+    var_idx: u32,
+    elem_kind: ScalarKind,
+    xs: [Val],
+    is_eq: bool,
+) -> Option<TypedExpr> {
+    if xs.is_empty() {
+        let .Some(len_e) = pc.push_expr(.VarSeqLen(var_idx)) else { return .None }
+        let .Some(z_e) = pc.push_expr(.Const(0)) else { return .None }
+        let op = if is_eq { PBin.Eq } else { PBin.Neq }
+        let .Some(cmp) = pc.push_expr(.Bin(op, len_e, z_e)) else { return .None }
+        return .Some(TypedExpr { id: cmp, ty: .Bool })
+    }
+    let encoded: Vec<i64> = Vec.with_capacity(xs.len())
+    for x in xs {
+        let .Some(ev) = scalar_kind_encode(elem_kind, x) else {
+            let .Some(c) = pc.push_expr(.Const(if is_eq { 0 } else { 1 })) else { return .None }
+            return .Some(TypedExpr { id: c, ty: .Bool })
+        }
+        encoded.push(ev)
+    }
+    let .Some(len_e) = pc.push_expr(.VarSeqLen(var_idx)) else { return .None }
+    let .Some(n_e) = pc.push_expr(.Const(xs.len().to_i64())) else { return .None }
+    let .Some(acc) = pc.push_expr(.Bin(.Eq, len_e, n_e)) else { return .None }
+    for i in 0..encoded.len() {
+        let .Some(idx_e) = pc.push_expr(.Const((i + 1).to_i64())) else { return .None }
+        let .Some(at_e) = pc.push_expr(.VarSeqAt(var_idx, idx_e)) else { return .None }
+        let .Some(val_e) = pc.push_expr(.Const(encoded[i])) else { return .None }
+        let .Some(eq_i) = pc.push_expr(.Bin(.Eq, at_e, val_e)) else { return .None }
+        let .Some(next_acc) = pc.push_expr(.Bin(.And, acc, eq_i)) else { return .None }
+        acc = next_acc
+    }
+    if !is_eq {
+        let .Some(not_e) = pc.push_expr(.Unary(.Not, acc)) else { return .None }
+        acc = not_e
+    }
+    .Some(TypedExpr { id: acc, ty: .Bool })
+}
+
+priv fn compile_eq_pexpr(
+    mut pc: PackedCompiler,
+    cm: CompiledModule,
+    lhs_id: u32,
+    rhs_id: u32,
+    is_eq: bool,
+    env: CompileEnv,
+) -> Option<TypedExpr> {
+    let op = if is_eq { PBin.Eq } else { PBin.Neq }
+
+    // Special case: `BoundedSeq` variable compared to a constant sequence (e.g. `queue # <<>>`).
+    if cm.exprs[lhs_id.to_u64()] is .Var(v) {
+        if pc.layout.vars[v.to_u64()] is .BoundedSeq { elem_kind, .. } {
+            if eval_const_in_env(cm, rhs_id, env) is .Some(.Seq(xs)) {
+                return compile_var_eq_const_seq(mut pc, v, elem_kind, xs, is_eq)
+            }
+        }
+    }
+    if cm.exprs[rhs_id.to_u64()] is .Var(v) {
+        if pc.layout.vars[v.to_u64()] is .BoundedSeq { elem_kind, .. } {
+            if eval_const_in_env(cm, lhs_id, env) is .Some(.Seq(xs)) {
+                return compile_var_eq_const_seq(mut pc, v, elem_kind, xs, is_eq)
+            }
+        }
+    }
+
+    // Special case: `BitSet` variable compared to a constant set (e.g. `prepared = Participants`).
+    if cm.exprs[lhs_id.to_u64()] is .Var(v) {
+        if pc.layout.vars[v.to_u64()] is .BitSet { universe, .. } {
+            if eval_const_set_in_env(cm, rhs_id, env) is .Some(elems) {
+                let .Some(mask) = bitset_mask_exact(universe, elems) else {
+                    let .Some(c) = pc.push_expr(.Const(if is_eq { 0 } else { 1 })) else { return .None }
+                    return .Some(TypedExpr { id: c, ty: .Bool })
+                }
+                let .Some(eq_e) = pc.push_expr(.BitSetEqConst(v, mask)) else { return .None }
+                if is_eq {
+                    return .Some(TypedExpr { id: eq_e, ty: .Bool })
+                }
+                let .Some(neq_e) = pc.push_expr(.Unary(.Not, eq_e)) else { return .None }
+                return .Some(TypedExpr { id: neq_e, ty: .Bool })
+            }
+        }
+    }
+    if cm.exprs[rhs_id.to_u64()] is .Var(v) {
+        if pc.layout.vars[v.to_u64()] is .BitSet { universe, .. } {
+            if eval_const_set_in_env(cm, lhs_id, env) is .Some(elems) {
+                let .Some(mask) = bitset_mask_exact(universe, elems) else {
+                    let .Some(c) = pc.push_expr(.Const(if is_eq { 0 } else { 1 })) else { return .None }
+                    return .Some(TypedExpr { id: c, ty: .Bool })
+                }
+                let .Some(eq_e) = pc.push_expr(.BitSetEqConst(v, mask)) else { return .None }
+                if is_eq {
+                    return .Some(TypedExpr { id: eq_e, ty: .Bool })
+                }
+                let .Some(neq_e) = pc.push_expr(.Unary(.Not, eq_e)) else { return .None }
+                return .Some(TypedExpr { id: neq_e, ty: .Bool })
+            }
+        }
+    }
+
+    let l_const = eval_const_in_env(cm, lhs_id, env)
+    let r_const = eval_const_in_env(cm, rhs_id, env)
+    if l_const is .Some(lv) && r_const is .Some(rv) {
+        let b = eq_val(lv, rv) == is_eq
+        let .Some(c) = pc.push_expr(.Const(if b { 1 } else { 0 })) else { return .None }
+        return .Some(TypedExpr { id: c, ty: .Bool })
+    }
+
+    // One side constant, other side dynamic.
+    if r_const is .Some(rv) {
+        if compile_pexpr(mut pc, cm, lhs_id, env) is .Some(lt) {
+            return compile_typed_eq_const(mut pc, lt, rv, is_eq)
+        }
+    }
+    if l_const is .Some(lv) {
+        if compile_pexpr(mut pc, cm, rhs_id, env) is .Some(rt) {
+            return compile_typed_eq_const(mut pc, rt, lv, is_eq)
+        }
+    }
+
+    // Both sides dynamic.
+    let .Some(lt) = compile_pexpr(mut pc, cm, lhs_id, env) else { return .None }
+    let .Some(rt) = compile_pexpr(mut pc, cm, rhs_id, env) else { return .None }
+    match (lt.ty, rt.ty) {
+        (.Bool, .Bool) | (.Int, .Int) => {
+            let .Some(id) = pc.push_expr(.Bin(op, lt.id, rt.id)) else { return .None }
+            .Some(TypedExpr { id, ty: .Bool })
+        },
+        (.Enum(lvals), .Enum(rvals)) => {
+            if vals_eq_slice(lvals, rvals) {
+                let .Some(id) = pc.push_expr(.Bin(op, lt.id, rt.id)) else { return .None }
+                return .Some(TypedExpr { id, ty: .Bool })
+            }
+            let tbl: Vec<i64> = Vec.with_capacity(rvals.len())
+            for rv in rvals {
+                let mapped = if lookup_val_index(lvals, rv) is .Some(k) { k.to_i64() } else { -1 }
+                tbl.push(mapped)
+            }
+            let tid = pc.intern_table(move tbl)
+            let .Some(rmap) = pc.push_expr(.LookupTable(tid, rt.id)) else { return .None }
+            let .Some(id) = pc.push_expr(.Bin(op, lt.id, rmap)) else { return .None }
+            .Some(TypedExpr { id, ty: .Bool })
+        },
+        (.Enum(lvals), .Int) => {
+            if vals_all_ints(lvals) is .Some(tbl) {
+                let tid = pc.intern_table(move tbl)
+                let .Some(lmap) = pc.push_expr(.LookupTable(tid, lt.id)) else { return .None }
+                let .Some(id) = pc.push_expr(.Bin(op, lmap, rt.id)) else { return .None }
+                return .Some(TypedExpr { id, ty: .Bool })
+            }
+            .None
+        },
+        (.Int, .Enum(rvals)) => {
+            if vals_all_ints(rvals) is .Some(tbl) {
+                let tid = pc.intern_table(move tbl)
+                let .Some(rmap) = pc.push_expr(.LookupTable(tid, rt.id)) else { return .None }
+                let .Some(id) = pc.push_expr(.Bin(op, lt.id, rmap)) else { return .None }
+                return .Some(TypedExpr { id, ty: .Bool })
+            }
+            .None
+        },
+        (.BitSet(lu), .BitSet(ru)) => {
+            if vals_eq_slice(lu, ru) {
+                let .Some(id) = pc.push_expr(.Bin(op, lt.id, rt.id)) else { return .None }
+                .Some(TypedExpr { id, ty: .Bool })
+            } else {
+                .None
+            }
+        },
+        _ => {
+            let .Some(c) = pc.push_expr(.Const(if is_eq { 0 } else { 1 })) else { return .None }
+            .Some(TypedExpr { id: c, ty: .Bool })
+        },
+    }
+}
+
+priv fn compile_typed_eq_const(
+    mut pc: PackedCompiler,
+    te: TypedExpr,
+    cv: Val,
+    is_eq: bool,
+) -> Option<TypedExpr> {
+    let op = if is_eq { PBin.Eq } else { PBin.Neq }
+    match te.ty {
+        .Bool => {
+            let .Bool(b) = cv else {
+                let .Some(c) = pc.push_expr(.Const(if is_eq { 0 } else { 1 })) else { return .None }
+                return .Some(TypedExpr { id: c, ty: .Bool })
+            }
+            let .Some(ce) = pc.push_expr(.Const(if b { 1 } else { 0 })) else { return .None }
+            let .Some(id) = pc.push_expr(.Bin(op, te.id, ce)) else { return .None }
+            .Some(TypedExpr { id, ty: .Bool })
+        },
+        .Int => {
+            let .Int(n) = cv else {
+                let .Some(c) = pc.push_expr(.Const(if is_eq { 0 } else { 1 })) else { return .None }
+                return .Some(TypedExpr { id: c, ty: .Bool })
+            }
+            let .Some(ce) = pc.push_expr(.Const(n)) else { return .None }
+            let .Some(id) = pc.push_expr(.Bin(op, te.id, ce)) else { return .None }
+            .Some(TypedExpr { id, ty: .Bool })
+        },
+        .Enum(vals) => {
+            let .Some(idx) = lookup_val_index(vals, cv) else {
+                let .Some(c) = pc.push_expr(.Const(if is_eq { 0 } else { 1 })) else { return .None }
+                return .Some(TypedExpr { id: c, ty: .Bool })
+            }
+            let .Some(ce) = pc.push_expr(.Const(idx.to_i64())) else { return .None }
+            let .Some(id) = pc.push_expr(.Bin(op, te.id, ce)) else { return .None }
+            .Some(TypedExpr { id, ty: .Bool })
+        },
+        .BitSet(universe) => {
+            let elems = match cv {
+                .Set(xs) => xs.clone(),
+                .Interval(lo, hi) => val_set_elems(Val.Interval(lo, hi)),
+                _ => {
+                    let .Some(c) = pc.push_expr(.Const(if is_eq { 0 } else { 1 })) else { return .None }
+                    return .Some(TypedExpr { id: c, ty: .Bool })
+                },
+            }
+            let .Some(mask) = bitset_mask_exact(universe, elems) else {
+                let .Some(c) = pc.push_expr(.Const(if is_eq { 0 } else { 1 })) else { return .None }
+                return .Some(TypedExpr { id: c, ty: .Bool })
+            }
+            let .Some(ce) = pc.push_expr(.Const(mask.to_i64())) else { return .None }
+            let .Some(id) = pc.push_expr(.Bin(op, te.id, ce)) else { return .None }
+            .Some(TypedExpr { id, ty: .Bool })
+        },
+    }
+}
+
+priv fn compile_in_pexpr(
+    mut pc: PackedCompiler,
+    cm: CompiledModule,
+    lhs_id: u32,
+    rhs_id: u32,
+    negate: bool,
+    env: CompileEnv,
+) -> Option<TypedExpr> {
+    // 1. `elem \in Var(bs)` where `bs` is a BitSet (e.g. `[kind |-> "prepared", from |-> participant] \in messages`).
+    if cm.exprs[rhs_id.to_u64()] is .Var(bs_var) {
+        if pc.layout.vars[bs_var.to_u64()] is .BitSet { universe, .. } {
+            let .Some(bit_expr) = compile_for_bitset_elem(mut pc, cm, lhs_id, universe, env) else {
+                return .None
+            }
+            let .Some(has_e) = pc.push_expr(.BitSetHas(bs_var, bit_expr)) else { return .None }
+            if negate {
+                let .Some(not_e) = pc.push_expr(.Unary(.Not, has_e)) else { return .None }
+                return .Some(TypedExpr { id: not_e, ty: .Bool })
+            }
+            return .Some(TypedExpr { id: has_e, ty: .Bool })
+        }
+    }
+
+    // 2. `Var(v) \in SeqSet(S)` (TypeOK membership verified by packed write guards!).
+    if !negate && cm.exprs[lhs_id.to_u64()] is .Var(v) {
+        if cm.exprs[rhs_id.to_u64()] is .SeqSet(inner_s) {
+            if pc.layout.vars[v.to_u64()] is .BoundedSeq { elem_universe, .. } {
+                if eval_const_set_in_env(cm, inner_s, env) is .Some(s_elems) {
+                    if vals_subset_of(elem_universe, s_elems) {
+                        let .Some(t) = pc.push_expr(.AlwaysTrue) else { return .None }
+                        return .Some(TypedExpr { id: t, ty: .Bool })
+                    }
+                }
+            }
+            return .None
+        }
+        // 3. `Var(v) \in FuncSet(D, R)` (TypeOK membership verified by packed write guards!).
+        if cm.exprs[rhs_id.to_u64()] is .FuncSet(dom_id, rng_id) {
+            if pc.layout.vars[v.to_u64()] is .DenseFunc { domain, range, .. } {
+                if eval_const_set_in_env(cm, dom_id, env) is .Some(d_elems) {
+                    if eval_const_set_in_env(cm, rng_id, env) is .Some(r_elems) {
+                        if vals_eq_slice(domain, d_elems) && scalar_kind_subset_of_vals(range, r_elems) {
+                            let .Some(t) = pc.push_expr(.AlwaysTrue) else { return .None }
+                            return .Some(TypedExpr { id: t, ty: .Bool })
+                        }
+                    }
+                }
+            }
+            return .None
+        }
+        // 4. `Var(v) \in ConstSet` for `Scalar` variable.
+        if pc.layout.vars[v.to_u64()] is .Scalar { kind, .. } {
+            if eval_const_set_in_env(cm, rhs_id, env) is .Some(s_elems) {
+                if scalar_kind_subset_of_vals(kind, s_elems) {
+                    let .Some(t) = pc.push_expr(.AlwaysTrue) else { return .None }
+                    return .Some(TypedExpr { id: t, ty: .Bool })
+                }
+            }
+            // Handle `Var(v) \in Nat` / `Int` for `IntRange(lo, hi)`.
+            if kind is .IntRange(lo, _) {
+                if cm.exprs[rhs_id.to_u64()] is .BuiltinSet(.Int) {
+                    let .Some(t) = pc.push_expr(.AlwaysTrue) else { return .None }
+                    return .Some(TypedExpr { id: t, ty: .Bool })
+                }
+                if cm.exprs[rhs_id.to_u64()] is .BuiltinSet(.Nat) && lo >= 0 {
+                    let .Some(t) = pc.push_expr(.AlwaysTrue) else { return .None }
+                    return .Some(TypedExpr { id: t, ty: .Bool })
+                }
+            }
+        }
+    }
+
+    // 5. General scalar `expr \in ConstSet`.
+    if eval_const_set_in_env(cm, rhs_id, env) is .Some(s_elems) {
+        if compile_pexpr(mut pc, cm, lhs_id, env) is .Some(lt) {
+            let res_id: Option<u32> = .None
+            match lt.ty {
+                .Int => {
+                    if vals_as_contiguous_int_range(s_elems) is .Some((lo, hi)) {
+                        let .Some(c_lo) = pc.push_expr(.Const(lo)) else { return .None }
+                        let .Some(c_hi) = pc.push_expr(.Const(hi)) else { return .None }
+                        let .Some(ge) = pc.push_expr(.Bin(.Ge, lt.id, c_lo)) else { return .None }
+                        let .Some(le) = pc.push_expr(.Bin(.Le, lt.id, c_hi)) else { return .None }
+                        res_id = pc.push_expr(.Bin(.And, ge, le))
+                    } else if s_elems.len() <= 8 {
+                        res_id = compile_small_set_membership(mut pc, lt, s_elems)
+                    }
+                },
+                .Enum(vals) => {
+                    if vals_subset_of(vals, s_elems) {
+                        res_id = pc.push_expr(.AlwaysTrue)
+                    } else {
+                        let tbl: Vec<i64> = Vec.with_capacity(vals.len())
+                        for v in vals {
+                            tbl.push(if lookup_val_index(s_elems, v).is_some() { 1 } else { 0 })
+                        }
+                        let tid = pc.intern_table(move tbl)
+                        res_id = pc.push_expr(.LookupTable(tid, lt.id))
+                    }
+                },
+                .Bool => {
+                    let has_f = lookup_val_index(s_elems, Val.Bool(false)).is_some()
+                    let has_t = lookup_val_index(s_elems, Val.Bool(true)).is_some()
+                    if has_f && has_t {
+                        res_id = pc.push_expr(.AlwaysTrue)
+                    } else if !has_f && !has_t {
+                        res_id = pc.push_expr(.Const(0))
+                    } else if has_t {
+                        res_id = .Some(lt.id)
+                    } else {
+                        res_id = pc.push_expr(.Unary(.Not, lt.id))
+                    }
+                },
+                .BitSet(_) => {},
+            }
+            if res_id is .Some(rid) {
+                if negate {
+                    let .Some(nr) = pc.push_expr(.Unary(.Not, rid)) else { return .None }
+                    return .Some(TypedExpr { id: nr, ty: .Bool })
+                }
+                return .Some(TypedExpr { id: rid, ty: .Bool })
+            }
+        }
+    }
+    .None
+}
+
+priv fn compile_small_set_membership(
+    mut pc: PackedCompiler,
+    lt: TypedExpr,
+    s_elems: [Val],
+) -> Option<u32> {
+    if s_elems.is_empty() {
+        return pc.push_expr(.Const(0))
+    }
+    let acc: Option<u32> = .None
+    for ev in s_elems {
+        let .Some(cmp) = compile_typed_eq_const(mut pc, lt, ev, true) else { return .None }
+        if acc is .Some(prev) {
+            let .Some(next_acc) = pc.push_expr(.Bin(.Or, prev, cmp.id)) else { return .None }
+            acc = .Some(next_acc)
+        } else {
+            acc = .Some(cmp.id)
+        }
+    }
+    acc
+}
+
+priv fn compile_subseteq_pexpr(
+    mut pc: PackedCompiler,
+    cm: CompiledModule,
+    lhs_id: u32,
+    rhs_id: u32,
+    env: CompileEnv,
+) -> Option<TypedExpr> {
+    // `Var(bs) \subseteq ConstSet` (e.g. `prepared \subseteq Participants`, `messages \subseteq Messages`).
+    if cm.exprs[lhs_id.to_u64()] is .Var(v) {
+        if pc.layout.vars[v.to_u64()] is .BitSet { universe, .. } {
+            if eval_const_set_in_env(cm, rhs_id, env) is .Some(s_elems) {
+                if vals_subset_of(universe, s_elems) {
+                    let .Some(t) = pc.push_expr(.AlwaysTrue) else { return .None }
+                    return .Some(TypedExpr { id: t, ty: .Bool })
+                }
+                let allowed = bitset_mask_intersect(universe, s_elems)
+                let .Some(bs_e) = pc.push_expr(.VarBitSet(v)) else { return .None }
+                let .Some(m_e) = pc.push_expr(.Const(allowed.to_i64())) else { return .None }
+                let .Some(extra) = pc.push_expr(.Bin(.BitAndNot, bs_e, m_e)) else { return .None }
+                let .Some(z_e) = pc.push_expr(.Const(0)) else { return .None }
+                let .Some(eq_e) = pc.push_expr(.Bin(.Eq, extra, z_e)) else { return .None }
+                return .Some(TypedExpr { id: eq_e, ty: .Bool })
+            }
+            if cm.exprs[rhs_id.to_u64()] is .Var(v2) {
+                if pc.layout.vars[v2.to_u64()] is .BitSet { universe: u2, .. } {
+                    if vals_eq_slice(universe, u2) {
+                        let .Some(b1) = pc.push_expr(.VarBitSet(v)) else { return .None }
+                        let .Some(b2) = pc.push_expr(.VarBitSet(v2)) else { return .None }
+                        let .Some(extra) = pc.push_expr(.Bin(.BitAndNot, b1, b2)) else { return .None }
+                        let .Some(z_e) = pc.push_expr(.Const(0)) else { return .None }
+                        let .Some(eq_e) = pc.push_expr(.Bin(.Eq, extra, z_e)) else { return .None }
+                        return .Some(TypedExpr { id: eq_e, ty: .Bool })
+                    }
+                }
+            }
+        }
+    }
+    // `ConstSet \subseteq Var(bs)`
+    if cm.exprs[rhs_id.to_u64()] is .Var(v) {
+        if pc.layout.vars[v.to_u64()] is .BitSet { universe, .. } {
+            if eval_const_set_in_env(cm, lhs_id, env) is .Some(s_elems) {
+                let .Some(req) = bitset_mask_exact(universe, s_elems) else {
+                    let .Some(c) = pc.push_expr(.Const(0)) else { return .None }
+                    return .Some(TypedExpr { id: c, ty: .Bool })
+                }
+                let .Some(bs_e) = pc.push_expr(.VarBitSet(v)) else { return .None }
+                let .Some(m_e) = pc.push_expr(.Const(req.to_i64())) else { return .None }
+                let .Some(inter) = pc.push_expr(.Bin(.BitAnd, bs_e, m_e)) else { return .None }
+                let .Some(eq_e) = pc.push_expr(.Bin(.Eq, inter, m_e)) else { return .None }
+                return .Some(TypedExpr { id: eq_e, ty: .Bool })
+            }
+        }
+    }
+    .None
+}
+
+priv struct QuantRangeSpec {
+    lo: i64
+    hi: i64
+    ty: PValType
+    has_bounds: bool
+}
+
+priv fn classify_const_quant_domain(elems: [Val]) -> Option<QuantRangeSpec> {
+    if elems.is_empty() {
+        return .Some(QuantRangeSpec { lo: 1, hi: 0, ty: .Int, has_bounds: true })
+    }
+    if vals_is_bool_set(elems) {
+        return .Some(QuantRangeSpec { lo: 0, hi: 1, ty: .Bool, has_bounds: false })
+    }
+    if vals_as_contiguous_int_range(elems) is .Some((lo, hi)) {
+        return .Some(QuantRangeSpec { lo, hi, ty: .Int, has_bounds: true })
+    }
+    .Some(QuantRangeSpec {
+        lo: 0,
+        hi: (elems.len() - 1).to_i64(),
+        ty: .Enum(elems.to_vec()),
+        has_bounds: false,
+    })
+}
+
+priv fn compile_quant_expr(
+    mut pc: PackedCompiler,
+    cm: CompiledModule,
+    bounds: [CQuantBound],
+    b_idx: u64,
+    s_idx: u64,
+    body_id: u32,
+    is_forall: bool,
+    env: CompileEnv,
+) -> Option<u32> {
+    // Hoist `\A x, y \in S : ~(P(x) /\ Q(y))` into `IF (\E x \in S : P(x)) THEN (\A y \in S : ~Q(y)) ELSE TRUE`!
+    if is_forall && b_idx == 0 && s_idx == 0 && bounds.len() == 1 && bounds[0].slots.len() == 2 {
+        let s0 = bounds[0].slots[0]
+        let s1 = bounds[0].slots[1]
+        if cm.exprs[body_id.to_u64()] is .Unary(.Not, inner_id) {
+            if cm.exprs[inner_id.to_u64()] is .AndList(items) {
+                if items.len() == 2 {
+                    let a = items[0]
+                    let b = items[1]
+                    if !cexpr_uses_local_slot(cm, a, s1, 0) && !cexpr_uses_local_slot(cm, b, s0, 0) {
+                        let .Some(elems) = eval_const_set_in_env(cm, bounds[0].domain, env) else { return .None }
+                        let .Some(spec) = classify_const_quant_domain(elems) else { return .None }
+                        if spec.lo > spec.hi {
+                            return pc.push_expr(.Const(1))
+                        }
+                        let env_a = env.clone()
+                        let .Some(reg_a) = env_a.alloc_reg() else { return .None }
+                        env_a.set_local(s0, .Reg {
+                            slot: reg_a,
+                            ty: spec.ty.clone(),
+                            has_bounds: spec.has_bounds,
+                            lo: spec.lo,
+                            hi: spec.hi,
+                        })
+                        let .Some(pa) = compile_bool_pexpr(mut pc, cm, a, env_a) else { return .None }
+                        let .Some(ex_a) = pc.push_expr(.ExistsRange(reg_a, spec.lo, spec.hi, pa)) else { return .None }
+
+                        let env_b = env.clone()
+                        let .Some(reg_b) = env_b.alloc_reg() else { return .None }
+                        env_b.set_local(s1, .Reg {
+                            slot: reg_b,
+                            ty: spec.ty.clone(),
+                            has_bounds: spec.has_bounds,
+                            lo: spec.lo,
+                            hi: spec.hi,
+                        })
+                        let .Some(pb) = compile_bool_pexpr(mut pc, cm, b, env_b) else { return .None }
+                        let .Some(not_pb) = pc.push_expr(.Unary(.Not, pb)) else { return .None }
+                        let .Some(fa_not_b) = pc.push_expr(.ForallRange(reg_b, spec.lo, spec.hi, not_pb)) else { return .None }
+                        let .Some(t_lit) = pc.push_expr(.Const(1)) else { return .None }
+                        return pc.push_expr(.If(ex_a, fa_not_b, t_lit))
+                    }
+                }
+            }
+        }
+    }
+
+    if b_idx >= bounds.len() {
+        return compile_bool_pexpr(mut pc, cm, body_id, env)
+    }
+    let b = bounds[b_idx]
+    let .Some(elems) = eval_const_set_in_env(cm, b.domain, env) else {
+        return .None
+    }
+    let .Some(spec) = classify_const_quant_domain(elems) else {
+        return .None
+    }
+    if spec.lo > spec.hi {
+        return pc.push_expr(.Const(if is_forall { 1 } else { 0 }))
+    }
+    let next_env = env.clone()
+    let .Some(reg) = next_env.alloc_reg() else {
+        return .None
+    }
+    next_env.set_local(b.slots[s_idx], .Reg {
+        slot: reg,
+        ty: spec.ty,
+        has_bounds: spec.has_bounds,
+        lo: spec.lo,
+        hi: spec.hi,
+    })
+    let next_b = if s_idx + 1 < b.slots.len() { b_idx } else { b_idx + 1 }
+    let next_s = if s_idx + 1 < b.slots.len() { s_idx + 1 } else { 0 }
+    let .Some(inner) = compile_quant_expr(mut pc, cm, bounds, next_b, next_s, body_id, is_forall, next_env) else {
+        return .None
+    }
+    if is_forall {
+        pc.push_expr(.ForallRange(reg, spec.lo, spec.hi, inner))
+    } else {
+        pc.push_expr(.ExistsRange(reg, spec.lo, spec.hi, inner))
+    }
+}
+
+priv fn compile_pexpr(
+    mut pc: PackedCompiler,
+    cm: CompiledModule,
+    expr_id: u32,
+    env: CompileEnv,
+) -> Option<TypedExpr> {
+    let idx = expr_id.to_u64()
+    if idx >= cm.exprs.len() {
+        return .None
+    }
+    match cm.exprs[idx] {
+        .Lit(v) => {
+            match v {
+                .Bool(b) => {
+                    let .Some(id) = pc.push_expr(.Const(if b { 1 } else { 0 })) else { return .None }
+                    .Some(TypedExpr { id, ty: .Bool })
+                },
+                .Int(n) => {
+                    let .Some(id) = pc.push_expr(.Const(n)) else { return .None }
+                    .Some(TypedExpr { id, ty: .Int })
+                },
+                _ => .None,
+            }
+        },
+        .Var(v) => {
+            let vi = v.to_u64()
+            if vi >= pc.layout.vars.len() {
+                return .None
+            }
+            match pc.layout.vars[vi] {
+                .Scalar { kind, .. } => {
+                    let .Some(id) = pc.push_expr(.VarScalar(v)) else { return .None }
+                    .Some(TypedExpr { id, ty: scalar_kind_to_val_type(kind) })
+                },
+                .BitSet { universe, .. } => {
+                    let .Some(id) = pc.push_expr(.VarBitSet(v)) else { return .None }
+                    .Some(TypedExpr { id, ty: .BitSet(universe.clone()) })
+                },
+                _ => .None,
+            }
+        },
+        .Local(s) => {
+            let .Some(bl) = env.get_local(s) else { return .None }
+            match bl {
+                .Reg { slot, ty, .. } => {
+                    let .Some(id) = pc.push_expr(.Local(slot)) else { return .None }
+                    .Some(TypedExpr { id, ty })
+                },
+                .ExprAlias { id, ty } => .Some(TypedExpr { id, ty }),
+                .ConstAlias(v) => {
+                    match v {
+                        .Bool(b) => {
+                            let .Some(id) = pc.push_expr(.Const(if b { 1 } else { 0 })) else { return .None }
+                            .Some(TypedExpr { id, ty: .Bool })
+                        },
+                        .Int(n) => {
+                            let .Some(id) = pc.push_expr(.Const(n)) else { return .None }
+                            .Some(TypedExpr { id, ty: .Int })
+                        },
+                        _ => .None,
+                    }
+                },
+            }
+        },
+        .At => env.at_expr.clone(),
+        .Unary(op, inner_id) => {
+            match op {
+                .Not => {
+                    let .Some(in_id) = compile_bool_pexpr(mut pc, cm, inner_id, env) else { return .None }
+                    let .Some(id) = pc.push_expr(.Unary(.Not, in_id)) else { return .None }
+                    .Some(TypedExpr { id, ty: .Bool })
+                },
+                .Neg => {
+                    let .Some(in_id) = compile_int_pexpr(mut pc, cm, inner_id, env) else { return .None }
+                    let .Some(id) = pc.push_expr(.Unary(.Neg, in_id)) else { return .None }
+                    .Some(TypedExpr { id, ty: .Int })
+                },
+                _ => .None,
+            }
+        },
+        .Bin(op, lhs_id, rhs_id) => {
+            match op {
+                .And => {
+                    let .Some(la) = compile_bool_pexpr(mut pc, cm, lhs_id, env) else { return .None }
+                    let .Some(lb) = compile_bool_pexpr(mut pc, cm, rhs_id, env) else { return .None }
+                    if is_always_true_pexpr(pc, la) { return .Some(TypedExpr { id: lb, ty: .Bool }) }
+                    if is_always_true_pexpr(pc, lb) { return .Some(TypedExpr { id: la, ty: .Bool }) }
+                    let .Some(id) = pc.push_expr(.Bin(.And, la, lb)) else { return .None }
+                    .Some(TypedExpr { id, ty: .Bool })
+                },
+                .Or => {
+                    let .Some(la) = compile_bool_pexpr(mut pc, cm, lhs_id, env) else { return .None }
+                    let .Some(lb) = compile_bool_pexpr(mut pc, cm, rhs_id, env) else { return .None }
+                    if is_always_false_pexpr(pc, la) { return .Some(TypedExpr { id: lb, ty: .Bool }) }
+                    if is_always_false_pexpr(pc, lb) { return .Some(TypedExpr { id: la, ty: .Bool }) }
+                    let .Some(id) = pc.push_expr(.Bin(.Or, la, lb)) else { return .None }
+                    .Some(TypedExpr { id, ty: .Bool })
+                },
+                .Implies => {
+                    let .Some(la) = compile_bool_pexpr(mut pc, cm, lhs_id, env) else { return .None }
+                    let .Some(lb) = compile_bool_pexpr(mut pc, cm, rhs_id, env) else { return .None }
+                    let .Some(id) = pc.push_expr(.Bin(.Implies, la, lb)) else { return .None }
+                    .Some(TypedExpr { id, ty: .Bool })
+                },
+                .Iff => {
+                    let .Some(la) = compile_bool_pexpr(mut pc, cm, lhs_id, env) else { return .None }
+                    let .Some(lb) = compile_bool_pexpr(mut pc, cm, rhs_id, env) else { return .None }
+                    let .Some(id) = pc.push_expr(.Bin(.Iff, la, lb)) else { return .None }
+                    .Some(TypedExpr { id, ty: .Bool })
+                },
+                .Eq => compile_eq_pexpr(mut pc, cm, lhs_id, rhs_id, true, env),
+                .Neq => compile_eq_pexpr(mut pc, cm, lhs_id, rhs_id, false, env),
+                .Lt | .Le | .Gt | .Ge => {
+                    let .Some(la) = compile_int_pexpr(mut pc, cm, lhs_id, env) else { return .None }
+                    let .Some(lb) = compile_int_pexpr(mut pc, cm, rhs_id, env) else { return .None }
+                    let pop = match op {
+                        .Lt => PBin.Lt,
+                        .Le => PBin.Le,
+                        .Gt => PBin.Gt,
+                        _ => PBin.Ge,
+                    }
+                    let .Some(id) = pc.push_expr(.Bin(pop, la, lb)) else { return .None }
+                    .Some(TypedExpr { id, ty: .Bool })
+                },
+                .Add | .Sub | .Mul | .Div | .Mod => {
+                    let .Some(la) = compile_int_pexpr(mut pc, cm, lhs_id, env) else { return .None }
+                    let .Some(lb) = compile_int_pexpr(mut pc, cm, rhs_id, env) else { return .None }
+                    let pop = match op {
+                        .Add => PBin.Add,
+                        .Sub => PBin.Sub,
+                        .Mul => PBin.Mul,
+                        .Div => PBin.Div,
+                        _ => PBin.Mod,
+                    }
+                    let .Some(id) = pc.push_expr(.Bin(pop, la, lb)) else { return .None }
+                    .Some(TypedExpr { id, ty: .Int })
+                },
+                .In => compile_in_pexpr(mut pc, cm, lhs_id, rhs_id, false, env),
+                .NotIn => compile_in_pexpr(mut pc, cm, lhs_id, rhs_id, true, env),
+                .Subseteq => compile_subseteq_pexpr(mut pc, cm, lhs_id, rhs_id, env),
+                _ => .None,
+            }
+        },
+        .AndList(items) => {
+            let acc: Option<u32> = .None
+            for it in items {
+                let .Some(eid) = compile_bool_pexpr(mut pc, cm, it, env) else { return .None }
+                if is_always_false_pexpr(pc, eid) && acc.is_none() {
+                    let .Some(z) = pc.push_expr(.Const(0)) else { return .None }
+                    return .Some(TypedExpr { id: z, ty: .Bool })
+                }
+                if is_always_true_pexpr(pc, eid) {
+                    continue
+                }
+                if acc is .Some(prev) {
+                    let .Some(next_acc) = pc.push_expr(.Bin(.And, prev, eid)) else { return .None }
+                    acc = .Some(next_acc)
+                } else {
+                    acc = .Some(eid)
+                }
+            }
+            if acc is .Some(res) {
+                .Some(TypedExpr { id: res, ty: .Bool })
+            } else {
+                let .Some(t) = pc.push_expr(.AlwaysTrue) else { return .None }
+                .Some(TypedExpr { id: t, ty: .Bool })
+            }
+        },
+        .OrList(items) => {
+            let acc: Option<u32> = .None
+            for it in items {
+                let .Some(eid) = compile_bool_pexpr(mut pc, cm, it, env) else { return .None }
+                if is_always_true_pexpr(pc, eid) && acc.is_none() {
+                    let .Some(t) = pc.push_expr(.Const(1)) else { return .None }
+                    return .Some(TypedExpr { id: t, ty: .Bool })
+                }
+                if is_always_false_pexpr(pc, eid) {
+                    continue
+                }
+                if acc is .Some(prev) {
+                    let .Some(next_acc) = pc.push_expr(.Bin(.Or, prev, eid)) else { return .None }
+                    acc = .Some(next_acc)
+                } else {
+                    acc = .Some(eid)
+                }
+            }
+            if acc is .Some(res) {
+                .Some(TypedExpr { id: res, ty: .Bool })
+            } else {
+                let .Some(z) = pc.push_expr(.Const(0)) else { return .None }
+                .Some(TypedExpr { id: z, ty: .Bool })
+            }
+        },
+        .If(c_id, t_id, e_id) => {
+            let .Some(cid) = compile_bool_pexpr(mut pc, cm, c_id, env) else { return .None }
+            let t_opt = compile_pexpr(mut pc, cm, t_id, env)
+            let e_opt = compile_pexpr(mut pc, cm, e_id, env)
+            if t_opt is .Some(tt) && e_opt is .Some(et) {
+                match (tt.ty, et.ty) {
+                    (.Bool, .Bool) => {
+                        let .Some(id) = pc.push_expr(.If(cid, tt.id, et.id)) else { return .None }
+                        return .Some(TypedExpr { id, ty: .Bool })
+                    },
+                    (.Int, .Int) => {
+                        let .Some(id) = pc.push_expr(.If(cid, tt.id, et.id)) else { return .None }
+                        return .Some(TypedExpr { id, ty: .Int })
+                    },
+                    (.Enum(tv), .Enum(ev)) => {
+                        if vals_eq_slice(tv, ev) {
+                            let .Some(id) = pc.push_expr(.If(cid, tt.id, et.id)) else { return .None }
+                            return .Some(TypedExpr { id, ty: .Enum(tv.clone()) })
+                        }
+                        return .None
+                    },
+                    _ => return .None,
+                }
+            }
+            if t_opt is .Some(tt) && tt.ty is .Enum(tv) {
+                let .Some(eid) = compile_for_scalar_kind(mut pc, cm, e_id, .Enum(tv.clone()), env) else { return .None }
+                let .Some(id) = pc.push_expr(.If(cid, tt.id, eid)) else { return .None }
+                return .Some(TypedExpr { id, ty: .Enum(tv.clone()) })
+            }
+            if e_opt is .Some(et) && et.ty is .Enum(ev) {
+                let .Some(tid) = compile_for_scalar_kind(mut pc, cm, t_id, .Enum(ev.clone()), env) else { return .None }
+                let .Some(id) = pc.push_expr(.If(cid, tid, et.id)) else { return .None }
+                return .Some(TypedExpr { id, ty: .Enum(ev.clone()) })
+            }
+            .None
+        },
+        .LetBind(slot, rhs_id, body_id) => {
+            let next_env = env.clone()
+            if eval_const_in_env(cm, rhs_id, env) is .Some(cv) {
+                next_env.set_local(slot, .ConstAlias(move cv))
+                return compile_pexpr(mut pc, cm, body_id, next_env)
+            }
+            let .Some(rt) = compile_pexpr(mut pc, cm, rhs_id, env) else { return .None }
+            let .Some(reg) = next_env.alloc_reg() else { return .None }
+            next_env.set_local(slot, .Reg {
+                slot: reg,
+                ty: rt.ty,
+                has_bounds: false,
+                lo: 0,
+                hi: 0,
+            })
+            let .Some(bt) = compile_pexpr(mut pc, cm, body_id, next_env) else { return .None }
+            let .Some(id) = pc.push_expr(.LetBind(reg, rt.id, bt.id)) else { return .None }
+            .Some(TypedExpr { id, ty: bt.ty })
+        },
+        .Forall(bounds, body_id) => {
+            let .Some(id) = compile_quant_expr(mut pc, cm, bounds, 0, 0, body_id, true, env) else {
+                return .None
+            }
+            .Some(TypedExpr { id, ty: .Bool })
+        },
+        .Exists(bounds, body_id) => {
+            let .Some(id) = compile_quant_expr(mut pc, cm, bounds, 0, 0, body_id, false, env) else {
+                return .None
+            }
+            .Some(TypedExpr { id, ty: .Bool })
+        },
+        .FuncApply(target_id, args) => {
+            if args.len() != 1 {
+                return .None
+            }
+            let .Var(v) = cm.exprs[target_id.to_u64()] else {
+                return .None
+            }
+            let vi = v.to_u64()
+            if vi >= pc.layout.vars.len() {
+                return .None
+            }
+            match pc.layout.vars[vi] {
+                .DenseFunc { domain, domain_kind, range, .. } => {
+                    let .Some(key_e) = compile_for_domain(mut pc, cm, args[0], domain, domain_kind, env) else {
+                        return .None
+                    }
+                    let .Some(id) = pc.push_expr(.VarFuncAt(v, key_e)) else { return .None }
+                    .Some(TypedExpr { id, ty: scalar_kind_to_val_type(range) })
+                },
+                .BoundedSeq { elem_kind, .. } => {
+                    let .Some(idx_e) = compile_int_pexpr(mut pc, cm, args[0], env) else { return .None }
+                    let .Some(id) = pc.push_expr(.VarSeqAt(v, idx_e)) else { return .None }
+                    .Some(TypedExpr { id, ty: scalar_kind_to_val_type(elem_kind) })
+                },
+                _ => .None,
+            }
+        },
+        .CallBuiltin(bop, args) => {
+            if bop == .Len && args.len() == 1 {
+                if cm.exprs[args[0].to_u64()] is .Var(v) {
+                    if pc.layout.vars[v.to_u64()] is .BoundedSeq { .. } {
+                        let .Some(id) = pc.push_expr(.VarSeqLen(v)) else { return .None }
+                        return .Some(TypedExpr { id, ty: .Int })
+                    }
+                }
+                return .None
+            }
+            if bop == .Head && args.len() == 1 {
+                if cm.exprs[args[0].to_u64()] is .Var(v) {
+                    if pc.layout.vars[v.to_u64()] is .BoundedSeq { elem_kind, .. } {
+                        let .Some(id) = pc.push_expr(.VarSeqHead(v)) else { return .None }
+                        return .Some(TypedExpr { id, ty: scalar_kind_to_val_type(elem_kind) })
+                    }
+                }
+                return .None
+            }
+            .None
+        },
+        .CallOp(op_id, args) => {
+            if env.call_depth >= MAX_COMPILE_DEPTH {
+                return .None
+            }
+            let oi = op_id.to_u64()
+            if oi >= cm.ops.len() {
+                return .None
+            }
+            let op = cm.ops[oi]
+            if args.len() != op.param_count.to_u64() {
+                return .None
+            }
+            let callee_env = CompileEnv {
+                frame: Vec.with_capacity(args.len()),
+                next_reg: env.next_reg,
+                at_expr: .None,
+                call_depth: env.call_depth + 1,
+            }
+            let lets: Vec<(u32, u32)> = []
+            for a in args {
+                if cm.exprs[a.to_u64()] is .Local(orig_s) {
+                    let .Some(bl) = env.get_local(orig_s) else { return .None }
+                    callee_env.frame.push(.Some(move bl))
+                } else if eval_const_in_env(cm, a, env) is .Some(cv) {
+                    callee_env.frame.push(.Some(.ConstAlias(move cv)))
+                } else {
+                    let .Some(at) = compile_pexpr(mut pc, cm, a, env) else { return .None }
+                    let .Some(reg) = callee_env.alloc_reg() else { return .None }
+                    lets.push((reg, at.id))
+                    callee_env.frame.push(.Some(.Reg {
+                        slot: reg,
+                        ty: at.ty,
+                        has_bounds: false,
+                        lo: 0,
+                        hi: 0,
+                    }))
+                }
+            }
+            let .Some(bt) = compile_pexpr(mut pc, cm, op.body, callee_env) else { return .None }
+            let cur_id = bt.id
+            let k = lets.len()
+            while k > 0 {
+                k -= 1
+                let (reg, rhs) = lets[k]
+                let .Some(wrapped) = pc.push_expr(.LetBind(reg, rhs, cur_id)) else { return .None }
+                cur_id = wrapped
+            }
+            .Some(TypedExpr { id: cur_id, ty: bt.ty })
+        },
+        _ => .None,
+    }
+}
+
+// ============================================================================
+// Action compilation (`CExpr` -> `PAction`) with full UNCHANGED verification
+// ============================================================================
+
+priv fn compile_primed_eq_step(
+    mut pc: PackedCompiler,
+    cm: CompiledModule,
+    var_idx: u32,
+    rhs_id: u32,
+    env: CompileEnv,
+) -> Option<Option<u32>> {
+    let vi = var_idx.to_u64()
+    if vi >= pc.layout.vars.len() {
+        return .None
+    }
+    // Self-assignment `v' = v` is a no-op.
+    if cm.exprs[rhs_id.to_u64()] is .Var(rv) && rv == var_idx {
+        return .Some(.None)
+    }
+
+    match pc.layout.vars[vi] {
+        .Scalar { kind, .. } => {
+            let .Some(val_e) = compile_for_scalar_kind(mut pc, cm, rhs_id, kind, env) else {
+                return .None
+            }
+            let .Some(aid) = pc.push_action(.AssignScalar(var_idx, val_e)) else { return .None }
+            .Some(.Some(aid))
+        },
+        .DenseFunc { domain, domain_kind, range, .. } => {
+            match cm.exprs[rhs_id.to_u64()] {
+                .Except(base_id, updates) => {
+                    let .Var(bv) = cm.exprs[base_id.to_u64()] else { return .None }
+                    if bv != var_idx || updates.len() != 1 {
+                        return .None
+                    }
+                    let u = updates[0]
+                    if u.path.len() != 1 {
+                        return .None
+                    }
+                    let .Index(idxs) = u.path[0] else { return .None }
+                    if idxs.len() != 1 {
+                        return .None
+                    }
+                    let .Some(key_e) = compile_for_domain(mut pc, cm, idxs[0], domain, domain_kind, env) else {
+                        return .None
+                    }
+                    let .Some(at_id) = pc.push_expr(.VarFuncAt(var_idx, key_e)) else { return .None }
+                    let val_env = env.clone()
+                    val_env.at_expr = .Some(TypedExpr {
+                        id: at_id,
+                        ty: scalar_kind_to_val_type(range),
+                    })
+                    let .Some(val_e) = compile_for_scalar_kind(mut pc, cm, u.value, range, val_env) else {
+                        return .None
+                    }
+                    let .Some(aid) = pc.push_action(.AssignFuncExcept(var_idx, key_e, val_e)) else {
+                        return .None
+                    }
+                    .Some(.Some(aid))
+                },
+                .FuncLit(bounds, body_id) => {
+                    if bounds.len() != 1 || bounds[0].slots.len() != 1 {
+                        return .None
+                    }
+                    let .Some(dom_elems) = eval_const_set_in_env(cm, bounds[0].domain, env) else {
+                        return .None
+                    }
+                    if !vals_eq_slice(dom_elems, domain) {
+                        return .None
+                    }
+                    let map_env = env.clone()
+                    let .Some(k_reg) = map_env.alloc_reg() else { return .None }
+                    match domain_kind {
+                        .IntRange(lo, hi) => {
+                            if lo == 0 {
+                                map_env.set_local(bounds[0].slots[0], .Reg {
+                                    slot: k_reg,
+                                    ty: .Int,
+                                    has_bounds: true,
+                                    lo: 0,
+                                    hi,
+                                })
+                            } else {
+                                let .Some(le) = pc.push_expr(.Local(k_reg)) else { return .None }
+                                let .Some(c_lo) = pc.push_expr(.Const(lo)) else { return .None }
+                                let .Some(shifted) = pc.push_expr(.Bin(.Add, le, c_lo)) else { return .None }
+                                map_env.set_local(bounds[0].slots[0], .ExprAlias { id: shifted, ty: .Int })
+                            }
+                        },
+                        .Bool => {
+                            map_env.set_local(bounds[0].slots[0], .Reg {
+                                slot: k_reg,
+                                ty: .Bool,
+                                has_bounds: false,
+                                lo: 0,
+                                hi: 0,
+                            })
+                        },
+                        .Enum(vals) => {
+                            map_env.set_local(bounds[0].slots[0], .Reg {
+                                slot: k_reg,
+                                ty: .Enum(vals.clone()),
+                                has_bounds: false,
+                                lo: 0,
+                                hi: 0,
+                            })
+                        },
+                    }
+                    let .Some(val_e) = compile_for_scalar_kind(mut pc, cm, body_id, range, map_env) else {
+                        return .None
+                    }
+                    let .Some(aid) = pc.push_action(.AssignFuncMap(var_idx, k_reg, val_e)) else {
+                        return .None
+                    }
+                    .Some(.Some(aid))
+                },
+                _ => .None,
+            }
+        },
+        .BitSet { universe, .. } => {
+            compile_bitset_assign(mut pc, cm, var_idx, rhs_id, universe, env)
+        },
+        .BoundedSeq { elem_kind, .. } => {
+            match cm.exprs[rhs_id.to_u64()] {
+                .CallBuiltin(.Append, args) => {
+                    if args.len() != 2 {
+                        return .None
+                    }
+                    let .Var(sv) = cm.exprs[args[0].to_u64()] else { return .None }
+                    if sv != var_idx {
+                        return .None
+                    }
+                    let .Some(elem_e) = compile_for_scalar_kind(mut pc, cm, args[1], elem_kind, env) else {
+                        return .None
+                    }
+                    let .Some(aid) = pc.push_action(.AssignSeqAppend(var_idx, elem_e)) else {
+                        return .None
+                    }
+                    .Some(.Some(aid))
+                },
+                .CallBuiltin(.Tail, args) => {
+                    if args.len() != 1 {
+                        return .None
+                    }
+                    let .Var(sv) = cm.exprs[args[0].to_u64()] else { return .None }
+                    if sv != var_idx {
+                        return .None
+                    }
+                    let .Some(aid) = pc.push_action(.AssignSeqTail(var_idx)) else { return .None }
+                    .Some(.Some(aid))
+                },
+                .Lit(.Seq(xs)) => {
+                    if !xs.is_empty() {
+                        return .None
+                    }
+                    let .Some(aid) = pc.push_action(.AssignSeqEmpty(var_idx)) else { return .None }
+                    .Some(.Some(aid))
+                },
+                .Tuple(xs) => {
+                    if !xs.is_empty() {
+                        return .None
+                    }
+                    let .Some(aid) = pc.push_action(.AssignSeqEmpty(var_idx)) else { return .None }
+                    .Some(.Some(aid))
+                },
+                _ => .None,
+            }
+        },
+    }
+}
+
+priv fn compile_bitset_cup_rhs(
+    mut pc: PackedCompiler,
+    cm: CompiledModule,
+    var_idx: u32,
+    other_id: u32,
+    universe: [Val],
+    env: CompileEnv,
+) -> Option<Option<u32>> {
+    // `bs \cup {elem}`
+    if cm.exprs[other_id.to_u64()] is .SetEnum(items) {
+        if items.is_empty() {
+            return .Some(.None)
+        }
+        if items.len() == 1 {
+            let .Some(bit_e) = compile_for_bitset_elem(mut pc, cm, items[0], universe, env) else {
+                return .None
+            }
+            let .Some(aid) = pc.push_action(.AssignBitSetInsert(var_idx, bit_e)) else { return .None }
+            return .Some(.Some(aid))
+        }
+    }
+    // `bs \cup ConstSet` (including constant-folded `{[kind |-> "commit"]}`!)
+    if eval_const_set_in_env(cm, other_id, env) is .Some(elems) {
+        if elems.is_empty() {
+            return .Some(.None)
+        }
+        if elems.len() == 1 {
+            let bit = if lookup_val_index(universe, elems[0]) is .Some(k) { k.to_i64() } else { -1 }
+            let .Some(c_bit) = pc.push_expr(.Const(bit)) else { return .None }
+            let .Some(aid) = pc.push_action(.AssignBitSetInsert(var_idx, c_bit)) else { return .None }
+            return .Some(.Some(aid))
+        }
+        let .Some(mask) = bitset_mask_exact(universe, elems) else {
+            // Inserting an out-of-universe element triggers runtime deopt if reached.
+            let .Some(neg1) = pc.push_expr(.Const(-1)) else { return .None }
+            let .Some(aid) = pc.push_action(.AssignBitSetInsert(var_idx, neg1)) else { return .None }
+            return .Some(.Some(aid))
+        }
+        let .Some(cur_e) = pc.push_expr(.VarBitSet(var_idx)) else { return .None }
+        let .Some(m_e) = pc.push_expr(.Const(mask.to_i64())) else { return .None }
+        let .Some(or_e) = pc.push_expr(.Bin(.BitOr, cur_e, m_e)) else { return .None }
+        let .Some(aid) = pc.push_action(.AssignBitSetExpr(var_idx, or_e)) else { return .None }
+        return .Some(.Some(aid))
+    }
+    // `bs \cup other_bs` (same universe)
+    if cm.exprs[other_id.to_u64()] is .Var(ov) {
+        if pc.layout.vars[ov.to_u64()] is .BitSet { universe: ou, .. } {
+            if vals_eq_slice(universe, ou) {
+                let .Some(cur_e) = pc.push_expr(.VarBitSet(var_idx)) else { return .None }
+                let .Some(oth_e) = pc.push_expr(.VarBitSet(ov)) else { return .None }
+                let .Some(or_e) = pc.push_expr(.Bin(.BitOr, cur_e, oth_e)) else { return .None }
+                let .Some(aid) = pc.push_action(.AssignBitSetExpr(var_idx, or_e)) else { return .None }
+                return .Some(.Some(aid))
+            }
+        }
+    }
+    .None
+}
+
+priv fn compile_bitset_assign(
+    mut pc: PackedCompiler,
+    cm: CompiledModule,
+    var_idx: u32,
+    rhs_id: u32,
+    universe: [Val],
+    env: CompileEnv,
+) -> Option<Option<u32>> {
+    match cm.exprs[rhs_id.to_u64()] {
+        .Bin(.Cup, a, b) => {
+            if cm.exprs[a.to_u64()] is .Var(v) && v == var_idx {
+                return compile_bitset_cup_rhs(mut pc, cm, var_idx, b, universe, env)
+            }
+            if cm.exprs[b.to_u64()] is .Var(v) && v == var_idx {
+                return compile_bitset_cup_rhs(mut pc, cm, var_idx, a, universe, env)
+            }
+            .None
+        },
+        .Bin(.SetMinus, a, b) => {
+            let .Var(v) = cm.exprs[a.to_u64()] else { return .None }
+            if v != var_idx {
+                return .None
+            }
+            if cm.exprs[b.to_u64()] is .SetEnum(items) && items.len() == 1 {
+                let .Some(bit_e) = compile_for_bitset_elem(mut pc, cm, items[0], universe, env) else {
+                    return .None
+                }
+                let .Some(aid) = pc.push_action(.AssignBitSetRemove(var_idx, bit_e)) else { return .None }
+                return .Some(.Some(aid))
+            }
+            if eval_const_set_in_env(cm, b, env) is .Some(elems) {
+                let mask = bitset_mask_intersect(universe, elems)
+                if mask == 0 {
+                    return .Some(.None)
+                }
+                let .Some(cur_e) = pc.push_expr(.VarBitSet(var_idx)) else { return .None }
+                let .Some(m_e) = pc.push_expr(.Const(mask.to_i64())) else { return .None }
+                let .Some(andn) = pc.push_expr(.Bin(.BitAndNot, cur_e, m_e)) else { return .None }
+                let .Some(aid) = pc.push_action(.AssignBitSetExpr(var_idx, andn)) else { return .None }
+                return .Some(.Some(aid))
+            }
+            if cm.exprs[b.to_u64()] is .Var(ov) {
+                if pc.layout.vars[ov.to_u64()] is .BitSet { universe: ou, .. } {
+                    if vals_eq_slice(universe, ou) {
+                        let .Some(cur_e) = pc.push_expr(.VarBitSet(var_idx)) else { return .None }
+                        let .Some(oth_e) = pc.push_expr(.VarBitSet(ov)) else { return .None }
+                        let .Some(andn) = pc.push_expr(.Bin(.BitAndNot, cur_e, oth_e)) else { return .None }
+                        let .Some(aid) = pc.push_action(.AssignBitSetExpr(var_idx, andn)) else { return .None }
+                        return .Some(.Some(aid))
+                    }
+                }
+            }
+            .None
+        },
+        .Bin(.Cap, a, b) => {
+            let .Var(v) = cm.exprs[a.to_u64()] else { return .None }
+            if v != var_idx {
+                return .None
+            }
+            if eval_const_set_in_env(cm, b, env) is .Some(elems) {
+                let mask = bitset_mask_intersect(universe, elems)
+                let .Some(cur_e) = pc.push_expr(.VarBitSet(var_idx)) else { return .None }
+                let .Some(m_e) = pc.push_expr(.Const(mask.to_i64())) else { return .None }
+                let .Some(ande) = pc.push_expr(.Bin(.BitAnd, cur_e, m_e)) else { return .None }
+                let .Some(aid) = pc.push_action(.AssignBitSetExpr(var_idx, ande)) else { return .None }
+                return .Some(.Some(aid))
+            }
+            .None
+        },
+        .Var(ov) => {
+            if pc.layout.vars[ov.to_u64()] is .BitSet { universe: ou, .. } {
+                if vals_eq_slice(universe, ou) {
+                    let .Some(oth_e) = pc.push_expr(.VarBitSet(ov)) else { return .None }
+                    let .Some(aid) = pc.push_action(.AssignBitSetExpr(var_idx, oth_e)) else { return .None }
+                    return .Some(.Some(aid))
+                }
+            }
+            .None
+        },
+        _ => {
+            if eval_const_set_in_env(cm, rhs_id, env) is .Some(elems) {
+                let .Some(mask) = bitset_mask_exact(universe, elems) else {
+                    let .Some(neg1) = pc.push_expr(.Const(-1)) else { return .None }
+                    let .Some(aid) = pc.push_action(.AssignBitSetInsert(var_idx, neg1)) else { return .None }
+                    return .Some(.Some(aid))
+                }
+                let .Some(m_e) = pc.push_expr(.Const(mask.to_i64())) else { return .None }
+                let .Some(aid) = pc.push_action(.AssignBitSetExpr(var_idx, m_e)) else { return .None }
+                return .Some(.Some(aid))
+            }
+            .None
+        },
+    }
+}
+
+priv fn finalize_steps_with_tail(
+    mut pc: PackedCompiler,
+    move steps: Vec<u32>,
+    tail: Option<u32>,
+) -> Option<u32> {
+    if tail is .Some(t) {
+        if steps.is_empty() {
+            return .Some(t)
+        }
+        steps.push(t)
+        return pc.push_action(.Seq(move steps))
+    }
+    if steps.is_empty() {
+        let .Some(at) = pc.push_expr(.AlwaysTrue) else { return .None }
+        return pc.push_action(.Guard(at))
+    }
+    if steps.len() == 1 {
+        return .Some(steps[0])
+    }
+    pc.push_action(.Seq(move steps))
+}
+
+priv fn collect_unchanged_expr_slots(cm: CompiledModule, expr_id: u32, mut out: Vec<u32>) -> bool {
+    match cm.exprs[expr_id.to_u64()] {
+        .Var(s) => {
+            out.push(s)
+            true
+        },
+        .Tuple(items) => {
+            for it in items {
+                if !collect_unchanged_expr_slots(cm, it, mut out) {
+                    return false
+                }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn compile_action_exists(
+    mut pc: PackedCompiler,
+    cm: CompiledModule,
+    bounds: [CQuantBound],
+    b_idx: u64,
+    s_idx: u64,
+    body_id: u32,
+    env: CompileEnv,
+    assigned: u64,
+    unchanged: u64,
+    remaining: [PendingConj],
+) -> Option<u32> {
+    if b_idx >= bounds.len() {
+        let next_rem: Vec<PendingConj> = Vec.with_capacity(remaining.len() + 1)
+        next_rem.push(PendingConj {
+            expr_id: body_id,
+            frame: env.frame.clone(),
+            call_depth: env.call_depth,
+        })
+        for r in remaining {
+            next_rem.push(r.clone())
+        }
+        return compile_action_seq(mut pc, cm, next_rem, 0, env.next_reg, [], assigned, unchanged)
+    }
+
+    let b = bounds[b_idx]
+    let next_b = if s_idx + 1 < b.slots.len() { b_idx } else { b_idx + 1 }
+    let next_s = if s_idx + 1 < b.slots.len() { s_idx + 1 } else { 0 }
+
+    // Case 1: Constant finite set domain (`\E item \in Items`, `\E seat \in Seats`, `\E p \in Participants`).
+    if eval_const_set_in_env(cm, b.domain, env) is .Some(elems) {
+        let .Some(spec) = classify_const_quant_domain(elems) else { return .None }
+        if spec.lo > spec.hi {
+            let .Some(z) = pc.push_expr(.Const(0)) else { return .None }
+            return pc.push_action(.Guard(z))
+        }
+        let next_env = env.clone()
+        let .Some(reg) = next_env.alloc_reg() else { return .None }
+        next_env.set_local(b.slots[s_idx], .Reg {
+            slot: reg,
+            ty: spec.ty,
+            has_bounds: spec.has_bounds,
+            lo: spec.lo,
+            hi: spec.hi,
+        })
+        let .Some(body_act) = compile_action_exists(
+            mut pc,
+            cm,
+            bounds,
+            next_b,
+            next_s,
+            body_id,
+            next_env,
+            assigned,
+            unchanged,
+            remaining,
+        ) else {
+            return .None
+        }
+        return pc.push_action(.ExistsRange(reg, spec.lo, spec.hi, body_act))
+    }
+
+    // Case 2: Dynamic 1- or 2-element `SetEnum` (e.g. `\E fork \in {Left(seat), Right(seat)}`).
+    if cm.exprs[b.domain.to_u64()] is .SetEnum(items) {
+        if items.is_empty() {
+            let .Some(z) = pc.push_expr(.Const(0)) else { return .None }
+            return pc.push_action(.Guard(z))
+        }
+        if items.len() == 1 {
+            let .Some(t0) = compile_pexpr(mut pc, cm, items[0], env) else { return .None }
+            let next_env = env.clone()
+            let .Some(reg) = next_env.alloc_reg() else { return .None }
+            next_env.set_local(b.slots[s_idx], .Reg {
+                slot: reg,
+                ty: t0.ty,
+                has_bounds: false,
+                lo: 0,
+                hi: 0,
+            })
+            let .Some(body_act) = compile_action_exists(
+                mut pc,
+                cm,
+                bounds,
+                next_b,
+                next_s,
+                body_id,
+                next_env,
+                assigned,
+                unchanged,
+                remaining,
+            ) else {
+                return .None
+            }
+            return pc.push_action(.LetBind(reg, t0.id, body_act))
+        }
+        if items.len() == 2 {
+            let .Some(t0) = compile_pexpr(mut pc, cm, items[0], env) else { return .None }
+            let .Some(t1) = compile_pexpr(mut pc, cm, items[1], env) else { return .None }
+            let same_ty = match (t0.ty, t1.ty) {
+                (.Int, .Int) | (.Bool, .Bool) => true,
+                (.Enum(a), .Enum(b)) => vals_eq_slice(a, b),
+                _ => false,
+            }
+            if !same_ty {
+                return .None
+            }
+            let next_env = env.clone()
+            let .Some(reg) = next_env.alloc_reg() else { return .None }
+            next_env.set_local(b.slots[s_idx], .Reg {
+                slot: reg,
+                ty: t0.ty,
+                has_bounds: false,
+                lo: 0,
+                hi: 0,
+            })
+            let .Some(body_act) = compile_action_exists(
+                mut pc,
+                cm,
+                bounds,
+                next_b,
+                next_s,
+                body_id,
+                next_env,
+                assigned,
+                unchanged,
+                remaining,
+            ) else {
+                return .None
+            }
+            return pc.push_action(.ExistsTwo(reg, t0.id, t1.id, body_act))
+        }
+    }
+
+    .None
+}
+
+priv fn compile_action_seq(
+    mut pc: PackedCompiler,
+    cm: CompiledModule,
+    queue: [PendingConj],
+    q_idx: u64,
+    next_reg: u32,
+    move steps: Vec<u32>,
+    assigned: u64,
+    unchanged: u64,
+) -> Option<u32> {
+    if q_idx >= queue.len() {
+        let num_vars = pc.layout.vars.len()
+        let all_mask = packed_bitset_full_mask(num_vars)
+        if (assigned | unchanged) != all_mask {
+            return .None
+        }
+        return finalize_steps_with_tail(mut pc, move steps, .None)
+    }
+
+    let cur = queue[q_idx]
+    let expr_id = cur.expr_id
+    let env = CompileEnv {
+        frame: cur.frame.clone(),
+        next_reg,
+        at_expr: .None,
+        call_depth: cur.call_depth,
+    }
+    let rest_len = queue.len() - (q_idx + 1)
+
+    let idx = expr_id.to_u64()
+    if idx >= cm.exprs.len() {
+        return .None
+    }
+
+    match cm.exprs[idx] {
+        .AndList(items) => {
+            let expanded: Vec<PendingConj> = Vec.with_capacity(items.len() + rest_len)
+            for it in items {
+                expanded.push(PendingConj {
+                    expr_id: it,
+                    frame: cur.frame.clone(),
+                    call_depth: cur.call_depth,
+                })
+            }
+            for k in (q_idx + 1)..queue.len() {
+                expanded.push(queue[k].clone())
+            }
+            compile_action_seq(mut pc, cm, expanded, 0, next_reg, move steps, assigned, unchanged)
+        },
+        .PrimedEq(var_idx, rhs_id) => {
+            let bit = 1u64 << var_idx.to_u64()
+            if ((assigned | unchanged) & bit) != 0 {
+                return .None
+            }
+            let .Some(step_opt) = compile_primed_eq_step(mut pc, cm, var_idx, rhs_id, env) else {
+                return .None
+            }
+            if step_opt is .Some(aid) {
+                steps.push(aid)
+            }
+            compile_action_seq(mut pc, cm, queue, q_idx + 1, next_reg, move steps, assigned | bit, unchanged)
+        },
+        .UnchangedSlots(slots) => {
+            let new_unchanged = unchanged
+            for s in slots {
+                let bit = 1u64 << s.to_u64()
+                if (assigned & bit) != 0 {
+                    return .None
+                }
+                new_unchanged = new_unchanged | bit
+            }
+            compile_action_seq(mut pc, cm, queue, q_idx + 1, next_reg, move steps, assigned, new_unchanged)
+        },
+        .UnchangedExpr(inner_id) => {
+            let slots: Vec<u32> = []
+            if !collect_unchanged_expr_slots(cm, inner_id, mut slots) {
+                return .None
+            }
+            let new_unchanged = unchanged
+            for s in slots {
+                let bit = 1u64 << s.to_u64()
+                if (assigned & bit) != 0 {
+                    return .None
+                }
+                new_unchanged = new_unchanged | bit
+            }
+            compile_action_seq(mut pc, cm, queue, q_idx + 1, next_reg, move steps, assigned, new_unchanged)
+        },
+        .OrList(items) => {
+            if items.is_empty() {
+                let .Some(z) = pc.push_expr(.Const(0)) else { return .None }
+                let .Some(g) = pc.push_action(.Guard(z)) else { return .None }
+                return finalize_steps_with_tail(mut pc, move steps, .Some(g))
+            }
+            let branches: Vec<u32> = Vec.with_capacity(items.len())
+            for it in items {
+                let branch_q: Vec<PendingConj> = Vec.with_capacity(1 + rest_len)
+                branch_q.push(PendingConj {
+                    expr_id: it,
+                    frame: cur.frame.clone(),
+                    call_depth: cur.call_depth,
+                })
+                for k in (q_idx + 1)..queue.len() {
+                    branch_q.push(queue[k].clone())
+                }
+                let .Some(ba) = compile_action_seq(mut pc, cm, branch_q, 0, next_reg, [], assigned, unchanged) else {
+                    return .None
+                }
+                // Flatten nested Choice actions cleanly.
+                if pc.actions[ba.to_u64()] is .Choice(sub) {
+                    for s_id in sub {
+                        branches.push(s_id)
+                    }
+                } else {
+                    branches.push(ba)
+                }
+            }
+            let tail = if branches.len() == 1 {
+                branches[0]
+            } else {
+                let .Some(ch) = pc.push_action(.Choice(move branches)) else { return .None }
+                ch
+            }
+            finalize_steps_with_tail(mut pc, move steps, .Some(tail))
+        },
+        .Exists(bounds, body_id) => {
+            let tail_q: Vec<PendingConj> = Vec.with_capacity(rest_len)
+            for k in (q_idx + 1)..queue.len() {
+                tail_q.push(queue[k].clone())
+            }
+            let .Some(ex_act) = compile_action_exists(
+                mut pc,
+                cm,
+                bounds,
+                0,
+                0,
+                body_id,
+                env,
+                assigned,
+                unchanged,
+                tail_q,
+            ) else {
+                return .None
+            }
+            finalize_steps_with_tail(mut pc, move steps, .Some(ex_act))
+        },
+        .If(cond_id, then_id, else_id) => {
+            let .Some(cid) = compile_bool_pexpr(mut pc, cm, cond_id, env) else { return .None }
+            let then_q: Vec<PendingConj> = Vec.with_capacity(1 + rest_len)
+            then_q.push(PendingConj { expr_id: then_id, frame: cur.frame.clone(), call_depth: cur.call_depth })
+            let else_q: Vec<PendingConj> = Vec.with_capacity(1 + rest_len)
+            else_q.push(PendingConj { expr_id: else_id, frame: cur.frame.clone(), call_depth: cur.call_depth })
+            for k in (q_idx + 1)..queue.len() {
+                then_q.push(queue[k].clone())
+                else_q.push(queue[k].clone())
+            }
+            let .Some(ta) = compile_action_seq(mut pc, cm, then_q, 0, next_reg, [], assigned, unchanged) else {
+                return .None
+            }
+            let .Some(ea) = compile_action_seq(mut pc, cm, else_q, 0, next_reg, [], assigned, unchanged) else {
+                return .None
+            }
+            let .Some(ifa) = pc.push_action(.If(cid, ta, ea)) else { return .None }
+            finalize_steps_with_tail(mut pc, move steps, .Some(ifa))
+        },
+        .LetBind(slot, rhs_id, body_id) => {
+            let next_env = env.clone()
+            if eval_const_in_env(cm, rhs_id, env) is .Some(cv) {
+                next_env.set_local(slot, .ConstAlias(move cv))
+                let next_q: Vec<PendingConj> = Vec.with_capacity(1 + rest_len)
+                next_q.push(PendingConj { expr_id: body_id, frame: next_env.frame, call_depth: cur.call_depth })
+                for k in (q_idx + 1)..queue.len() {
+                    next_q.push(queue[k].clone())
+                }
+                return compile_action_seq(mut pc, cm, next_q, 0, next_reg, move steps, assigned, unchanged)
+            }
+            let .Some(rt) = compile_pexpr(mut pc, cm, rhs_id, env) else { return .None }
+            let .Some(reg) = next_env.alloc_reg() else { return .None }
+            next_env.set_local(slot, .Reg {
+                slot: reg,
+                ty: rt.ty,
+                has_bounds: false,
+                lo: 0,
+                hi: 0,
+            })
+            let next_q: Vec<PendingConj> = Vec.with_capacity(1 + rest_len)
+            next_q.push(PendingConj { expr_id: body_id, frame: next_env.frame, call_depth: cur.call_depth })
+            for k in (q_idx + 1)..queue.len() {
+                next_q.push(queue[k].clone())
+            }
+            let .Some(ba) = compile_action_seq(mut pc, cm, next_q, 0, next_env.next_reg, [], assigned, unchanged) else {
+                return .None
+            }
+            let .Some(la) = pc.push_action(.LetBind(reg, rt.id, ba)) else { return .None }
+            finalize_steps_with_tail(mut pc, move steps, .Some(la))
+        },
+        .PrimedIn(var_idx, dom_id) => {
+            let bit = 1u64 << var_idx.to_u64()
+            if ((assigned | unchanged) & bit) != 0 {
+                return .None
+            }
+            let .Scalar { kind, .. } = pc.layout.vars[var_idx.to_u64()] else {
+                return .None
+            }
+            let .Some(elems) = eval_const_set_in_env(cm, dom_id, env) else { return .None }
+            let .Some(spec) = classify_const_quant_domain(elems) else { return .None }
+            if spec.lo > spec.hi {
+                let .Some(z) = pc.push_expr(.Const(0)) else { return .None }
+                let .Some(g) = pc.push_action(.Guard(z)) else { return .None }
+                return finalize_steps_with_tail(mut pc, move steps, .Some(g))
+            }
+            let next_env = env.clone()
+            let .Some(reg) = next_env.alloc_reg() else { return .None }
+            let .Some(le) = pc.push_expr(.Local(reg)) else { return .None }
+            let .Some(val_e) = coerce_typed_to_scalar_kind(mut pc, TypedExpr { id: le, ty: spec.ty }, kind) else {
+                return .None
+            }
+            let .Some(assign_act) = pc.push_action(.AssignScalar(var_idx, val_e)) else { return .None }
+            let tail_q: Vec<PendingConj> = Vec.with_capacity(rest_len)
+            for k in (q_idx + 1)..queue.len() {
+                tail_q.push(queue[k].clone())
+            }
+            let .Some(body_act) = compile_action_seq(
+                mut pc,
+                cm,
+                tail_q,
+                0,
+                next_env.next_reg,
+                [assign_act],
+                assigned | bit,
+                unchanged,
+            ) else {
+                return .None
+            }
+            let .Some(ex_act) = pc.push_action(.ExistsRange(reg, spec.lo, spec.hi, body_act)) else {
+                return .None
+            }
+            finalize_steps_with_tail(mut pc, move steps, .Some(ex_act))
+        },
+        .CallOp(op_id, args) => {
+            if cur.call_depth >= MAX_COMPILE_DEPTH {
+                return .None
+            }
+            let oi = op_id.to_u64()
+            if oi >= cm.ops.len() {
+                return .None
+            }
+            let op = cm.ops[oi]
+            if args.len() != op.param_count.to_u64() {
+                return .None
+            }
+            let callee_frame: Vec<Option<BoundLocal>> = Vec.with_capacity(args.len())
+            let callee_next_reg = next_reg
+            let lets: Vec<(u32, u32)> = []
+            for a in args {
+                if cm.exprs[a.to_u64()] is .Local(orig_s) {
+                    let .Some(bl) = env.get_local(orig_s) else { return .None }
+                    callee_frame.push(.Some(move bl))
+                } else if eval_const_in_env(cm, a, env) is .Some(cv) {
+                    callee_frame.push(.Some(.ConstAlias(move cv)))
+                } else {
+                    let .Some(at) = compile_pexpr(mut pc, cm, a, env) else { return .None }
+                    if callee_next_reg.to_u64() >= MAX_PACKED_LOCALS {
+                        return .None
+                    }
+                    let reg = callee_next_reg
+                    callee_next_reg += 1
+                    lets.push((reg, at.id))
+                    callee_frame.push(.Some(.Reg {
+                        slot: reg,
+                        ty: at.ty,
+                        has_bounds: false,
+                        lo: 0,
+                        hi: 0,
+                    }))
+                }
+            }
+            let next_q: Vec<PendingConj> = Vec.with_capacity(1 + rest_len)
+            next_q.push(PendingConj {
+                expr_id: op.body,
+                frame: move callee_frame,
+                call_depth: cur.call_depth + 1,
+            })
+            for k in (q_idx + 1)..queue.len() {
+                next_q.push(queue[k].clone())
+            }
+            if lets.is_empty() {
+                return compile_action_seq(mut pc, cm, next_q, 0, callee_next_reg, move steps, assigned, unchanged)
+            }
+            let .Some(body_act) = compile_action_seq(mut pc, cm, next_q, 0, callee_next_reg, [], assigned, unchanged) else {
+                return .None
+            }
+            let wrapped = body_act
+            let k = lets.len()
+            while k > 0 {
+                k -= 1
+                let (reg, rhs) = lets[k]
+                let .Some(la) = pc.push_action(.LetBind(reg, rhs, wrapped)) else { return .None }
+                wrapped = la
+            }
+            finalize_steps_with_tail(mut pc, move steps, .Some(wrapped))
+        },
+        _ => {
+            // Pure state guard expression (fails compilation cleanly if it contains primes!).
+            let .Some(gid) = compile_bool_pexpr(mut pc, cm, expr_id, env) else {
+                return .None
+            }
+            if !is_always_true_pexpr(pc, gid) {
+                let .Some(ga) = pc.push_action(.Guard(gid)) else { return .None }
+                steps.push(ga)
+            }
+            compile_action_seq(mut pc, cm, queue, q_idx + 1, next_reg, move steps, assigned, unchanged)
+        },
+    }
+}
+
+// ============================================================================
+// Public entrypoint: `compile_packed`
+// ============================================================================
+
+/// Compiles a `CompiledModule` into a flat, zero-boxing `PackedProgram`.
+///
+/// Returns `.None` if any variable domain, initial state, action construct, constraint, or
+/// invariant cannot be compiled with 100% semantic equivalence (allowing `check_model` to
+/// transparently fall back to the general `Val` interpreter).
+pub fn compile_packed(cm: CompiledModule) -> Option<PackedProgram> {
+    let .Some(layout) = infer_packed_layout(cm) else {
+        return .None
+    }
+    if layout.vars.len() > 64 {
+        return .None
+    }
+
+    // Evaluate Init once via the general evaluator and pack all initial states.
+    let scratch = EvalScratch.new(cm.num_vars)
+    let raw_inits: Vec<Vec<Val>> = []
+    let init_res = try eval_init(cm, mut scratch, mut raw_inits)
+    if init_res.is_err() {
+        return .None
+    }
+    let init_states: Vec<PackedState> = Vec.with_capacity(raw_inits.len())
+    for st in raw_inits {
+        let .Some(ps) = pack_state(layout, st) else {
+            return .None
+        }
+        init_states.push(ps)
+    }
+
+    let pc = PackedCompiler {
+        layout: move layout,
+        exprs: Vec.with_capacity(128),
+        actions: Vec.with_capacity(64),
+        tables: Vec.with_capacity(8),
+    }
+
+    // Compile Next action.
+    let init_queue = [PendingConj {
+        expr_id: cm.next_expr,
+        frame: [],
+        call_depth: 0,
+    }]
+    let .Some(next_action) = compile_action_seq(mut pc, cm, init_queue, 0, 0, [], 0u64, 0u64) else {
+        return .None
+    }
+
+    // Compile CONSTRAINTs.
+    let constraints: Vec<u32> = Vec.with_capacity(cm.constraints.len())
+    for con in cm.constraints {
+        let .Some(cid) = compile_bool_pexpr(mut pc, cm, con.expr, CompileEnv.empty()) else {
+            return .None
+        }
+        constraints.push(cid)
+    }
+
+    // Compile INVARIANTs.
+    let invariants: Vec<PackedInvariant> = Vec.with_capacity(cm.invariants.len())
+    for inv in cm.invariants {
+        let .Some(iid) = compile_bool_pexpr(mut pc, cm, inv.expr, CompileEnv.empty()) else {
+            return .None
+        }
+        invariants.push(PackedInvariant {
+            name: inv.name.clone(),
+            expr: iid,
+        })
+    }
+
+    .Some(PackedProgram {
+        layout: move pc.layout,
+        exprs: move pc.exprs,
+        actions: move pc.actions,
+        tables: move pc.tables,
+        init_states: move init_states,
+        next_action,
+        constraints: move constraints,
+        invariants: move invariants,
+        check_deadlock: cm.check_deadlock,
+    })
+}

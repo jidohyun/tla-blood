@@ -1,0 +1,898 @@
+namespace tla_blood
+
+/// Lean non-atomic open-addressing 64-bit fingerprint hash set (8 bytes/slot, no `ids` array).
+priv struct PackedFpSet {
+    slots: Vec<u64>
+    count: u64
+    mask: u64
+    max_load: u64
+}
+
+priv fn packed_fp_set_new(cap: u64) -> PackedFpSet {
+    let actual = next_pow2(cap)
+    PackedFpSet {
+        slots: Vec.filled(actual, 0),
+        count: 0,
+        mask: actual - 1,
+        max_load: (actual * 65) / 100,
+    }
+}
+
+@overflow(wrap)
+priv fn packed_fp_set_grow(mut s: PackedFpSet) {
+    let old_cap = s.slots.len()
+    let new_cap = old_cap << 1
+    let new_mask = new_cap - 1
+    let new_slots: Vec<u64> = Vec.filled(new_cap, 0)
+    for i in 0..old_cap {
+        let key = s.slots[i]
+        if key != 0 {
+            let idx = key & new_mask
+            while new_slots[idx] != 0 {
+                idx = (idx + 1) & new_mask
+            }
+            new_slots[idx] = key
+        }
+    }
+    s.slots = move new_slots
+    s.mask = new_mask
+    s.max_load = (new_cap * 65) / 100
+}
+
+@overflow(wrap)
+@inline
+priv fn packed_fp_set_insert(mut s: PackedFpSet, fp: u64) -> bool {
+    let key = if fp == 0 { 1 } else { fp }
+    if s.count >= s.max_load {
+        packed_fp_set_grow(mut s)
+    }
+    let idx = key & s.mask
+    loop {
+        let cur = s.slots[idx]
+        if cur == 0 {
+            s.slots[idx] = key
+            s.count += 1
+            break true
+        }
+        if cur == key {
+            break false
+        }
+        idx = (idx + 1) & s.mask
+    }
+}
+
+/// Persistent lock-free `Atomic<u64>` open-addressing hash set shared directly across all BFS levels.
+/// Eliminates per-level `level_seen` allocations and single-threaded hash-table merges!
+priv struct AtomicFpSet {
+    slots: Vec<std.sync.Atomic<u64>>
+    mask: u64
+    count: u64
+}
+
+priv fn atomic_fp_set_new(cap: u64) -> AtomicFpSet {
+    let actual = next_pow2(cap)
+    AtomicFpSet {
+        slots: Vec.zeroed_atomic_u64(actual),
+        mask: actual - 1,
+        count: 0,
+    }
+}
+
+/// Grows `AtomicFpSet` between BFS levels (single-threaded, zero CAS needed).
+@overflow(wrap)
+priv fn atomic_fp_set_grow_to(mut s: AtomicFpSet, min_cap: u64) {
+    let old_cap = s.slots.len()
+    let new_cap = old_cap << 1
+    while new_cap < min_cap {
+        new_cap = new_cap << 1
+    }
+    let new_mask = new_cap - 1
+    let new_slots = Vec.zeroed_atomic_u64(new_cap)
+    for i in 0..old_cap {
+        let key = s.slots[i].load(.Relaxed)
+        if key != 0 {
+            let idx = key & new_mask
+            while new_slots[idx].load(.Relaxed) != 0 {
+                idx = (idx + 1) & new_mask
+            }
+            new_slots[idx].store(key, .Relaxed)
+        }
+    }
+    s.slots = move new_slots
+    s.mask = new_mask
+}
+
+/// Lock-free bounded linear probe insert:
+/// - `0`: already present (duplicate, read-only L2 hit on fast path!)
+/// - `1`: newly claimed by this worker
+/// - `2`: probe budget exceeded (table getting full -> defer to coordinator grow)
+@overflow(wrap)
+@inline
+priv fn atomic_fp_try_insert(slots: [std.sync.Atomic<u64>], mask: u64, fp: u64) -> u8 {
+    let key = if fp == 0 { 1 } else { fp }
+    let idx = key & mask
+    let max_probes: u64 = if mask < 256 { mask + 1 } else { 256 }
+    let probes: u64 = 0
+    while probes < max_probes {
+        let cur = slots[idx].load(.Relaxed)
+        if cur == key {
+            return 0u8
+        }
+        if cur == 0 {
+            let (prev, ok) = slots[idx].compare_exchange(0, key, .Relaxed, .Relaxed)
+            if ok {
+                return 1u8
+            }
+            if prev == key {
+                return 0u8
+            }
+        }
+        idx = (idx + 1) & mask
+        probes += 1
+    }
+    2u8
+}
+
+/// Unrolled stride 1..4 fingerprint matching `fp_packed` bit-for-bit with zero loop overhead.
+@overflow(wrap)
+@inline
+priv fn fp_packed_fast(ps: PackedState, stride: u64) -> u64 {
+    let h = mix64(0x9e3779b97f4a7c15 ^ stride)
+    if stride == 4 {
+        h = combine_hash(h, ps.words[0])
+        h = combine_hash(h, ps.words[1])
+        h = combine_hash(h, ps.words[2])
+        h = combine_hash(h, ps.words[3])
+    } else if stride == 3 {
+        h = combine_hash(h, ps.words[0])
+        h = combine_hash(h, ps.words[1])
+        h = combine_hash(h, ps.words[2])
+    } else if stride == 2 {
+        h = combine_hash(h, ps.words[0])
+        h = combine_hash(h, ps.words[1])
+    } else if stride == 1 {
+        h = combine_hash(h, ps.words[0])
+    } else {
+        for i in 0..stride {
+            h = combine_hash(h, ps.words[i])
+        }
+    }
+    if h == 0 { 1 } else { h }
+}
+
+/// Reads a `PackedState` from a flat `stride`-word array at state index `idx` (unrolled 1..4).
+@inline
+priv fn load_packed_state(words: [u64], idx: u64, stride: u64) -> PackedState {
+    let ps = PackedState.zero()
+    let base = idx * stride
+    if stride == 4 {
+        ps.words[0] = words[base]
+        ps.words[1] = words[base + 1]
+        ps.words[2] = words[base + 2]
+        ps.words[3] = words[base + 3]
+    } else if stride == 3 {
+        ps.words[0] = words[base]
+        ps.words[1] = words[base + 1]
+        ps.words[2] = words[base + 2]
+    } else if stride == 2 {
+        ps.words[0] = words[base]
+        ps.words[1] = words[base + 1]
+    } else if stride == 1 {
+        ps.words[0] = words[base]
+    } else {
+        for j in 0..stride {
+            ps.words[j] = words[base + j]
+        }
+    }
+    ps
+}
+
+/// Appends `ps.words[0..stride]` to a flat `Vec<u64>` (unrolled 1..4).
+@inline
+priv fn push_packed_words(mut out: Vec<u64>, ps: PackedState, stride: u64) {
+    if stride == 4 {
+        out.push(ps.words[0])
+        out.push(ps.words[1])
+        out.push(ps.words[2])
+        out.push(ps.words[3])
+    } else if stride == 3 {
+        out.push(ps.words[0])
+        out.push(ps.words[1])
+        out.push(ps.words[2])
+    } else if stride == 2 {
+        out.push(ps.words[0])
+        out.push(ps.words[1])
+    } else if stride == 1 {
+        out.push(ps.words[0])
+    } else {
+        for j in 0..stride {
+            out.push(ps.words[j])
+        }
+    }
+}
+
+/// Reconstructs the exact shortest BFS trace from compact `(state_fps, state_parents)` arrays
+/// by replaying packed actions forward from `prog.init_states` and unpacking ONLY trace states.
+priv fn reconstruct_packed_trace(
+    prog: PackedProgram,
+    metas: [VarMeta],
+    state_fps: [u64],
+    state_parents: [u32],
+    parent_id: u32,
+    final_state: Option<PackedState>,
+) -> Vec<Vec<Val>> {
+    if parent_id == NO_PARENT {
+        return match final_state {
+            .Some(fs) => [unpack_state(prog.layout, fs)],
+            .None => [],
+        }
+    }
+    let fp_chain: Vec<u64> = []
+    let cur = parent_id
+    let limit = state_fps.len()
+    let steps: u64 = 0
+    while cur != NO_PARENT && cur.to_u64() < limit && steps < limit {
+        fp_chain.push(state_fps[cur.to_u64()])
+        cur = state_parents[cur.to_u64()]
+        steps += 1
+    }
+    fp_chain.reverse()
+
+    let stride = prog.layout.stride
+    let trace: Vec<Vec<Val>> = Vec.with_capacity(fp_chain.len() + 1)
+    if !fp_chain.is_empty() {
+        let target0 = fp_chain[0]
+        let found0: Option<PackedState> = .None
+        for st in prog.init_states {
+            if fp_packed_fast(st, stride) == target0 {
+                found0 = .Some(st)
+                break
+            }
+        }
+        if found0 is .Some(st0) {
+            trace.push(unpack_state(prog.layout, st0))
+            let cur_ps = st0
+            let run = exec_state_new()
+            let succs: Vec<PackedState> = Vec.with_capacity(32)
+            for k in 1..fp_chain.len() {
+                let target = fp_chain[k]
+                succs.clear()
+                exec_paction(prog, metas, cur_ps, mut run, mut succs)
+                if run.deopt {
+                    break
+                }
+                let matched: Option<PackedState> = .None
+                for s in succs {
+                    if fp_packed_fast(s, stride) == target {
+                        matched = .Some(s)
+                        break
+                    }
+                }
+                if matched is .Some(ms) {
+                    trace.push(unpack_state(prog.layout, ms))
+                    cur_ps = ms
+                } else {
+                    break
+                }
+            }
+        }
+    }
+
+    if final_state is .Some(fs) {
+        trace.push(unpack_state(prog.layout, fs))
+    }
+    trace
+}
+
+priv struct PackedOverflow {
+    fp: u64
+    parent_id: u32
+    state: PackedState
+}
+
+priv struct PackedWorkerViolation {
+    is_deadlock: bool
+    inv_idx: i64
+    parent_id: u32
+    final_state: Option<PackedState>
+}
+
+priv struct PackedWorkerBatch {
+    generated: u64
+    deopt: bool
+    out_words: Vec<u64>
+    out_fps: Vec<u64>
+    out_parents: Vec<u32>
+    overflow: Vec<PackedOverflow>
+    violation: Option<PackedWorkerViolation>
+}
+
+/// Zero-allocation, cache-resident packed BFS model checker.
+///
+/// Returns `.None` ONLY if a runtime bounds/deopt guard triggers (signaling `checker.blood`
+/// to transparently fall back to the general `Val` interpreter for 100% soundness).
+/// Returns `.Some(CheckResult)` on normal completion, invariant violation, or deadlock.
+pub fn check_packed(
+    prog: PackedProgram,
+    options: CheckOptions,
+) -> Option<CheckResult> needs { std.tasks.Tasks, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let stride = prog.layout.stride
+    let metas = build_var_metas(prog.layout)
+    let do_deadlock = options.check_deadlock && prog.check_deadlock
+    let no_constraints = prog.constraints.is_empty()
+    let use_parallel = options.workers > 1 && options.max_states == 0
+
+    if !use_parallel {
+        return check_packed_single(prog, metas, options, stride, do_deadlock, no_constraints, t0)
+    }
+    check_packed_parallel(prog, metas, options, stride, do_deadlock, no_constraints, t0)
+}
+
+priv fn check_packed_single(
+    prog: PackedProgram,
+    metas: [VarMeta],
+    options: CheckOptions,
+    stride: u64,
+    do_deadlock: bool,
+    no_constraints: bool,
+    t0: u64,
+) -> Option<CheckResult> needs { std.sys.Clock } {
+    let seen = packed_fp_set_new(65536)
+    let state_fps: Vec<u64> = Vec.with_capacity(65536)
+    let state_parents: Vec<u32> = Vec.with_capacity(65536)
+    let curr_words: Vec<u64> = Vec.with_capacity(2048 * stride)
+    let curr_ids: Vec<u32> = Vec.with_capacity(2048)
+    let next_words: Vec<u64> = Vec.with_capacity(2048 * stride)
+    let next_ids: Vec<u32> = Vec.with_capacity(2048)
+
+    let run = exec_state_new()
+    let succs: Vec<PackedState> = Vec.with_capacity(32)
+    let generated: u64 = 0
+    let depth: u64 = 0
+
+    // Seed initial states
+    for st in prog.init_states {
+        if !no_constraints {
+            let con_ok = check_packed_constraints(prog, metas, st, mut run)
+            if run.deopt {
+                return .None
+            }
+            if !con_ok {
+                continue
+            }
+        }
+        generated += 1
+        let fp = fp_packed_fast(st, stride)
+        if packed_fp_set_insert(mut seen, fp) {
+            let inv_idx = check_packed_invariants_idx(prog, metas, st, mut run)
+            if run.deopt {
+                return .None
+            }
+            if inv_idx >= 0 {
+                let inv_name = prog.invariants[inv_idx.to_u64()].name.clone()
+                return .Some(CheckResult {
+                    ok: false,
+                    generated,
+                    distinct: seen.count,
+                    depth: 1,
+                    elapsed_ns: std.sys.Clock.now() - t0,
+                    violation: .Some(Violation {
+                        kind: .Invariant(move inv_name),
+                        trace: [unpack_state(prog.layout, st)],
+                    }),
+                })
+            }
+            let next_id = state_fps.len().to_u32()
+            state_fps.push(fp)
+            state_parents.push(NO_PARENT)
+            push_packed_words(mut curr_words, st, stride)
+            curr_ids.push(next_id)
+            if options.max_states > 0 && seen.count >= options.max_states {
+                return .Some(CheckResult {
+                    ok: true,
+                    generated,
+                    distinct: seen.count,
+                    depth: 1,
+                    elapsed_ns: std.sys.Clock.now() - t0,
+                    violation: .None,
+                })
+            }
+        }
+    }
+
+    if !curr_ids.is_empty() {
+        depth = 1
+    }
+
+    let hit_max = false
+    while !curr_ids.is_empty() && !hit_max {
+        let flen = curr_ids.len()
+        next_words.clear()
+        next_ids.clear()
+
+        for idx in 0..flen {
+            let entry_id = curr_ids[idx]
+            let curr_ps = load_packed_state(curr_words, idx, stride)
+            succs.clear()
+            exec_paction(prog, metas, curr_ps, mut run, mut succs)
+            if run.deopt {
+                return .None
+            }
+            if do_deadlock && succs.is_empty() {
+                let tr = reconstruct_packed_trace(prog, metas, state_fps, state_parents, entry_id, .None)
+                return .Some(CheckResult {
+                    ok: false,
+                    generated,
+                    distinct: seen.count,
+                    depth,
+                    elapsed_ns: std.sys.Clock.now() - t0,
+                    violation: .Some(Violation { kind: .Deadlock, trace: move tr }),
+                })
+            }
+            for s in succs {
+                if !no_constraints {
+                    let con_ok = check_packed_constraints(prog, metas, s, mut run)
+                    if run.deopt {
+                        return .None
+                    }
+                    if !con_ok {
+                        continue
+                    }
+                }
+                generated += 1
+                let fp = fp_packed_fast(s, stride)
+                if packed_fp_set_insert(mut seen, fp) {
+                    let inv_idx = check_packed_invariants_idx(prog, metas, s, mut run)
+                    if run.deopt {
+                        return .None
+                    }
+                    if inv_idx >= 0 {
+                        let inv_name = prog.invariants[inv_idx.to_u64()].name.clone()
+                        let tr = reconstruct_packed_trace(prog, metas, state_fps, state_parents, entry_id, .Some(s))
+                        return .Some(CheckResult {
+                            ok: false,
+                            generated,
+                            distinct: seen.count,
+                            depth: depth + 1,
+                            elapsed_ns: std.sys.Clock.now() - t0,
+                            violation: .Some(Violation {
+                                kind: .Invariant(move inv_name),
+                                trace: move tr,
+                            }),
+                        })
+                    }
+                    let next_id = state_fps.len().to_u32()
+                    state_fps.push(fp)
+                    state_parents.push(entry_id)
+                    push_packed_words(mut next_words, s, stride)
+                    next_ids.push(next_id)
+                    if options.max_states > 0 && seen.count >= options.max_states {
+                        hit_max = true
+                        break
+                    }
+                }
+            }
+            if hit_max {
+                break
+            }
+        }
+
+        // Swap frontier buffers (zero allocation reuse across BFS levels!)
+        let tmp_w = move curr_words
+        curr_words = move next_words
+        next_words = move tmp_w
+        let tmp_i = move curr_ids
+        curr_ids = move next_ids
+        next_ids = move tmp_i
+        if !curr_ids.is_empty() {
+            depth += 1
+        }
+    }
+
+    .Some(CheckResult {
+        ok: true,
+        generated,
+        distinct: seen.count,
+        depth,
+        elapsed_ns: std.sys.Clock.now() - t0,
+        violation: .None,
+    })
+}
+
+priv fn check_packed_parallel(
+    prog: PackedProgram,
+    metas: [VarMeta],
+    options: CheckOptions,
+    stride: u64,
+    do_deadlock: bool,
+    no_constraints: bool,
+    t0: u64,
+) -> Option<CheckResult> needs { std.tasks.Tasks, std.sys.Clock } {
+    let seen = atomic_fp_set_new(65536)
+    let state_fps: Vec<u64> = Vec.with_capacity(65536)
+    let state_parents: Vec<u32> = Vec.with_capacity(65536)
+    let curr_words: Vec<u64> = Vec.with_capacity(2048 * stride)
+    let curr_ids: Vec<u32> = Vec.with_capacity(2048)
+    let next_words: Vec<u64> = Vec.with_capacity(2048 * stride)
+    let next_ids: Vec<u32> = Vec.with_capacity(2048)
+
+    let run = exec_state_new()
+    let succs: Vec<PackedState> = Vec.with_capacity(32)
+    let generated: u64 = 0
+    let depth: u64 = 0
+
+    // Seed initial states into persistent `seen`
+    for st in prog.init_states {
+        if !no_constraints {
+            let con_ok = check_packed_constraints(prog, metas, st, mut run)
+            if run.deopt {
+                return .None
+            }
+            if !con_ok {
+                continue
+            }
+        }
+        generated += 1
+        let fp = fp_packed_fast(st, stride)
+        let cap = seen.slots.len()
+        if seen.count * 2 >= cap {
+            atomic_fp_set_grow_to(mut seen, cap << 1)
+        }
+        let ins = atomic_fp_try_insert(seen.slots.view_of(), seen.mask, fp)
+        if ins == 2u8 {
+            atomic_fp_set_grow_to(mut seen, seen.slots.len() << 1)
+            ins = atomic_fp_try_insert(seen.slots.view_of(), seen.mask, fp)
+        }
+        if ins == 1u8 {
+            seen.count += 1
+            let inv_idx = check_packed_invariants_idx(prog, metas, st, mut run)
+            if run.deopt {
+                return .None
+            }
+            if inv_idx >= 0 {
+                let inv_name = prog.invariants[inv_idx.to_u64()].name.clone()
+                return .Some(CheckResult {
+                    ok: false,
+                    generated,
+                    distinct: seen.count,
+                    depth: 1,
+                    elapsed_ns: std.sys.Clock.now() - t0,
+                    violation: .Some(Violation {
+                        kind: .Invariant(move inv_name),
+                        trace: [unpack_state(prog.layout, st)],
+                    }),
+                })
+            }
+            let next_id = state_fps.len().to_u32()
+            state_fps.push(fp)
+            state_parents.push(NO_PARENT)
+            push_packed_words(mut curr_words, st, stride)
+            curr_ids.push(next_id)
+        }
+    }
+
+    if !curr_ids.is_empty() {
+        depth = 1
+    }
+
+    while !curr_ids.is_empty() {
+        let flen = curr_ids.len()
+        next_words.clear()
+        next_ids.clear()
+
+        // Ensure persistent lock-free table has comfortable headroom before parallel expansion
+        let cap = seen.slots.len()
+        let est_load = seen.count + flen * 2
+        if est_load > (cap * 65) / 100 {
+            let target = next_pow2((est_load * 100) / 55)
+            atomic_fp_set_grow_to(mut seen, target)
+        }
+
+        if flen < 128 {
+            // Tiny level fast path: stay inline on coordinator thread (zero wakeup overhead)
+            for idx in 0..flen {
+                let entry_id = curr_ids[idx]
+                let curr_ps = load_packed_state(curr_words, idx, stride)
+                succs.clear()
+                exec_paction(prog, metas, curr_ps, mut run, mut succs)
+                if run.deopt {
+                    return .None
+                }
+                if do_deadlock && succs.is_empty() {
+                    let tr = reconstruct_packed_trace(prog, metas, state_fps, state_parents, entry_id, .None)
+                    return .Some(CheckResult {
+                        ok: false,
+                        generated,
+                        distinct: seen.count,
+                        depth,
+                        elapsed_ns: std.sys.Clock.now() - t0,
+                        violation: .Some(Violation { kind: .Deadlock, trace: move tr }),
+                    })
+                }
+                for s in succs {
+                    if !no_constraints {
+                        let con_ok = check_packed_constraints(prog, metas, s, mut run)
+                        if run.deopt {
+                            return .None
+                        }
+                        if !con_ok {
+                            continue
+                        }
+                    }
+                    generated += 1
+                    let fp = fp_packed_fast(s, stride)
+                    let cur_cap = seen.slots.len()
+                    if seen.count > (cur_cap * 65) / 100 {
+                        atomic_fp_set_grow_to(mut seen, cur_cap << 1)
+                    }
+                    let ins = atomic_fp_try_insert(seen.slots.view_of(), seen.mask, fp)
+                    if ins == 2u8 {
+                        atomic_fp_set_grow_to(mut seen, seen.slots.len() << 1)
+                        ins = atomic_fp_try_insert(seen.slots.view_of(), seen.mask, fp)
+                    }
+                    if ins == 1u8 {
+                        seen.count += 1
+                        let inv_idx = check_packed_invariants_idx(prog, metas, s, mut run)
+                        if run.deopt {
+                            return .None
+                        }
+                        if inv_idx >= 0 {
+                            let inv_name = prog.invariants[inv_idx.to_u64()].name.clone()
+                            let tr = reconstruct_packed_trace(prog, metas, state_fps, state_parents, entry_id, .Some(s))
+                            return .Some(CheckResult {
+                                ok: false,
+                                generated,
+                                distinct: seen.count,
+                                depth: depth + 1,
+                                elapsed_ns: std.sys.Clock.now() - t0,
+                                violation: .Some(Violation {
+                                    kind: .Invariant(move inv_name),
+                                    trace: move tr,
+                                }),
+                            })
+                        }
+                        let next_id = state_fps.len().to_u32()
+                        state_fps.push(fp)
+                        state_parents.push(entry_id)
+                        push_packed_words(mut next_words, s, stride)
+                        next_ids.push(next_id)
+                    }
+                }
+            }
+        } else {
+            // Parallel lock-free expansion directly against persistent `seen`:
+            // zero per-level table alloc, zero coordinator hash-table re-insert!
+            let chunk_size: u64 = if flen >= 8192 { 512 } else if flen >= 2048 { 256 } else { 64 }
+            let num_chunks = (flen + chunk_size - 1) / chunk_size
+            let actual_workers = if options.workers < num_chunks { options.workers } else { num_chunks }
+            let next_chunk = std.sync.Atomic.new(0u64)
+            let stop_flag = std.sync.Atomic.new(false)
+            let seen_view = seen.slots.view_of()
+            let seen_mask = seen.mask
+            let words_view = curr_words.view_of()
+            let ids_view = curr_ids.view_of()
+
+            let batches = std.tasks.run_workers(actual_workers) { _wid =>
+                let w_run = exec_state_new()
+                let w_succs: Vec<PackedState> = Vec.with_capacity(32)
+                let est_out = (flen / actual_workers) + 64
+                let out_words: Vec<u64> = Vec.with_capacity(est_out * stride)
+                let out_fps: Vec<u64> = Vec.with_capacity(est_out)
+                let out_parents: Vec<u32> = Vec.with_capacity(est_out)
+                let overflow: Vec<PackedOverflow> = []
+                let w_gen: u64 = 0
+                let w_viol: Option<PackedWorkerViolation> = .None
+
+                while !stop_flag.load(.Relaxed) {
+                    let cidx = next_chunk.fetch_add(1u64, .Relaxed)
+                    if cidx >= num_chunks {
+                        break
+                    }
+                    let lo = cidx * chunk_size
+                    let rem = flen - lo
+                    let hi = if rem < chunk_size { flen } else { lo + chunk_size }
+                    for i in lo..hi {
+                        if stop_flag.load(.Relaxed) {
+                            break
+                        }
+                        let parent_id = ids_view[i]
+                        let curr_ps = load_packed_state(words_view, i, stride)
+                        w_succs.clear()
+                        exec_paction(prog, metas, curr_ps, mut w_run, mut w_succs)
+                        if w_run.deopt {
+                            stop_flag.store(true, .Relaxed)
+                            break
+                        }
+                        if do_deadlock && w_succs.is_empty() {
+                            stop_flag.store(true, .Relaxed)
+                            w_viol = .Some(PackedWorkerViolation {
+                                is_deadlock: true,
+                                inv_idx: -1,
+                                parent_id,
+                                final_state: .None,
+                            })
+                            break
+                        }
+                        for s in w_succs {
+                            if !no_constraints {
+                                let con_ok = check_packed_constraints(prog, metas, s, mut w_run)
+                                if w_run.deopt {
+                                    stop_flag.store(true, .Relaxed)
+                                    break
+                                }
+                                if !con_ok {
+                                    continue
+                                }
+                            }
+                            w_gen += 1
+                            let fp = fp_packed_fast(s, stride)
+                            let ins = atomic_fp_try_insert(seen_view, seen_mask, fp)
+                            if ins == 0u8 {
+                                continue
+                            }
+                            if ins == 2u8 {
+                                overflow.push(PackedOverflow { fp, parent_id, state: s })
+                                continue
+                            }
+                            let inv_idx = check_packed_invariants_idx(prog, metas, s, mut w_run)
+                            if w_run.deopt {
+                                stop_flag.store(true, .Relaxed)
+                                break
+                            }
+                            if inv_idx >= 0 {
+                                stop_flag.store(true, .Relaxed)
+                                w_viol = .Some(PackedWorkerViolation {
+                                    is_deadlock: false,
+                                    inv_idx,
+                                    parent_id,
+                                    final_state: .Some(s),
+                                })
+                                break
+                            }
+                            push_packed_words(mut out_words, s, stride)
+                            out_fps.push(fp)
+                            out_parents.push(parent_id)
+                        }
+                        if w_run.deopt || w_viol.is_some() {
+                            break
+                        }
+                    }
+                }
+                PackedWorkerBatch {
+                    generated: w_gen,
+                    deopt: w_run.deopt,
+                    out_words: move out_words,
+                    out_fps: move out_fps,
+                    out_parents: move out_parents,
+                    overflow: move overflow,
+                    violation: move w_viol,
+                }
+            }
+
+            // First check deopt across ALL workers (soundness priority over any partial violation)
+            let total_new: u64 = 0
+            let total_overflow: u64 = 0
+            for b in batches {
+                if b.deopt {
+                    return .None
+                }
+                generated += b.generated
+                total_new += b.out_fps.len()
+                total_overflow += b.overflow.len()
+            }
+            seen.count += total_new
+
+            // Check any worker violation before merging normal frontier
+            for b in batches {
+                if b.violation is .Some(v) {
+                    if !v.is_deadlock {
+                        seen.count += 1
+                    }
+                    let v_depth = if v.is_deadlock { depth } else { depth + 1 }
+                    let tr = reconstruct_packed_trace(prog, metas, state_fps, state_parents, v.parent_id, v.final_state)
+                    let kind = if v.is_deadlock {
+                        ViolationKind.Deadlock
+                    } else {
+                        ViolationKind.Invariant(prog.invariants[v.inv_idx.to_u64()].name.clone())
+                    }
+                    return .Some(CheckResult {
+                        ok: false,
+                        generated,
+                        distinct: seen.count,
+                        depth: v_depth,
+                        elapsed_ns: std.sys.Clock.now() - t0,
+                        violation: .Some(Violation { kind: move kind, trace: move tr }),
+                    })
+                }
+            }
+
+            // Bulk merge flat worker outputs into next frontier (contiguous arrays, zero hashing!)
+            state_fps.reserve(total_new + total_overflow)
+            state_parents.reserve(total_new + total_overflow)
+            next_words.reserve((total_new + total_overflow) * stride)
+            next_ids.reserve(total_new + total_overflow)
+
+            let pending_overflow: Vec<PackedOverflow> = []
+            for b in move batches {
+                let n = b.out_fps.len()
+                let base_id = state_fps.len().to_u32()
+                for k in 0..n {
+                    state_fps.push(b.out_fps[k])
+                    state_parents.push(b.out_parents[k])
+                    next_ids.push(base_id + k.to_u32())
+                }
+                for w in b.out_words {
+                    next_words.push(w)
+                }
+                for ov in move b.overflow {
+                    pending_overflow.push(move ov)
+                }
+            }
+
+            // Rare fallback: if any worker hit probe budget mid-level, grow `seen` and finish overflow
+            if !pending_overflow.is_empty() {
+                let target = next_pow2(((seen.count + pending_overflow.len()) * 100) / 55)
+                atomic_fp_set_grow_to(mut seen, target)
+                for ov in pending_overflow {
+                    let cur_cap = seen.slots.len()
+                    if seen.count > (cur_cap * 65) / 100 {
+                        atomic_fp_set_grow_to(mut seen, cur_cap << 1)
+                    }
+                    let ins = atomic_fp_try_insert(seen.slots.view_of(), seen.mask, ov.fp)
+                    if ins == 2u8 {
+                        atomic_fp_set_grow_to(mut seen, seen.slots.len() << 1)
+                        ins = atomic_fp_try_insert(seen.slots.view_of(), seen.mask, ov.fp)
+                    }
+                    if ins == 1u8 {
+                        seen.count += 1
+                        let inv_idx = check_packed_invariants_idx(prog, metas, ov.state, mut run)
+                        if run.deopt {
+                            return .None
+                        }
+                        if inv_idx >= 0 {
+                            let inv_name = prog.invariants[inv_idx.to_u64()].name.clone()
+                            let tr = reconstruct_packed_trace(prog, metas, state_fps, state_parents, ov.parent_id, .Some(ov.state))
+                            return .Some(CheckResult {
+                                ok: false,
+                                generated,
+                                distinct: seen.count,
+                                depth: depth + 1,
+                                elapsed_ns: std.sys.Clock.now() - t0,
+                                violation: .Some(Violation {
+                                    kind: .Invariant(move inv_name),
+                                    trace: move tr,
+                                }),
+                            })
+                        }
+                        let next_id = state_fps.len().to_u32()
+                        state_fps.push(ov.fp)
+                        state_parents.push(ov.parent_id)
+                        push_packed_words(mut next_words, ov.state, stride)
+                        next_ids.push(next_id)
+                    }
+                }
+            }
+        }
+
+        // Swap frontier buffers (zero allocation reuse across BFS levels!)
+        let tmp_w = move curr_words
+        curr_words = move next_words
+        next_words = move tmp_w
+        let tmp_i = move curr_ids
+        curr_ids = move next_ids
+        next_ids = move tmp_i
+        if !curr_ids.is_empty() {
+            depth += 1
+        }
+    }
+
+    .Some(CheckResult {
+        ok: true,
+        generated,
+        distinct: seen.count,
+        depth,
+        elapsed_ns: std.sys.Clock.now() - t0,
+        violation: .None,
+    })
+}

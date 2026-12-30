@@ -1,0 +1,336 @@
+namespace tla_blood
+
+test "model_interner_roundtrip" {
+    let interner = ModelInterner.new()
+    let p1 = interner.intern("p1")
+    let p2 = interner.intern("p2")
+    let p1_again = interner.intern("p1")
+    assert p1 == 0
+    assert p2 == 1
+    assert p1_again == 0
+    assert model_interner_len(interner) == 2
+    assert interner.name(p1) == "p1"
+    assert interner.name(p2) == "p2"
+}
+
+test "val_total_ordering" {
+    let vals: Vec<Val> = [
+        Val.Bool(false),
+        Val.Bool(true),
+        Val.Int(-10),
+        Val.Int(0),
+        Val.Int(42),
+        Val.Str("a"),
+        Val.Str("b"),
+        Val.ModelVal(0),
+        Val.ModelVal(1),
+        Val.Seq([]),
+        Val.Seq([Val.Int(1)]),
+        Val.Seq([Val.Int(1), Val.Int(2)]),
+        Val.Set([]),
+        Val.Set([Val.Int(1)]),
+        Val.Interval(1, 2),
+        Val.Interval(2, 3),
+        val_func_from_pairs([Val.Str("a")], [Val.Int(1)]),
+        val_func_from_pairs([Val.Str("a")], [Val.Int(2)]),
+    ]
+    let n = vals.len()
+    for i in 0..n {
+        assert cmp_val(vals[i], vals[i]) is .Equal
+        assert eq_val(vals[i], vals[i])
+        for j in (i + 1)..n {
+            assert cmp_val(vals[i], vals[j]) is .Less
+            assert cmp_val(vals[j], vals[i]) is .Greater
+            assert !eq_val(vals[i], vals[j])
+        }
+    }
+}
+
+test "interval_set_equivalence_and_fingerprint" {
+    let s13 = val_set_from_vec([Val.Int(3), Val.Int(1), Val.Int(2), Val.Int(2)])
+    let i13 = Val.Interval(1, 3)
+    assert eq_val(s13, i13)
+    assert eq_val(i13, s13)
+    assert cmp_val(s13, i13) is .Equal
+    assert cmp_val(i13, s13) is .Equal
+    assert s13 == i13
+    assert fp_val(s13) == fp_val(i13)
+    assert fp_val(s13) != 0
+
+    let s02 = val_set_from_vec([Val.Int(2), Val.Int(0), Val.Int(1)])
+    let i02 = Val.Interval(0, 2)
+    assert eq_val(s02, i02)
+    assert fp_val(s02) == fp_val(i02)
+    assert fp_val(s02) != fp_val(s13)
+
+    // Empty interval == empty set
+    let empty_set = Val.Set([])
+    let empty_iv = Val.Interval(5, 2)
+    assert eq_val(empty_set, empty_iv)
+    assert cmp_val(empty_set, empty_iv) is .Equal
+    assert fp_val(empty_set) == fp_val(empty_iv)
+    assert val_set_len(empty_iv) == 0
+
+    // Negative intervals
+    let sneg = val_set_from_vec([Val.Int(-1), Val.Int(-3), Val.Int(-2)])
+    let ineg = Val.Interval(-3, -1)
+    assert eq_val(sneg, ineg)
+    assert fp_val(sneg) == fp_val(ineg)
+}
+
+test "set_operations_canonical" {
+    let a = val_set_from_vec([Val.Int(3), Val.Int(1), Val.Int(2), Val.Int(1)])
+    let b = Val.Interval(2, 4)
+
+    assert val_set_contains(a, Val.Int(2))
+    assert !val_set_contains(a, Val.Int(4))
+    assert val_set_contains(b, Val.Int(4))
+    assert !val_set_contains(b, Val.Int(1))
+    assert !val_set_contains(b, Val.Str("2"))
+
+    let u = val_set_union(a, b)
+    assert eq_val(u, Val.Interval(1, 4))
+    assert fp_val(u) == fp_val(Val.Interval(1, 4))
+
+    let inter = val_set_inter(a, b)
+    assert eq_val(inter, Val.Interval(2, 3))
+    assert fp_val(inter) == fp_val(Val.Interval(2, 3))
+
+    let diff_ab = val_set_diff(a, b)
+    assert eq_val(diff_ab, Val.Set([Val.Int(1)]))
+
+    let diff_ba = val_set_diff(b, a)
+    assert eq_val(diff_ba, Val.Set([Val.Int(4)]))
+
+    assert val_set_subseteq(Val.Interval(2, 3), a)
+    assert val_set_subseteq(Val.Interval(2, 3), b)
+    assert !val_set_subseteq(a, b)
+    assert val_set_subseteq(a, u)
+    assert val_set_subseteq(b, u)
+
+    // Interval union with adjacent interval stays Interval
+    let iv_u = val_set_union(Val.Interval(0, 2), Val.Interval(3, 5))
+    assert eq_val(iv_u, Val.Interval(0, 5))
+    assert val_set_len(iv_u) == 6
+
+    // Interval diff with hole in middle
+    let iv_d = val_set_diff(Val.Interval(1, 5), Val.Interval(2, 3))
+    assert eq_val(iv_d, Val.Set([Val.Int(1), Val.Int(4), Val.Int(5)]))
+
+    // val_set_elems expands Interval
+    let elems = val_set_elems(Val.Interval(1, 3))
+    assert elems.len() == 3
+    assert eq_val(elems[0], Val.Int(1))
+    assert eq_val(elems[2], Val.Int(3))
+}
+
+test "func_binary_search_and_except" {
+    // Unsorted construction sorts keys & aligns values
+    let f = val_func_from_pairs(
+        [Val.Str("z"), Val.Str("a"), Val.Str("m")],
+        [Val.Int(3), Val.Int(1), Val.Int(2)],
+    )
+    assert val_func_get(f, Val.Str("a")) is .Some(Val.Int(1))
+    assert val_func_get(f, Val.Str("m")) is .Some(Val.Int(2))
+    assert val_func_get(f, Val.Str("z")) is .Some(Val.Int(3))
+    assert val_func_get(f, Val.Str("missing")) is .None
+
+    let dom = val_func_domain(f)
+    assert eq_val(dom, val_set_from_vec([Val.Str("a"), Val.Str("m"), Val.Str("z")]))
+
+    let .Some(f2) = val_func_except(f, Val.Str("m"), Val.Int(99)) else {
+        assert false
+        return
+    }
+    assert val_func_get(f2, Val.Str("a")) is .Some(Val.Int(1))
+    assert val_func_get(f2, Val.Str("m")) is .Some(Val.Int(99))
+    assert val_func_get(f2, Val.Str("z")) is .Some(Val.Int(3))
+    // Original unchanged
+    assert val_func_get(f, Val.Str("m")) is .Some(Val.Int(2))
+    assert fp_val(f) != fp_val(f2)
+
+    // Missing key except returns None
+    assert val_func_except(f, Val.Str("nope"), Val.Int(0)) is .None
+
+    // Equivalent function built in different insertion order must match and hash identically
+    let f_sorted = val_func_from_pairs(
+        [Val.Str("a"), Val.Str("m"), Val.Str("z")],
+        [Val.Int(1), Val.Int(2), Val.Int(3)],
+    )
+    assert eq_val(f, f_sorted)
+    assert fp_val(f) == fp_val(f_sorted)
+}
+
+test "seq_operations" {
+    let s0 = Val.Seq([])
+    assert val_seq_len(s0) == 0
+    assert val_seq_head(s0) is .None
+    assert val_seq_tail(s0) is .None
+
+    let s1 = val_seq_append(s0, Val.Int(10))
+    let s2 = val_seq_append(s1, Val.Int(20))
+    let s3 = val_seq_append(s2, Val.Int(30))
+    assert val_seq_len(s3) == 3
+    assert val_seq_head(s3) is .Some(Val.Int(10))
+    let .Some(tail) = val_seq_tail(s3) else {
+        assert false
+        return
+    }
+    assert eq_val(tail, Val.Seq([Val.Int(20), Val.Int(30)]))
+    assert val_func_get(s3, Val.Int(2)) is .Some(Val.Int(20))
+    assert eq_val(val_func_domain(s3), Val.Interval(1, 3))
+}
+
+test "format_val_tlc" {
+    let interner = ModelInterner.new()
+    let p1 = interner.intern("p1")
+    assert format_val(Val.Bool(true), interner) == "TRUE"
+    assert format_val(Val.Bool(false), interner) == "FALSE"
+    assert format_val(Val.Int(-42), interner) == "-42"
+    assert format_val(Val.Str("thinking"), interner) == "\"thinking\""
+    assert format_val(Val.ModelVal(p1), interner) == "p1"
+    assert format_val(Val.Seq([Val.Int(1), Val.Int(2)]), interner) == "<<1, 2>>"
+    assert format_val(Val.Interval(1, 3), interner) == "{1, 2, 3}"
+
+    let rec = val_func_from_pairs(
+        [Val.Str("kind"), Val.Str("from")],
+        [Val.Str("prepared"), Val.ModelVal(p1)],
+    )
+    assert format_val(rec, interner) == "[from |-> p1, kind |-> \"prepared\"]"
+
+    let fn_val = val_func_from_pairs(
+        [Val.Int(0), Val.Int(1)],
+        [Val.Str("thinking"), Val.Str("hungry")],
+    )
+    assert format_val(fn_val, interner) == "(0 :> \"thinking\" @@ 1 :> \"hungry\")"
+}
+
+test "state_table_100k_insert_resize_and_dedup" {
+    let tbl = StateTable.with_capacity(16)
+    let total: u64 = 100_000
+    for i in 0..total {
+        let state: Vec<Val> = [
+            Val.Int(i.to_i64()),
+            Val.Int((i * 3 + 7).to_i64()),
+            Val.Bool((i & 1) == 0),
+        ]
+        let fp = fp_state(state)
+        assert fp != 0
+        let inserted = tbl.insert(fp, i.to_u32())
+        assert inserted
+    }
+    assert tbl.len() == total
+    // Re-inserting all 100,000 must reject every duplicate and report contains == true
+    for i in 0..total {
+        let state: Vec<Val> = [
+            Val.Int(i.to_i64()),
+            Val.Int((i * 3 + 7).to_i64()),
+            Val.Bool((i & 1) == 0),
+        ]
+        let fp = fp_state(state)
+        assert tbl.contains(fp)
+        assert state_table_get_id(tbl, fp) is .Some(id) && id == i.to_u32()
+        assert !tbl.insert(fp, 999_999)
+    }
+    assert tbl.len() == total
+    // Unseen state must not collide
+    let unseen_fp = fp_state([Val.Int(999_999), Val.Int(0), Val.Bool(true)])
+    assert !tbl.contains(unseen_fp)
+}
+
+test "fp_zero_collisions_on_structured_vectors" {
+    let tbl = StateTable.with_capacity(4096)
+    let count: u64 = 0
+    for a in 0..10 {
+        let ai = a.to_i64()
+        for b in 0..10 {
+            let bi = b.to_i64()
+            for c in 0..10 {
+                let ci = c.to_i64()
+                let s = val_set_from_vec([Val.Int(ai), Val.Int(bi), Val.Int(ci)])
+                let f = val_func_from_pairs(
+                    [Val.Int(0), Val.Int(1)],
+                    [Val.Int(ai), Val.Int(bi)],
+                )
+                let state: Vec<Val> = [Val.Seq([Val.Int(ai), Val.Int(bi), Val.Int(ci)]), move s, move f]
+                let fp = fp_state(state)
+                assert fp != 0
+                assert tbl.insert(fp, count.to_u32())
+                count += 1
+            }
+        }
+    }
+    assert tbl.len() == 1000
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fp_state_zero_alloc(state: [Val]) -> u64 {
+    fp_state(state)
+}
+
+test "fp_state_zero_alloc_hot_path" {
+    let state: Vec<Val> = [
+        Val.Interval(0, 4),
+        val_func_from_pairs(
+            [Val.Int(0), Val.Int(1), Val.Int(2)],
+            [Val.Str("thinking"), Val.Str("hungry"), Val.Str("eating")],
+        ),
+        Val.Seq([Val.ModelVal(0), Val.ModelVal(1)]),
+        val_set_from_vec([Val.Int(0), Val.Int(1), Val.Int(2)]),
+    ]
+    let fp = fp_state_zero_alloc(state)
+    assert fp != 0
+}
+
+test "edge_cases_seq_func_and_sentinel" {
+    // Sequence concat, subseq, and except
+    let a = Val.Seq([Val.Int(10), Val.Int(20)])
+    let b = Val.Seq([Val.Int(30), Val.Int(40)])
+    let ab = val_seq_concat(a, b)
+    assert val_seq_len(ab) == 4
+    assert eq_val(val_seq_subseq(ab, 2, 3), Val.Seq([Val.Int(20), Val.Int(30)]))
+    assert eq_val(val_seq_subseq(ab, 3, 2), Val.Seq([]))
+    let .Some(ab2) = val_func_except(ab, Val.Int(2), Val.Int(99)) else {
+        assert false
+        return
+    }
+    assert val_func_get(ab2, Val.Int(2)) is .Some(Val.Int(99))
+    assert val_func_except(ab, Val.Int(0), Val.Int(99)) is .None
+
+    // Duplicate keys in val_func_from_pairs keeps last write
+    let f = val_func_from_pairs(
+        [Val.Str("k"), Val.Str("a"), Val.Str("k")],
+        [Val.Int(1), Val.Int(2), Val.Int(3)],
+    )
+    assert val_func_get(f, Val.Str("k")) is .Some(Val.Int(3))
+    assert val_func_get(f, Val.Str("a")) is .Some(Val.Int(2))
+
+    // StateTable maps fp == 0 defensively to 1
+    let tbl = StateTable.with_capacity(16)
+    assert tbl.insert(0, 7)
+    assert tbl.contains(0)
+    assert !tbl.insert(0, 8)
+    assert state_table_get_id(tbl, 0) is .Some(7)
+    assert tbl.len() == 1
+}
+
+test "trace_store_reconstruct_shortest_path" {
+    let store = trace_store_with_capacity(16)
+    let id0 = trace_store_push(mut store, [Val.Int(0)], NO_PARENT)
+    let id1 = trace_store_push(mut store, [Val.Int(1)], id0)
+    let id2 = trace_store_push(mut store, [Val.Int(2)], id1)
+    let id3 = trace_store_push(mut store, [Val.Int(3)], id2)
+
+    let trace = trace_store_reconstruct(store, id3)
+    assert trace.len() == 4
+    assert eq_val(trace[0][0], Val.Int(0))
+    assert eq_val(trace[1][0], Val.Int(1))
+    assert eq_val(trace[2][0], Val.Int(2))
+    assert eq_val(trace[3][0], Val.Int(3))
+
+    let trace2 = trace_store_reconstruct_with_final(store, id2, [Val.Int(99)])
+    assert trace2.len() == 4
+    assert eq_val(trace2[0][0], Val.Int(0))
+    assert eq_val(trace2[2][0], Val.Int(2))
+    assert eq_val(trace2[3][0], Val.Int(99))
+}

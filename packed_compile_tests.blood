@@ -1,0 +1,316 @@
+namespace tla_blood
+
+priv fn compile_spec_str(tla_src: str, cfg_src: str) -> CompiledModule fails { ParseError, EvalError } {
+    let m = parse_module(tla_src)?
+    let c = parse_config(cfg_src)?
+    compile_module(m, c)?
+}
+
+priv fn compile_spec_files(
+    tla_path: str,
+    cfg_path: str,
+) -> CompiledModule needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, ParseError, EvalError } {
+    let tla_src = std.sys.Fs.read_text(tla_path)?
+    let cfg_src = std.sys.Fs.read_text(cfg_path)?
+    compile_spec_str(tla_src, cfg_src)?
+}
+
+priv fn is_non_branching_action(a: PAction) -> bool {
+    match a {
+        .Guard(_)
+        | .AssignScalar(_, _)
+        | .AssignFuncExcept(_, _, _)
+        | .AssignFuncMap(_, _, _)
+        | .AssignBitSetInsert(_, _)
+        | .AssignBitSetRemove(_, _)
+        | .AssignBitSetExpr(_, _)
+        | .AssignSeqAppend(_, _)
+        | .AssignSeqTail(_)
+        | .AssignSeqEmpty(_) => true,
+        _ => false,
+    }
+}
+
+priv fn verify_packed_program_invariants(prog: PackedProgram) {
+    assert prog.layout.stride >= 1 && prog.layout.stride <= MAX_PACKED_WORDS
+    assert prog.next_action.to_u64() < prog.actions.len()
+    for a in prog.actions {
+        if a is .Seq(steps) {
+            if steps.len() > 1 {
+                for i in 0..(steps.len() - 1) {
+                    assert is_non_branching_action(prog.actions[steps[i].to_u64()])
+                }
+            }
+        }
+    }
+}
+
+test "compile_packed Queue succeeds with explicit Len checks and 2-word layout" {
+    provide { std.sys.Host } {
+        let cm = compile_spec_files("benchmarks/queue/Queue.tla", "benchmarks/queue/Queue.cfg")?
+        let .Some(prog) = compile_packed(cm) else {
+            assert false
+            return
+        }
+        verify_packed_program_invariants(prog)
+        assert prog.layout.stride == 2
+        assert prog.init_states.len() == 1
+        assert prog.constraints.len() == 1
+        assert prog.invariants.len() == 1
+        assert prog.invariants[0].name == "TypeOK"
+        // TypeOK still explicitly checks `Len(queue) <= Capacity` (NOT collapsed to AlwaysTrue!)
+        assert !(prog.exprs[prog.invariants[0].expr.to_u64()] is .AlwaysTrue)
+
+        let has_append = false
+        let has_tail = false
+        for a in prog.actions {
+            if a is .AssignSeqAppend(_, _) { has_append = true }
+            if a is .AssignSeqTail(_) { has_tail = true }
+        }
+        assert has_append
+        assert has_tail
+    }
+}
+
+test "compile_packed Queue with ReceivedIsShort succeeds" {
+    provide { std.sys.Host } {
+        let tla_src = std.sys.Fs.read_text("benchmarks/queue/Queue.tla")?
+        let cfg_src = """
+SPECIFICATION Spec
+CONSTANTS
+  Items = {a, b, c}
+  Capacity = 4
+CONSTRAINT ReceivedIsBounded
+INVARIANT ReceivedIsShort
+CHECK_DEADLOCK FALSE
+"""
+        let cm = compile_spec_str(tla_src, cfg_src)?
+        let .Some(prog) = compile_packed(cm) else {
+            assert false
+            return
+        }
+        verify_packed_program_invariants(prog)
+        assert prog.layout.stride == 2
+        assert prog.constraints.len() == 1
+        assert prog.invariants.len() == 1
+        assert prog.invariants[0].name == "ReceivedIsShort"
+        assert !(prog.exprs[prog.invariants[0].expr.to_u64()] is .AlwaysTrue)
+    }
+}
+
+test "compile_packed Philosophers succeeds with ExistsTwo, AssignFuncMap, and 3-word layout" {
+    provide { std.sys.Host } {
+        let cm = compile_spec_files(
+            "benchmarks/philosophers/Philosophers.tla",
+            "benchmarks/philosophers/Philosophers.cfg",
+        )?
+        let .Some(prog) = compile_packed(cm) else {
+            assert false
+            return
+        }
+        verify_packed_program_invariants(prog)
+        assert prog.layout.stride == 3
+        assert prog.init_states.len() == 1
+        assert prog.invariants.len() == 2
+        assert prog.invariants[0].name == "TypeOK"
+        assert prog.exprs[prog.invariants[0].expr.to_u64()] is .AlwaysTrue
+        assert prog.invariants[1].name == "NoSharedFork"
+        assert !(prog.exprs[prog.invariants[1].expr.to_u64()] is .AlwaysTrue)
+
+        let has_exists_two = false
+        let has_func_except = false
+        let has_func_map = false
+        for a in prog.actions {
+            if a is .ExistsTwo(_, _, _, _) { has_exists_two = true }
+            if a is .AssignFuncExcept(_, _, _) { has_func_except = true }
+            if a is .AssignFuncMap(_, _, _) { has_func_map = true }
+        }
+        assert has_exists_two
+        assert has_func_except
+        assert has_func_map
+    }
+}
+
+test "compile_packed Commit succeeds with LookupTable, BitSetEqConst, hoisted Consistent, and 4-word layout" {
+    provide { std.sys.Host } {
+        let cm = compile_spec_files(
+            "benchmarks/commit/Commit.tla",
+            "benchmarks/commit/Commit.cfg",
+        )?
+        let .Some(prog) = compile_packed(cm) else {
+            assert false
+            return
+        }
+        verify_packed_program_invariants(prog)
+        assert prog.layout.stride == 4
+        assert prog.init_states.len() == 1
+        assert prog.invariants.len() == 2
+        assert prog.invariants[0].name == "TypeOK"
+        assert prog.exprs[prog.invariants[0].expr.to_u64()] is .AlwaysTrue
+        assert prog.invariants[1].name == "Consistent"
+        // Consistent is hoisted to `If(ExistsRange, ForallRange, Const(1))` (O(N), not O(N^2)!)
+        assert prog.exprs[prog.invariants[1].expr.to_u64()] is .If(_, _, _)
+
+        // Lookup table for `[kind |-> "prepared", from |-> participant]` is precomputed & deduplicated!
+        assert prog.tables.len() == 1
+        assert prog.tables[0].len() == 7
+        let seen_bits: u64 = 0
+        for b in prog.tables[0] {
+            assert b >= 0 && b < 9
+            let bit = 1u64 << b.to_u64()
+            assert (seen_bits & bit) == 0
+            seen_bits = seen_bits | bit
+        }
+
+        let has_bitset_eq_const = false
+        let has_bitset_has = false
+        let has_lookup = false
+        for e in prog.exprs {
+            if e is .BitSetEqConst(_, mask) {
+                assert mask == 0x7f
+                has_bitset_eq_const = true
+            }
+            if e is .BitSetHas(_, _) { has_bitset_has = true }
+            if e is .LookupTable(_, _) { has_lookup = true }
+        }
+        assert has_bitset_eq_const
+        assert has_bitset_has
+        assert has_lookup
+
+        let has_bs_insert = false
+        for a in prog.actions {
+            if a is .AssignBitSetInsert(_, _) { has_bs_insert = true }
+        }
+        assert has_bs_insert
+    }
+}
+
+test "compile_packed Counter and DeadlockCounter succeed" {
+    let tla = r#"
+---- MODULE Counter ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x < 5 /\ x' = x + 1
+Spec == Init /\ [][Next]_x
+Small == x < 3
+====
+"#
+    let cfg = """
+SPECIFICATION Spec
+INVARIANT Small
+CHECK_DEADLOCK TRUE
+"""
+    let cm = compile_spec_str(tla, cfg)?
+    let .Some(prog) = compile_packed(cm) else {
+        assert false
+        return
+    }
+    verify_packed_program_invariants(prog)
+    assert prog.layout.stride == 1
+    assert prog.init_states.len() == 1
+    assert prog.invariants.len() == 1
+    assert prog.check_deadlock
+
+    let has_assign_scalar = false
+    for a in prog.actions {
+        if a is .AssignScalar(_, _) { has_assign_scalar = true }
+    }
+    assert has_assign_scalar
+}
+
+test "compile_packed TypeOK-violating spec compiles with narrow domain for runtime deopt" {
+    let tla = r#"
+---- MODULE TypeOKViolation ----
+EXTENDS Naturals
+VARIABLE x
+TypeOK == x \in 0..2
+Init == x = 0
+Next == x < 5 /\ x' = x + 1
+Spec == Init /\ [][Next]_x
+====
+"#
+    let cfg = """
+SPECIFICATION Spec
+INVARIANT TypeOK
+CHECK_DEADLOCK FALSE
+"""
+    let cm = compile_spec_str(tla, cfg)?
+    let .Some(prog) = compile_packed(cm) else {
+        assert false
+        return
+    }
+    verify_packed_program_invariants(prog)
+    assert prog.layout.stride == 1
+    if prog.layout.vars[0] is .Scalar { kind: .IntRange(lo, hi), .. } {
+        assert lo == 0 && hi == 2
+    } else {
+        assert false
+    }
+}
+
+test "compile_packed returns None cleanly on unsupported specs" {
+    // 1. Unbounded integer counter (no TypeOK, no upper bound guard)
+    let unbounded_tla = r#"
+---- MODULE Unbounded ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x' = x + 1
+Spec == Init /\ [][Next]_x
+====
+"#
+    let cfg = """
+SPECIFICATION Spec
+CHECK_DEADLOCK FALSE
+"""
+    let cm1 = compile_spec_str(unbounded_tla, cfg)?
+    assert compile_packed(cm1).is_none()
+
+    // 2. Missing UNCHANGED on a state variable in Next
+    let missing_unchanged_tla = r#"
+---- MODULE MissingUnchanged ----
+EXTENDS Naturals
+VARIABLES x, y
+TypeOK == x \in 0..3 /\ y \in 0..3
+Init == x = 0 /\ y = 0
+Next == x < 3 /\ x' = x + 1
+Spec == Init /\ [][Next]_<<x, y>>
+====
+"#
+    let cfg_type = """
+SPECIFICATION Spec
+INVARIANT TypeOK
+CHECK_DEADLOCK FALSE
+"""
+    let cm2 = compile_spec_str(missing_unchanged_tla, cfg_type)?
+    assert compile_packed(cm2).is_none()
+
+    // 3. Double assignment to same variable on same action path
+    let double_assign_tla = r#"
+---- MODULE DoubleAssign ----
+EXTENDS Naturals
+VARIABLE x
+TypeOK == x \in 0..3
+Init == x = 0
+Next == x' = 1 /\ x' = 2
+Spec == Init /\ [][Next]_x
+====
+"#
+    let cm3 = compile_spec_str(double_assign_tla, cfg_type)?
+    assert compile_packed(cm3).is_none()
+
+    // 4. Unsupported CHOOSE operator in Next
+    let choose_tla = r#"
+---- MODULE ChooseSpec ----
+EXTENDS Naturals
+VARIABLE x
+TypeOK == x \in 0..3
+Init == x = 0
+Next == x' = CHOOSE k \in 0..3 : k > x
+Spec == Init /\ [][Next]_x
+====
+"#
+    let cm4 = compile_spec_str(choose_tla, cfg_type)?
+    assert compile_packed(cm4).is_none()
+}

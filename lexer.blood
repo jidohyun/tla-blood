@@ -1,0 +1,631 @@
+namespace tla_blood
+
+@derive(Copy, Eq, Show)
+priv enum TokKind {
+    Dash4
+    Eq4
+    KwModule
+    KwExtends
+    KwConstant
+    KwVariable
+    KwLocal
+    KwIf
+    KwThen
+    KwElse
+    KwLet
+    KwIn
+    KwCase
+    KwOther
+    KwChoose
+    KwExcept
+    KwUnchanged
+    KwEnabled
+    KwDomain
+    KwSubset
+    KwUnion
+    KwTrue
+    KwFalse
+    KwAssume
+    KwTheorem
+    KwRecursive
+    Ident
+    Int
+    Str
+    DefEq
+    Box
+    And
+    Or
+    Not
+    Implies
+    Iff
+    Eq
+    Neq
+    Lt
+    Le
+    Gt
+    Ge
+    MapsTo
+    Arrow
+    DotDot
+    LAngle
+    RAngle
+    In
+    NotIn
+    Subseteq
+    Cup
+    Cap
+    SetMinus
+    Div
+    Concat
+    Exists
+    Forall
+    Plus
+    Minus
+    Star
+    Percent
+    Slash
+    Prime
+    At
+    Bang
+    Colon
+    Comma
+    Dot
+    Underscore
+    LParen
+    RParen
+    LBracket
+    RBracket
+    LBrace
+    RBrace
+    Eof
+}
+
+priv struct Token {
+    kind: TokKind
+    text: str
+    int_val: i64
+    line: u64
+    col: u64
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    is_ascii_alpha(b) || b == '_'
+}
+
+priv fn is_ident_cont(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b) || b == '_'
+}
+
+priv fn keyword_kind(s: str) -> TokKind {
+    if s == "MODULE" { return .KwModule }
+    if s == "EXTENDS" { return .KwExtends }
+    if s == "CONSTANT" || s == "CONSTANTS" { return .KwConstant }
+    if s == "VARIABLE" || s == "VARIABLES" { return .KwVariable }
+    if s == "LOCAL" { return .KwLocal }
+    if s == "IF" { return .KwIf }
+    if s == "THEN" { return .KwThen }
+    if s == "ELSE" { return .KwElse }
+    if s == "LET" { return .KwLet }
+    if s == "IN" { return .KwIn }
+    if s == "CASE" { return .KwCase }
+    if s == "OTHER" { return .KwOther }
+    if s == "CHOOSE" { return .KwChoose }
+    if s == "EXCEPT" { return .KwExcept }
+    if s == "UNCHANGED" { return .KwUnchanged }
+    if s == "ENABLED" { return .KwEnabled }
+    if s == "DOMAIN" { return .KwDomain }
+    if s == "SUBSET" { return .KwSubset }
+    if s == "UNION" { return .KwUnion }
+    if s == "TRUE" { return .KwTrue }
+    if s == "FALSE" { return .KwFalse }
+    if s == "ASSUME" || s == "ASSUMPTION" || s == "AXIOM" { return .KwAssume }
+    if s == "THEOREM" { return .KwTheorem }
+    if s == "RECURSIVE" { return .KwRecursive }
+    .Ident
+}
+
+priv fn backslash_word_kind(word: str) -> Option<TokKind> {
+    if word == "in" { return .Some(.In) }
+    if word == "notin" { return .Some(.NotIn) }
+    if word == "subseteq" { return .Some(.Subseteq) }
+    if word == "cup" || word == "union" { return .Some(.Cup) }
+    if word == "cap" || word == "intersect" { return .Some(.Cap) }
+    if word == "div" { return .Some(.Div) }
+    if word == "o" || word == "circ" { return .Some(.Concat) }
+    if word == "E" || word == "exists" { return .Some(.Exists) }
+    if word == "A" || word == "forall" { return .Some(.Forall) }
+    if word == "land" { return .Some(.And) }
+    if word == "lor" { return .Some(.Or) }
+    if word == "lnot" || word == "neg" { return .Some(.Not) }
+    if word == "equiv" { return .Some(.Iff) }
+    if word == "leq" { return .Some(.Le) }
+    if word == "geq" { return .Some(.Ge) }
+    .None
+}
+
+priv fn make_tok(kind: TokKind, text: str, int_val: i64, line: u64, col: u64) -> Token {
+    Token { kind, text: text.clone(), int_val, line, col }
+}
+
+priv fn lex_tla(src: str) -> Vec<Token> fails { ParseError } {
+    let n = src.len()
+    let i: u64 = 0
+    let line: u64 = 1
+    let col: u64 = 1
+    let tokens: Vec<Token> = []
+    let prev_kind: TokKind = .Eof
+
+    while i < n {
+        let b = src.byte(i)
+
+        // Whitespace
+        if b == ' ' || b == '\t' || b == '\r' {
+            i += 1
+            col += 1
+            continue
+        }
+        if b == '\n' {
+            i += 1
+            line += 1
+            col = 1
+            continue
+        }
+
+        // Line comment: \* ...
+        if b == '\\' && i + 1 < n && src.byte(i + 1) == '*' {
+            i += 2
+            col += 2
+            while i < n && src.byte(i) != '\n' {
+                i += 1
+                col += 1
+            }
+            continue
+        }
+
+        // Nested block comment: (* ... *)
+        if b == '(' && i + 1 < n && src.byte(i + 1) == '*' {
+            let start_line = line
+            let start_col = col
+            i += 2
+            col += 2
+            let depth: u64 = 1
+            while i < n && depth > 0 {
+                let cb = src.byte(i)
+                if cb == '(' && i + 1 < n && src.byte(i + 1) == '*' {
+                    depth += 1
+                    i += 2
+                    col += 2
+                } else if cb == '*' && i + 1 < n && src.byte(i + 1) == ')' {
+                    depth -= 1
+                    i += 2
+                    col += 2
+                } else if cb == '\n' {
+                    i += 1
+                    line += 1
+                    col = 1
+                } else {
+                    i += 1
+                    col += 1
+                }
+            }
+            if depth > 0 {
+                fail ParseError.new("unterminated block comment", start_line, start_col)
+            }
+            continue
+        }
+
+        let tline = line
+        let tcol = col
+
+        // Subscript underscore immediately after ] or >> (e.g. [][Next]_vars)
+        if b == '_' && (prev_kind == .RBracket || prev_kind == .RAngle) {
+            i += 1
+            col += 1
+            tokens.push(make_tok(.Underscore, "_", 0, tline, tcol))
+            prev_kind = .Underscore
+            continue
+        }
+
+        // String literal
+        if b == '"' {
+            i += 1
+            col += 1
+            let buf = std.bytes.Bytes.new()
+            let closed = false
+            while i < n {
+                let cb = src.byte(i)
+                if cb == '"' {
+                    i += 1
+                    col += 1
+                    closed = true
+                    break
+                }
+                if cb == '\\' {
+                    if i + 1 >= n {
+                        fail ParseError.new("unterminated string escape", tline, tcol)
+                    }
+                    let esc = src.byte(i + 1)
+                    if esc == '"' { buf.push_byte('"') }
+                    else if esc == '\\' { buf.push_byte('\\') }
+                    else if esc == 'n' { buf.push_byte('\n') }
+                    else if esc == 't' { buf.push_byte('\t') }
+                    else if esc == 'r' { buf.push_byte('\r') }
+                    else if esc == 'f' { buf.push_byte(12) }
+                    else { buf.push_byte(esc) }
+                    i += 2
+                    col += 2
+                } else if cb == '\n' {
+                    fail ParseError.new("unterminated string literal", tline, tcol)
+                } else {
+                    buf.push_byte(cb)
+                    i += 1
+                    col += 1
+                }
+            }
+            if !closed {
+                fail ParseError.new("unterminated string literal", tline, tcol)
+            }
+            let s = buf.to_str() catch {
+                _ => fail ParseError.new("invalid UTF-8 in string literal", tline, tcol)
+            }
+            tokens.push(Token { kind: .Str, text: s, int_val: 0, line: tline, col: tcol })
+            prev_kind = .Str
+            continue
+        }
+
+        // Integer literal
+        if is_ascii_digit(b) {
+            let start = i
+            while i < n && is_ascii_digit(src.byte(i)) {
+                i += 1
+                col += 1
+            }
+            let slice: view str = src[start..i]
+            let val = std.num.parse_i64(slice) catch {
+                _ => fail ParseError.new("invalid integer literal", tline, tcol)
+            }
+            tokens.push(Token { kind: .Int, text: slice.to_owned(), int_val: val, line: tline, col: tcol })
+            prev_kind = .Int
+            continue
+        }
+
+        // Identifier or keyword (or standalone underscore)
+        if is_ident_start(b) {
+            let start = i
+            while i < n && is_ident_cont(src.byte(i)) {
+                i += 1
+                col += 1
+            }
+            let slice: view str = src[start..i]
+            let text = slice.to_owned()
+            let kind = if text == "_" { TokKind.Underscore } else { keyword_kind(text) }
+            tokens.push(Token { kind, text, int_val: 0, line: tline, col: tcol })
+            prev_kind = kind
+            continue
+        }
+
+        // Backslash operators: \/, \in, \notin, \cup, \cap, \subseteq, \div, \o, \A, \E, \
+        if b == '\\' {
+            if i + 1 < n && src.byte(i + 1) == '/' {
+                i += 2
+                col += 2
+                tokens.push(make_tok(.Or, "\\/", 0, tline, tcol))
+                prev_kind = .Or
+                continue
+            }
+            if i + 1 < n && is_ascii_alpha(src.byte(i + 1)) {
+                i += 1
+                col += 1
+                let wstart = i
+                while i < n && is_ascii_alpha(src.byte(i)) {
+                    i += 1
+                    col += 1
+                }
+                let wslice: view str = src[wstart..i]
+                let wowned = wslice.to_owned()
+                if backslash_word_kind(wowned) is .Some(bk) {
+                    tokens.push(Token { kind: bk, text: wowned, int_val: 0, line: tline, col: tcol })
+                    prev_kind = bk
+                    continue
+                }
+                fail ParseError.new("unknown backslash operator: \\$wowned", tline, tcol)
+            }
+            i += 1
+            col += 1
+            tokens.push(make_tok(.SetMinus, "\\", 0, tline, tcol))
+            prev_kind = .SetMinus
+            continue
+        }
+
+        // Slash operators: /\, /=, /
+        if b == '/' {
+            if i + 1 < n && src.byte(i + 1) == '\\' {
+                i += 2
+                col += 2
+                tokens.push(make_tok(.And, "/\\", 0, tline, tcol))
+                prev_kind = .And
+                continue
+            }
+            if i + 1 < n && src.byte(i + 1) == '=' {
+                i += 2
+                col += 2
+                tokens.push(make_tok(.Neq, "/=", 0, tline, tcol))
+                prev_kind = .Neq
+                continue
+            }
+            i += 1
+            col += 1
+            tokens.push(make_tok(.Slash, "/", 0, tline, tcol))
+            prev_kind = .Slash
+            continue
+        }
+
+        // Dash operators: ----+, ->, -
+        if b == '-' {
+            let run: u64 = 0
+            while i + run < n && src.byte(i + run) == '-' {
+                run += 1
+            }
+            if run >= 4 {
+                i += run
+                col += run
+                tokens.push(make_tok(.Dash4, "----", 0, tline, tcol))
+                prev_kind = .Dash4
+                continue
+            }
+            if i + 1 < n && src.byte(i + 1) == '>' {
+                i += 2
+                col += 2
+                tokens.push(make_tok(.Arrow, "->", 0, tline, tcol))
+                prev_kind = .Arrow
+                continue
+            }
+            i += 1
+            col += 1
+            tokens.push(make_tok(.Minus, "-", 0, tline, tcol))
+            prev_kind = .Minus
+            continue
+        }
+
+        // Equals operators: ====+, ==, =>, =<, =
+        if b == '=' {
+            let run: u64 = 0
+            while i + run < n && src.byte(i + run) == '=' {
+                run += 1
+            }
+            if run >= 4 {
+                i += run
+                col += run
+                tokens.push(make_tok(.Eq4, "====", 0, tline, tcol))
+                prev_kind = .Eq4
+                // Module ends at ====; ignore any trailing prose after module footer
+                break
+            }
+            if run == 2 {
+                i += 2
+                col += 2
+                tokens.push(make_tok(.DefEq, "==", 0, tline, tcol))
+                prev_kind = .DefEq
+                continue
+            }
+            if i + 1 < n && src.byte(i + 1) == '>' {
+                i += 2
+                col += 2
+                tokens.push(make_tok(.Implies, "=>", 0, tline, tcol))
+                prev_kind = .Implies
+                continue
+            }
+            if i + 1 < n && src.byte(i + 1) == '<' {
+                i += 2
+                col += 2
+                tokens.push(make_tok(.Le, "=<", 0, tline, tcol))
+                prev_kind = .Le
+                continue
+            }
+            i += 1
+            col += 1
+            tokens.push(make_tok(.Eq, "=", 0, tline, tcol))
+            prev_kind = .Eq
+            continue
+        }
+
+        // Less-than operators: <=>, <=, <<, <
+        if b == '<' {
+            if i + 2 < n && src.byte(i + 1) == '=' && src.byte(i + 2) == '>' {
+                i += 3
+                col += 3
+                tokens.push(make_tok(.Iff, "<=>", 0, tline, tcol))
+                prev_kind = .Iff
+                continue
+            }
+            if i + 1 < n && src.byte(i + 1) == '=' {
+                i += 2
+                col += 2
+                tokens.push(make_tok(.Le, "<=", 0, tline, tcol))
+                prev_kind = .Le
+                continue
+            }
+            if i + 1 < n && src.byte(i + 1) == '<' {
+                i += 2
+                col += 2
+                tokens.push(make_tok(.LAngle, "<<", 0, tline, tcol))
+                prev_kind = .LAngle
+                continue
+            }
+            i += 1
+            col += 1
+            tokens.push(make_tok(.Lt, "<", 0, tline, tcol))
+            prev_kind = .Lt
+            continue
+        }
+
+        // Greater-than operators: >=, >>, >
+        if b == '>' {
+            if i + 1 < n && src.byte(i + 1) == '=' {
+                i += 2
+                col += 2
+                tokens.push(make_tok(.Ge, ">=", 0, tline, tcol))
+                prev_kind = .Ge
+                continue
+            }
+            if i + 1 < n && src.byte(i + 1) == '>' {
+                i += 2
+                col += 2
+                tokens.push(make_tok(.RAngle, ">>", 0, tline, tcol))
+                prev_kind = .RAngle
+                continue
+            }
+            i += 1
+            col += 1
+            tokens.push(make_tok(.Gt, ">", 0, tline, tcol))
+            prev_kind = .Gt
+            continue
+        }
+
+        // |->
+        if b == '|' && i + 2 < n && src.byte(i + 1) == '-' && src.byte(i + 2) == '>' {
+            i += 3
+            col += 3
+            tokens.push(make_tok(.MapsTo, "|->", 0, tline, tcol))
+            prev_kind = .MapsTo
+            continue
+        }
+
+        // .. or .
+        if b == '.' {
+            if i + 1 < n && src.byte(i + 1) == '.' {
+                i += 2
+                col += 2
+                tokens.push(make_tok(.DotDot, "..", 0, tline, tcol))
+                prev_kind = .DotDot
+                continue
+            }
+            i += 1
+            col += 1
+            tokens.push(make_tok(.Dot, ".", 0, tline, tcol))
+            prev_kind = .Dot
+            continue
+        }
+
+        // [] or [
+        if b == '[' {
+            if i + 1 < n && src.byte(i + 1) == ']' {
+                i += 2
+                col += 2
+                tokens.push(make_tok(.Box, "[]", 0, tline, tcol))
+                prev_kind = .Box
+                continue
+            }
+            i += 1
+            col += 1
+            tokens.push(make_tok(.LBracket, "[", 0, tline, tcol))
+            prev_kind = .LBracket
+            continue
+        }
+
+        // Single-character punctuation & operators
+        if b == ']' {
+            i += 1; col += 1
+            tokens.push(make_tok(.RBracket, "]", 0, tline, tcol))
+            prev_kind = .RBracket
+            continue
+        }
+        if b == '(' {
+            i += 1; col += 1
+            tokens.push(make_tok(.LParen, "(", 0, tline, tcol))
+            prev_kind = .LParen
+            continue
+        }
+        if b == ')' {
+            i += 1; col += 1
+            tokens.push(make_tok(.RParen, ")", 0, tline, tcol))
+            prev_kind = .RParen
+            continue
+        }
+        if b == '{' {
+            i += 1; col += 1
+            tokens.push(make_tok(.LBrace, "{", 0, tline, tcol))
+            prev_kind = .LBrace
+            continue
+        }
+        if b == '}' {
+            i += 1; col += 1
+            tokens.push(make_tok(.RBrace, "}", 0, tline, tcol))
+            prev_kind = .RBrace
+            continue
+        }
+        if b == ',' {
+            i += 1; col += 1
+            tokens.push(make_tok(.Comma, ",", 0, tline, tcol))
+            prev_kind = .Comma
+            continue
+        }
+        if b == ':' {
+            i += 1; col += 1
+            tokens.push(make_tok(.Colon, ":", 0, tline, tcol))
+            prev_kind = .Colon
+            continue
+        }
+        if b == '#' {
+            i += 1; col += 1
+            tokens.push(make_tok(.Neq, "#", 0, tline, tcol))
+            prev_kind = .Neq
+            continue
+        }
+        if b == '~' {
+            i += 1; col += 1
+            tokens.push(make_tok(.Not, "~", 0, tline, tcol))
+            prev_kind = .Not
+            continue
+        }
+        if b == '+' {
+            i += 1; col += 1
+            tokens.push(make_tok(.Plus, "+", 0, tline, tcol))
+            prev_kind = .Plus
+            continue
+        }
+        if b == '*' {
+            i += 1; col += 1
+            tokens.push(make_tok(.Star, "*", 0, tline, tcol))
+            prev_kind = .Star
+            continue
+        }
+        if b == '%' {
+            i += 1; col += 1
+            tokens.push(make_tok(.Percent, "%", 0, tline, tcol))
+            prev_kind = .Percent
+            continue
+        }
+        if b == '\'' {
+            i += 1; col += 1
+            tokens.push(make_tok(.Prime, "'", 0, tline, tcol))
+            prev_kind = .Prime
+            continue
+        }
+        if b == '@' {
+            i += 1; col += 1
+            tokens.push(make_tok(.At, "@", 0, tline, tcol))
+            prev_kind = .At
+            continue
+        }
+        if b == '!' {
+            i += 1; col += 1
+            tokens.push(make_tok(.Bang, "!", 0, tline, tcol))
+            prev_kind = .Bang
+            continue
+        }
+
+        fail ParseError.new("unexpected character byte $b", tline, tcol)
+    }
+
+    tokens.push(make_tok(.Eof, "", 0, line, col))
+    tokens
+}

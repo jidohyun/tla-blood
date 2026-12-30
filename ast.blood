@@ -1,0 +1,153 @@
+namespace tla_blood
+
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub line: u64
+    pub col: u64
+}
+
+@derive(Eq, Show)
+pub struct ParseError {
+    pub msg: str
+    pub line: u64
+    pub col: u64
+}
+
+pub fn ParseError.new(msg: str, line: u64, col: u64) -> ParseError {
+    ParseError { msg: msg.clone(), line, col }
+}
+
+@derive(Copy, Eq, Show)
+pub enum UnaryOp {
+    Not
+    Neg
+    Domain
+    Subset
+    Union
+    Unchanged
+    Enabled
+}
+
+@derive(Copy, Eq, Show)
+pub enum BinOp {
+    And
+    Or
+    Implies
+    Iff
+    Eq
+    Neq
+    Lt
+    Le
+    Gt
+    Ge
+    In
+    NotIn
+    Subseteq
+    Cup
+    Cap
+    SetMinus
+    DotDot
+    Concat
+    Add
+    Sub
+    Mul
+    Div
+    Mod
+}
+
+@derive(Eq)
+pub struct QuantBound {
+    pub names: Vec<str>
+    pub domain: Box<Expr>
+}
+
+@derive(Eq)
+pub struct RecField {
+    pub name: str
+    pub value: Expr
+}
+
+@derive(Eq)
+pub enum ExceptPath {
+    Index(Vec<Expr>)
+    Field(str)
+}
+
+@derive(Eq)
+pub struct ExceptUpdate {
+    pub path: Vec<ExceptPath>
+    pub value: Expr
+}
+
+@derive(Eq)
+pub struct OpDef {
+    pub name: str
+    pub params: Vec<str>
+    pub body: Expr
+}
+
+@derive(Eq)
+pub enum Expr {
+    BoolLit(bool)
+    IntLit(i64)
+    StrLit(str)
+    Ident(str)
+    Primed(str)
+    At
+    Unary(UnaryOp, Box<Expr>)
+    Bin(BinOp, Box<Expr>, Box<Expr>)
+    Exists(Vec<QuantBound>, Box<Expr>)
+    Forall(Vec<QuantBound>, Box<Expr>)
+    Choose(str, Box<Expr>, Box<Expr>)
+    SetEnum(Vec<Expr>)
+    SetFilter(str, Box<Expr>, Box<Expr>)
+    SetMap(Box<Expr>, Vec<QuantBound>)
+    Tuple(Vec<Expr>)
+    Record(Vec<RecField>)
+    RecordSet(Vec<RecField>)
+    FuncLit(Vec<QuantBound>, Box<Expr>)
+    FuncSet(Box<Expr>, Box<Expr>)
+    FuncApply(Box<Expr>, Vec<Expr>)
+    FieldAccess(Box<Expr>, str)
+    Except(Box<Expr>, Vec<ExceptUpdate>)
+    If(Box<Expr>, Box<Expr>, Box<Expr>)
+    Let(Vec<OpDef>, Box<Expr>)
+    Call(str, Vec<Expr>)
+    UnchangedExpr(Box<Expr>)
+    BoxAction(Box<Expr>, Box<Expr>)
+}
+
+@derive(Eq)
+pub struct Module {
+    pub name: str
+    pub extends: Vec<str>
+    pub constants: Vec<str>
+    pub variables: Vec<str>
+    pub defs: Vec<OpDef>
+}
+
+@derive(Eq)
+pub enum CfgVal {
+    Int(i64)
+    Bool(bool)
+    Str(str)
+    ModelVal(str)
+    Set(Vec<CfgVal>)
+}
+
+@derive(Eq)
+pub struct ConstAssign {
+    pub name: str
+    pub value: CfgVal
+}
+
+@derive(Eq)
+pub struct Config {
+    pub specification: Option<str>
+    pub init: Option<str>
+    pub next: Option<str>
+    pub constants: Vec<ConstAssign>
+    pub invariants: Vec<str>
+    pub constraints: Vec<str>
+    pub check_deadlock: bool = true
+}

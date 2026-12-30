@@ -1,0 +1,101 @@
+namespace tla_blood
+
+/// Native 64-bit splitmix64/wyhash-style avalanche mixer.
+@overflow(wrap)
+@inline
+pub fn mix64(x: u64) -> u64 {
+    let z = x
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+    z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+    z ^ (z >> 31)
+}
+
+@overflow(wrap)
+@inline
+pub fn combine_hash(acc: u64, val: u64) -> u64 {
+    mix64(acc ^ (val + 0x9e3779b97f4a7c15 + (acc << 6) + (acc >> 2)))
+}
+
+@inline
+priv fn nonzero_fp(h: u64) -> u64 {
+    if h == 0 { 1 } else { h }
+}
+
+priv const TAG_BOOL: u64  = 0x1a2b3c4d5e6f7081
+priv const TAG_INT: u64   = 0x2b3c4d5e6f708193
+priv const TAG_STR: u64   = 0x3c4d5e6f708192a5
+priv const TAG_MODEL: u64 = 0x4d5e6f708192a3b7
+priv const TAG_SEQ: u64   = 0x5e6f708192a3b4c9
+priv const TAG_SET: u64   = 0x6f708192a3b4c5db
+priv const TAG_FUNC: u64  = 0x708192a3b4c5d6ed
+priv const TAG_STATE: u64 = 0x8192a3b4c5d6e7ff
+
+@overflow(wrap)
+priv fn hash_str_bytes(s: str) -> u64 {
+    let h: u64 = 0xcbf29ce484222325 ^ TAG_STR
+    let n = s.len()
+    for i in 0..n {
+        h = (h ^ s.byte(i).to_u64()) * 0x100000001b3
+    }
+    mix64(h ^ n)
+}
+
+@overflow(wrap)
+priv fn fp_val_raw(v: Val) -> u64 {
+    match v {
+        .Bool(b) => mix64(TAG_BOOL ^ (if b { 1 } else { 0 })),
+        .Int(n) => mix64(TAG_INT ^ n.to_u64()),
+        .Str(s) => hash_str_bytes(s),
+        .ModelVal(id) => mix64(TAG_MODEL ^ id.to_u64()),
+        .Seq(elems) => {
+            let h = mix64(TAG_SEQ ^ elems.len())
+            for e in elems {
+                h = combine_hash(h, fp_val_raw(e))
+            }
+            h
+        },
+        .Set(elems) => {
+            let h = mix64(TAG_SET ^ elems.len())
+            for e in elems {
+                h = combine_hash(h, fp_val_raw(e))
+            }
+            h
+        },
+        .Interval(lo, hi) => {
+            // Identical loop and tags to `Set([Int(lo), ..., Int(hi)])` so
+            // `Interval(0, 2)` and `Set([Int(0), Int(1), Int(2)])` always hash identically.
+            let n = interval_len(lo, hi)
+            let h = mix64(TAG_SET ^ n)
+            for k in 0..n {
+                let elem_hash = mix64(TAG_INT ^ (lo.to_u64() + k))
+                h = combine_hash(h, elem_hash)
+            }
+            h
+        },
+        .Func(keys, vals) => {
+            let h = mix64(TAG_FUNC ^ keys.len())
+            for i in 0..keys.len() {
+                h = combine_hash(h, fp_val_raw(keys[i]))
+                h = combine_hash(h, fp_val_raw(vals[i]))
+            }
+            h
+        },
+    }
+}
+
+/// Non-zero 64-bit fingerprint for a canonical `Val`.
+/// Never returns `0` (`0` is reserved as the empty-slot sentinel in `StateTable`).
+@inline
+priv fn fp_val(v: Val) -> u64 {
+    nonzero_fp(fp_val_raw(v))
+}
+
+/// Non-zero 64-bit fingerprint for a full state vector `[Val]`, with zero intermediate allocation.
+@overflow(wrap)
+pub fn fp_state(state: [Val]) -> u64 {
+    let h = mix64(TAG_STATE ^ state.len())
+    for v in state {
+        h = combine_hash(h, fp_val_raw(v))
+    }
+    nonzero_fp(h)
+}

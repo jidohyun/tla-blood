@@ -1,0 +1,395 @@
+namespace tla_blood
+
+@derive(Copy, Eq, Show)
+priv enum CfgTokKind {
+    Ident
+    Int
+    Str
+    Eq
+    LeftArrow
+    LBrace
+    RBrace
+    Comma
+    Eof
+}
+
+priv struct CfgTok {
+    kind: CfgTokKind
+    text: str
+    int_val: i64
+    line: u64
+    col: u64
+}
+
+priv fn cfg_is_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn cfg_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn cfg_is_ident_start(b: u8) -> bool {
+    cfg_is_alpha(b) || b == '_'
+}
+
+priv fn cfg_is_ident_cont(b: u8) -> bool {
+    cfg_is_alpha(b) || cfg_is_digit(b) || b == '_'
+}
+
+priv fn lex_cfg(src: str) -> Vec<CfgTok> fails { ParseError } {
+    let n = src.len()
+    let i: u64 = 0
+    let line: u64 = 1
+    let col: u64 = 1
+    let tokens: Vec<CfgTok> = []
+
+    while i < n {
+        let b = src.byte(i)
+
+        if b == ' ' || b == '\t' || b == '\r' {
+            i += 1
+            col += 1
+            continue
+        }
+        if b == '\n' {
+            i += 1
+            line += 1
+            col = 1
+            continue
+        }
+
+        // \* line comment
+        if b == '\\' && i + 1 < n && src.byte(i + 1) == '*' {
+            i += 2
+            col += 2
+            while i < n && src.byte(i) != '\n' {
+                i += 1
+                col += 1
+            }
+            continue
+        }
+
+        // (* ... *) nested block comment
+        if b == '(' && i + 1 < n && src.byte(i + 1) == '*' {
+            let sline = line
+            let scol = col
+            i += 2
+            col += 2
+            let depth: u64 = 1
+            while i < n && depth > 0 {
+                let cb = src.byte(i)
+                if cb == '(' && i + 1 < n && src.byte(i + 1) == '*' {
+                    depth += 1
+                    i += 2
+                    col += 2
+                } else if cb == '*' && i + 1 < n && src.byte(i + 1) == ')' {
+                    depth -= 1
+                    i += 2
+                    col += 2
+                } else if cb == '\n' {
+                    i += 1
+                    line += 1
+                    col = 1
+                } else {
+                    i += 1
+                    col += 1
+                }
+            }
+            if depth > 0 {
+                fail ParseError.new("unterminated block comment in .cfg", sline, scol)
+            }
+            continue
+        }
+
+        let tline = line
+        let tcol = col
+
+        // String literal
+        if b == '"' {
+            i += 1
+            col += 1
+            let buf = std.bytes.Bytes.new()
+            let closed = false
+            while i < n {
+                let cb = src.byte(i)
+                if cb == '"' {
+                    i += 1
+                    col += 1
+                    closed = true
+                    break
+                }
+                if cb == '\\' {
+                    if i + 1 >= n {
+                        fail ParseError.new("unterminated string escape in .cfg", tline, tcol)
+                    }
+                    let esc = src.byte(i + 1)
+                    if esc == '"' { buf.push_byte('"') }
+                    else if esc == '\\' { buf.push_byte('\\') }
+                    else if esc == 'n' { buf.push_byte('\n') }
+                    else if esc == 't' { buf.push_byte('\t') }
+                    else if esc == 'r' { buf.push_byte('\r') }
+                    else { buf.push_byte(esc) }
+                    i += 2
+                    col += 2
+                } else if cb == '\n' {
+                    fail ParseError.new("unterminated string literal in .cfg", tline, tcol)
+                } else {
+                    buf.push_byte(cb)
+                    i += 1
+                    col += 1
+                }
+            }
+            if !closed {
+                fail ParseError.new("unterminated string literal in .cfg", tline, tcol)
+            }
+            let s = buf.to_str() catch {
+                _ => fail ParseError.new("invalid UTF-8 in .cfg string", tline, tcol)
+            }
+            tokens.push(CfgTok { kind: .Str, text: s, int_val: 0, line: tline, col: tcol })
+            continue
+        }
+
+        // Signed or unsigned integer literal
+        if cfg_is_digit(b) || (b == '-' && i + 1 < n && cfg_is_digit(src.byte(i + 1))) {
+            let start = i
+            if b == '-' {
+                i += 1
+                col += 1
+            }
+            while i < n && cfg_is_digit(src.byte(i)) {
+                i += 1
+                col += 1
+            }
+            let slice: view str = src[start..i]
+            let val = std.num.parse_i64(slice) catch {
+                _ => fail ParseError.new("invalid integer in .cfg", tline, tcol)
+            }
+            tokens.push(CfgTok { kind: .Int, text: slice.to_owned(), int_val: val, line: tline, col: tcol })
+            continue
+        }
+
+        // Identifier / keyword
+        if cfg_is_ident_start(b) {
+            let start = i
+            while i < n && cfg_is_ident_cont(src.byte(i)) {
+                i += 1
+                col += 1
+            }
+            let slice: view str = src[start..i]
+            tokens.push(CfgTok { kind: .Ident, text: slice.to_owned(), int_val: 0, line: tline, col: tcol })
+            continue
+        }
+
+        // <-
+        if b == '<' && i + 1 < n && src.byte(i + 1) == '-' {
+            i += 2
+            col += 2
+            tokens.push(CfgTok { kind: .LeftArrow, text: "<-", int_val: 0, line: tline, col: tcol })
+            continue
+        }
+
+        if b == '=' {
+            i += 1; col += 1
+            tokens.push(CfgTok { kind: .Eq, text: "=", int_val: 0, line: tline, col: tcol })
+            continue
+        }
+        if b == '{' {
+            i += 1; col += 1
+            tokens.push(CfgTok { kind: .LBrace, text: "{", int_val: 0, line: tline, col: tcol })
+            continue
+        }
+        if b == '}' {
+            i += 1; col += 1
+            tokens.push(CfgTok { kind: .RBrace, text: "}", int_val: 0, line: tline, col: tcol })
+            continue
+        }
+        if b == ',' {
+            i += 1; col += 1
+            tokens.push(CfgTok { kind: .Comma, text: ",", int_val: 0, line: tline, col: tcol })
+            continue
+        }
+
+        fail ParseError.new("unexpected character byte $b in .cfg", tline, tcol)
+    }
+
+    tokens.push(CfgTok { kind: .Eof, text: "", int_val: 0, line, col })
+    tokens
+}
+
+priv fn is_cfg_section_kw(s: str) -> bool {
+    s == "SPECIFICATION" ||
+    s == "INIT" ||
+    s == "NEXT" ||
+    s == "CONSTANT" ||
+    s == "CONSTANTS" ||
+    s == "INVARIANT" ||
+    s == "INVARIANTS" ||
+    s == "CONSTRAINT" ||
+    s == "CONSTRAINTS" ||
+    s == "CHECK_DEADLOCK" ||
+    s == "PROPERTY" ||
+    s == "PROPERTIES" ||
+    s == "SYMMETRY" ||
+    s == "VIEW" ||
+    s == "ACTION_CONSTRAINT" ||
+    s == "ACTION_CONSTRAINTS"
+}
+
+priv struct CfgParser {
+    tokens: Vec<CfgTok>
+    pos: u64
+}
+
+priv fn cp_kind(cp: CfgParser) -> CfgTokKind {
+    if cp.pos < cp.tokens.len() { cp.tokens[cp.pos].kind } else { .Eof }
+}
+
+priv fn cp_text(cp: CfgParser) -> str {
+    if cp.pos < cp.tokens.len() { cp.tokens[cp.pos].text.clone() } else { "" }
+}
+
+priv fn cp_line(cp: CfgParser) -> u64 {
+    if cp.pos < cp.tokens.len() { cp.tokens[cp.pos].line } else { 1 }
+}
+
+priv fn cp_col(cp: CfgParser) -> u64 {
+    if cp.pos < cp.tokens.len() { cp.tokens[cp.pos].col } else { 1 }
+}
+
+priv fn cp_int(cp: CfgParser) -> i64 {
+    if cp.pos < cp.tokens.len() { cp.tokens[cp.pos].int_val } else { 0 }
+}
+
+priv fn cp_advance(mut cp: CfgParser) {
+    if cp.pos < cp.tokens.len() {
+        cp.pos += 1
+    }
+}
+
+priv fn cp_expect_ident(mut cp: CfgParser) -> str fails { ParseError } {
+    if cp_kind(cp) != .Ident {
+        let got = cp_text(cp)
+        fail ParseError.new("expected identifier in .cfg, got '$got'", cp_line(cp), cp_col(cp))
+    }
+    let s = cp_text(cp)
+    cp_advance(mut cp)
+    s
+}
+
+priv fn cp_parse_val(mut cp: CfgParser) -> CfgVal fails { ParseError } {
+    let k = cp_kind(cp)
+    if k == .Int {
+        let v = cp_int(cp)
+        cp_advance(mut cp)
+        return .Int(v)
+    }
+    if k == .Str {
+        let s = cp_text(cp)
+        cp_advance(mut cp)
+        return .Str(s)
+    }
+    if k == .LBrace {
+        cp_advance(mut cp)
+        let elems: Vec<CfgVal> = []
+        if cp_kind(cp) != .RBrace {
+            elems.push(cp_parse_val(mut cp)?)
+            while cp_kind(cp) == .Comma {
+                cp_advance(mut cp)
+                elems.push(cp_parse_val(mut cp)?)
+            }
+        }
+        if cp_kind(cp) != .RBrace {
+            fail ParseError.new("expected '}' in .cfg set", cp_line(cp), cp_col(cp))
+        }
+        cp_advance(mut cp)
+        return .Set(elems)
+    }
+    if k == .Ident {
+        let s = cp_text(cp)
+        cp_advance(mut cp)
+        if s == "TRUE" { return .Bool(true) }
+        if s == "FALSE" { return .Bool(false) }
+        return .ModelVal(s)
+    }
+    let got = cp_text(cp)
+    fail ParseError.new("expected constant value in .cfg, got '$got'", cp_line(cp), cp_col(cp))
+}
+
+pub fn parse_config(src: str) -> Config fails { ParseError } {
+    let tokens = lex_cfg(src)?
+    let cp = CfgParser { tokens, pos: 0 }
+
+    let specification: Option<str> = .None
+    let init: Option<str> = .None
+    let next: Option<str> = .None
+    let constants: Vec<ConstAssign> = []
+    let invariants: Vec<str> = []
+    let constraints: Vec<str> = []
+    let check_deadlock = true
+
+    while cp_kind(cp) != .Eof {
+        let kw = cp_expect_ident(mut cp)?
+
+        if kw == "SPECIFICATION" {
+            specification = .Some(cp_expect_ident(mut cp)?)
+            continue
+        }
+        if kw == "INIT" {
+            init = .Some(cp_expect_ident(mut cp)?)
+            continue
+        }
+        if kw == "NEXT" {
+            next = .Some(cp_expect_ident(mut cp)?)
+            continue
+        }
+        if kw == "CHECK_DEADLOCK" {
+            let v = cp_expect_ident(mut cp)?
+            if v == "TRUE" {
+                check_deadlock = true
+            } else if v == "FALSE" {
+                check_deadlock = false
+            } else {
+                fail ParseError.new("expected TRUE or FALSE after CHECK_DEADLOCK, got '$v'", cp_line(cp), cp_col(cp))
+            }
+            continue
+        }
+        if kw == "CONSTANT" || kw == "CONSTANTS" {
+            while cp_kind(cp) == .Ident && !is_cfg_section_kw(cp_text(cp)) {
+                let cname = cp_expect_ident(mut cp)?
+                if cp_kind(cp) == .Eq || cp_kind(cp) == .LeftArrow {
+                    cp_advance(mut cp)
+                    let cval = cp_parse_val(mut cp)?
+                    constants.push(ConstAssign { name: cname, value: cval })
+                } else {
+                    constants.push(ConstAssign { name: cname.clone(), value: .ModelVal(cname) })
+                }
+            }
+            continue
+        }
+        if kw == "INVARIANT" || kw == "INVARIANTS" {
+            while cp_kind(cp) == .Ident && !is_cfg_section_kw(cp_text(cp)) {
+                invariants.push(cp_expect_ident(mut cp)?)
+            }
+            continue
+        }
+        if kw == "CONSTRAINT" || kw == "CONSTRAINTS" {
+            while cp_kind(cp) == .Ident && !is_cfg_section_kw(cp_text(cp)) {
+                constraints.push(cp_expect_ident(mut cp)?)
+            }
+            continue
+        }
+
+        fail ParseError.new("unknown directive '$kw' in .cfg", cp_line(cp), cp_col(cp))
+    }
+
+    Config {
+        specification
+        init
+        next
+        constants
+        invariants
+        constraints
+        check_deadlock
+    }
+}

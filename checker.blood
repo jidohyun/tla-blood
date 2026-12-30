@@ -1,0 +1,541 @@
+namespace tla_blood
+
+@derive(Copy, Eq, Show)
+pub struct CheckOptions {
+    pub workers: u64 = 1
+    pub check_deadlock: bool = true
+    pub max_states: u64 = 0
+    pub use_packed: bool = true
+}
+
+@derive(Eq, Show)
+pub enum ViolationKind {
+    Invariant(str)
+    Deadlock
+    EvalError(str)
+}
+
+pub struct Violation {
+    pub kind: ViolationKind
+    pub trace: Vec<Vec<Val>>
+}
+
+pub struct CheckResult {
+    pub ok: bool
+    pub generated: u64
+    pub distinct: u64
+    pub depth: u64
+    pub elapsed_ns: u64
+    pub violation: Option<Violation>
+}
+
+priv struct FrontierEntry {
+    state: Vec<Val>
+    id: u32
+}
+
+priv struct CandidateState {
+    fp: u64
+    parent_id: u32
+    state: Vec<Val>
+}
+
+priv struct WorkerViolation {
+    kind: ViolationKind
+    parent_id: u32
+    final_state: Option<Vec<Val>>
+}
+
+priv struct WorkerBatch {
+    generated: u64
+    candidates: Vec<CandidateState>
+    violation: Option<WorkerViolation>
+}
+
+/// Reconstructs the exact shortest BFS trace up to `parent_id` (and optionally appends `final_state`)
+/// by replaying parent fingerprints from `Init` - keeps peak RSS low by never retaining old frontiers!
+priv fn reconstruct_trace_from_fps(
+    cm: CompiledModule,
+    state_fps: Vec<u64>,
+    state_parents: Vec<u32>,
+    parent_id: u32,
+    move final_state: Option<Vec<Val>>,
+) -> Vec<Vec<Val>> {
+    if parent_id == NO_PARENT {
+        return match final_state {
+            .Some(fs) => [move fs],
+            .None => [],
+        }
+    }
+    let fp_chain: Vec<u64> = []
+    let cur = parent_id
+    let limit = state_fps.len()
+    let steps: u64 = 0
+    while cur != NO_PARENT && cur.to_u64() < limit && steps < limit {
+        fp_chain.push(state_fps[cur.to_u64()])
+        cur = state_parents[cur.to_u64()]
+        steps += 1
+    }
+    fp_chain.reverse()
+
+    let trace: Vec<Vec<Val>> = Vec.with_capacity(fp_chain.len() + 1)
+    let scratch = EvalScratch.new(cm.num_vars)
+
+    // Step 0: find initial state matching fp_chain[0]
+    let init_states: Vec<Vec<Val>> = []
+    let init_res = try eval_init(cm, mut scratch, mut init_states)
+    if init_res.is_ok() && !fp_chain.is_empty() {
+        let target0 = fp_chain[0]
+        let found0: Option<Vec<Val>> = .None
+        for st in move init_states {
+            if fp_state(st) == target0 {
+                found0 = .Some(move st)
+                break
+            }
+        }
+        if found0 is .Some(st0) {
+            trace.push(move st0)
+            let succs: Vec<Vec<Val>> = []
+            for k in 1..fp_chain.len() {
+                let target = fp_chain[k]
+                succs.clear()
+                let step_res = try eval_next(cm, trace[k - 1], mut scratch, mut succs)
+                if step_res.is_err() {
+                    break
+                }
+                let matched: Option<Vec<Val>> = .None
+                for si in 0..succs.len() {
+                    if fp_state(succs[si]) == target {
+                        let empty: Vec<Val> = []
+                        let ms = succs.replace(si, move empty) ?? []
+                        matched = .Some(move ms)
+                        break
+                    }
+                }
+                if matched is .Some(ms) {
+                    trace.push(move ms)
+                } else {
+                    break
+                }
+            }
+        }
+    }
+
+    if final_state is .Some(fs) {
+        trace.push(move fs)
+    }
+    trace
+}
+
+pub fn check_model(
+    cm: CompiledModule,
+    options: CheckOptions,
+) -> CheckResult needs { std.tasks.Tasks, std.sys.Clock } {
+    if options.use_packed {
+        if compile_packed(cm) is .Some(prog) {
+            if check_packed(prog, options) is .Some(res) {
+                return res
+            }
+        }
+    }
+    let t0 = std.sys.Clock.now()
+    let do_deadlock = options.check_deadlock && cm.check_deadlock
+    let seen = StateTable.with_capacity(65536)
+    let state_fps: Vec<u64> = Vec.with_capacity(65536)
+    let state_parents: Vec<u32> = Vec.with_capacity(65536)
+    let frontier: Vec<FrontierEntry> = Vec.with_capacity(1024)
+    let generated: u64 = 0
+    let depth: u64 = 0
+
+    let scratch = EvalScratch.new(cm.num_vars)
+    let init_states: Vec<Vec<Val>> = []
+    match try eval_init(cm, mut scratch, mut init_states) {
+        .Ok(_) => {},
+        .Err(e) => {
+            return CheckResult {
+                ok: false,
+                generated: 0,
+                distinct: 0,
+                depth: 0,
+                elapsed_ns: std.sys.Clock.now() - t0,
+                violation: .Some(Violation { kind: .EvalError(e.msg), trace: [] }),
+            }
+        },
+    }
+
+    for st in move init_states {
+        let con_ok = match try check_constraints(cm, st, mut scratch) {
+            .Ok(b) => b,
+            .Err(e) => {
+                return CheckResult {
+                    ok: false,
+                    generated,
+                    distinct: seen.len(),
+                    depth: 1,
+                    elapsed_ns: std.sys.Clock.now() - t0,
+                    violation: .Some(Violation { kind: .EvalError(e.msg), trace: [move st] }),
+                }
+            },
+        }
+        if !con_ok {
+            continue
+        }
+        generated += 1
+        let fp = fp_state(st)
+        let next_id = state_fps.len().to_u32()
+        if seen.insert(fp, next_id) {
+            match try check_invariants(cm, st, mut scratch) {
+                .Ok(.Some(inv_name)) => {
+                    return CheckResult {
+                        ok: false,
+                        generated,
+                        distinct: seen.len(),
+                        depth: 1,
+                        elapsed_ns: std.sys.Clock.now() - t0,
+                        violation: .Some(Violation {
+                            kind: .Invariant(move inv_name),
+                            trace: [move st],
+                        }),
+                    }
+                },
+                .Ok(.None) => {},
+                .Err(e) => {
+                    return CheckResult {
+                        ok: false,
+                        generated,
+                        distinct: seen.len(),
+                        depth: 1,
+                        elapsed_ns: std.sys.Clock.now() - t0,
+                        violation: .Some(Violation {
+                            kind: .EvalError(e.msg),
+                            trace: [move st],
+                        }),
+                    }
+                },
+            }
+            state_fps.push(fp)
+            state_parents.push(NO_PARENT)
+            frontier.push(FrontierEntry { state: move st, id: next_id })
+            if options.max_states > 0 && seen.len() >= options.max_states {
+                return CheckResult {
+                    ok: true,
+                    generated,
+                    distinct: seen.len(),
+                    depth: 1,
+                    elapsed_ns: std.sys.Clock.now() - t0,
+                    violation: .None,
+                }
+            }
+        }
+    }
+
+    if !frontier.is_empty() {
+        depth = 1
+    }
+
+    let succs: Vec<NewState> = Vec.with_capacity(32)
+    let hit_max = false
+
+    while !frontier.is_empty() && !hit_max {
+        let flen = frontier.len()
+        if options.workers <= 1 || flen < 64 {
+            // Single-worker fast path: zero thread/synchronization overhead,
+            // fingerprints + filters against `seen` BEFORE materializing Vec<Val>!
+            let next_frontier: Vec<FrontierEntry> = Vec.with_capacity(flen)
+            for idx in 0..flen {
+                let entry_id = frontier[idx].id
+                succs.clear()
+                let stats = match try eval_next_filtered(cm, frontier[idx].state, seen, mut scratch, mut succs) {
+                    .Ok(st) => st,
+                    .Err(e) => {
+                        let tr = reconstruct_trace_from_fps(cm, state_fps, state_parents, entry_id, Option.None)
+                        return CheckResult {
+                            ok: false,
+                            generated,
+                            distinct: seen.len(),
+                            depth,
+                            elapsed_ns: std.sys.Clock.now() - t0,
+                            violation: .Some(Violation { kind: .EvalError(e.msg), trace: move tr }),
+                        }
+                    },
+                }
+                if do_deadlock && stats.raw_succs == 0 {
+                    let tr = reconstruct_trace_from_fps(cm, state_fps, state_parents, entry_id, Option.None)
+                    return CheckResult {
+                        ok: false,
+                        generated,
+                        distinct: seen.len(),
+                        depth,
+                        elapsed_ns: std.sys.Clock.now() - t0,
+                        violation: .Some(Violation { kind: .Deadlock, trace: move tr }),
+                    }
+                }
+                generated += stats.dup_hits
+                let num_succs = succs.len()
+                for si in 0..num_succs {
+                    let empty_ns = NewState { fp: 0, state: [] }
+                    let ns = succs.replace(si, move empty_ns) ?? NewState { fp: 0, state: [] }
+                    let s = move ns.state
+                    let fp = ns.fp
+                    let con_ok = match try check_constraints(cm, s, mut scratch) {
+                        .Ok(b) => b,
+                        .Err(e) => {
+                            let tr = reconstruct_trace_from_fps(cm, state_fps, state_parents, entry_id, .Some(move s))
+                            return CheckResult {
+                                ok: false,
+                                generated,
+                                distinct: seen.len(),
+                                depth: depth + 1,
+                                elapsed_ns: std.sys.Clock.now() - t0,
+                                violation: .Some(Violation { kind: .EvalError(e.msg), trace: move tr }),
+                            }
+                        },
+                    }
+                    if !con_ok {
+                        continue
+                    }
+                    generated += 1
+                    let next_id = state_fps.len().to_u32()
+                    if seen.insert(fp, next_id) {
+                        match try check_invariants(cm, s, mut scratch) {
+                            .Ok(.Some(inv_name)) => {
+                                let tr = reconstruct_trace_from_fps(cm, state_fps, state_parents, entry_id, .Some(move s))
+                                return CheckResult {
+                                    ok: false,
+                                    generated,
+                                    distinct: seen.len(),
+                                    depth: depth + 1,
+                                    elapsed_ns: std.sys.Clock.now() - t0,
+                                    violation: .Some(Violation {
+                                        kind: .Invariant(move inv_name),
+                                        trace: move tr,
+                                    }),
+                                }
+                            },
+                            .Ok(.None) => {},
+                            .Err(e) => {
+                                let tr = reconstruct_trace_from_fps(cm, state_fps, state_parents, entry_id, .Some(move s))
+                                return CheckResult {
+                                    ok: false,
+                                    generated,
+                                    distinct: seen.len(),
+                                    depth: depth + 1,
+                                    elapsed_ns: std.sys.Clock.now() - t0,
+                                    violation: .Some(Violation { kind: .EvalError(e.msg), trace: move tr }),
+                                }
+                            },
+                        }
+                        state_fps.push(fp)
+                        state_parents.push(entry_id)
+                        next_frontier.push(FrontierEntry { state: move s, id: next_id })
+                        if options.max_states > 0 && seen.len() >= options.max_states {
+                            hit_max = true
+                            break
+                        }
+                    }
+                }
+                if hit_max {
+                    break
+                }
+            }
+            frontier = move next_frontier
+            if !frontier.is_empty() {
+                depth += 1
+            }
+        } else {
+            // Multi-worker parallel BFS level expansion:
+            // Workers borrow `cm`, `frontier`, immutable `seen`, and a shared lock-free atomic
+            // `level_seen` table (ZERO copying!). Each unique next-level state is claimed by
+            // exactly ONE worker BEFORE materializing `Vec<Val>` or checking invariants!
+            let chunk_size: u64 = if flen >= 4096 { 256 } else { 64 }
+            let num_chunks = (flen + chunk_size - 1) / chunk_size
+            let actual_workers = if options.workers < num_chunks { options.workers } else { num_chunks }
+            let next_chunk = std.sync.Atomic.new(0u64)
+            let stop_flag = std.sync.Atomic.new(false)
+            let no_constraints = cm.constraints.is_empty()
+
+            // Power-of-two lock-free atomic dedup table for this BFS level (~25% max load)
+            let level_cap: u64 = 1024
+            let target_cap = flen * 4
+            while level_cap < target_cap {
+                level_cap = level_cap << 1
+            }
+            let level_mask = level_cap - 1
+            let level_seen = Vec.zeroed_atomic_u64(level_cap)
+            let level_view = level_seen.view_of()
+
+            let batches = std.tasks.run_workers(actual_workers) { _wid =>
+                let w_scratch = EvalScratch.new(cm.num_vars)
+                let w_succs: Vec<NewState> = Vec.with_capacity(32)
+                let candidates: Vec<CandidateState> = Vec.with_capacity(256)
+                let local_gen: u64 = 0
+                let w_viol: Option<WorkerViolation> = .None
+
+                while !stop_flag.load(.Relaxed) {
+                    let cidx = next_chunk.fetch_add(1u64, .Relaxed)
+                    if cidx >= num_chunks {
+                        break
+                    }
+                    let lo = cidx * chunk_size
+                    let rem = flen - lo
+                    let hi = if rem < chunk_size { flen } else { lo + chunk_size }
+                    for i in lo..hi {
+                        if stop_flag.load(.Relaxed) {
+                            break
+                        }
+                        let parent_id = frontier[i].id
+                        w_succs.clear()
+                        let stats_res = if no_constraints {
+                            try eval_next_filtered_atomic(cm, frontier[i].state, seen, level_view, level_mask, mut w_scratch, mut w_succs)
+                        } else {
+                            try eval_next_filtered(cm, frontier[i].state, seen, mut w_scratch, mut w_succs)
+                        }
+                        let stats = match stats_res {
+                            .Ok(st) => st,
+                            .Err(e) => {
+                                stop_flag.store(true, .Relaxed)
+                                w_viol = .Some(WorkerViolation {
+                                    kind: .EvalError(e.msg),
+                                    parent_id,
+                                    final_state: .None,
+                                })
+                                break
+                            },
+                        }
+                        if do_deadlock && stats.raw_succs == 0 {
+                            stop_flag.store(true, .Relaxed)
+                            w_viol = .Some(WorkerViolation {
+                                kind: .Deadlock,
+                                parent_id,
+                                final_state: .None,
+                            })
+                            break
+                        }
+                        local_gen += stats.dup_hits
+                        let num_w_succs = w_succs.len()
+                        for si in 0..num_w_succs {
+                            let empty_ns = NewState { fp: 0, state: [] }
+                            let ns = w_succs.replace(si, move empty_ns) ?? NewState { fp: 0, state: [] }
+                            let s = move ns.state
+                            let fp = ns.fp
+                            if !no_constraints {
+                                let con_ok = match try check_constraints(cm, s, mut w_scratch) {
+                                    .Ok(b) => b,
+                                    .Err(e) => {
+                                        stop_flag.store(true, .Relaxed)
+                                        w_viol = .Some(WorkerViolation {
+                                            kind: .EvalError(e.msg),
+                                            parent_id,
+                                            final_state: .Some(move s),
+                                        })
+                                        break
+                                    },
+                                }
+                                if !con_ok {
+                                    continue
+                                }
+                                local_gen += 1
+                                if !atomic_try_insert(level_view, level_mask, fp) {
+                                    continue
+                                }
+                            } else {
+                                local_gen += 1
+                            }
+                            // Check invariants in parallel on worker thread (ONLY once per unique state!)
+                            match try check_invariants(cm, s, mut w_scratch) {
+                                .Ok(.Some(inv_name)) => {
+                                    stop_flag.store(true, .Relaxed)
+                                    w_viol = .Some(WorkerViolation {
+                                        kind: .Invariant(move inv_name),
+                                        parent_id,
+                                        final_state: .Some(move s),
+                                    })
+                                    break
+                                },
+                                .Ok(.None) => {},
+                                .Err(e) => {
+                                    stop_flag.store(true, .Relaxed)
+                                    w_viol = .Some(WorkerViolation {
+                                        kind: .EvalError(e.msg),
+                                        parent_id,
+                                        final_state: .Some(move s),
+                                    })
+                                    break
+                                },
+                            }
+                            candidates.push(CandidateState {
+                                fp,
+                                parent_id,
+                                state: move s,
+                            })
+                        }
+                        if w_viol.is_some() {
+                            break
+                        }
+                    }
+                }
+                WorkerBatch {
+                    generated: local_gen,
+                    candidates: move candidates,
+                    violation: move w_viol,
+                }
+            }
+
+            // Coordinator merges worker batches into `seen` and builds `next_frontier`
+            let total_cands: u64 = 0
+            for b in batches {
+                generated += b.generated
+                total_cands += b.candidates.len()
+            }
+            for b in batches {
+                if b.violation is .Some(v) {
+                    let v_depth = if v.final_state.is_some() { depth + 1 } else { depth }
+                    let tr = reconstruct_trace_from_fps(cm, state_fps, state_parents, v.parent_id, v.final_state.clone())
+                    return CheckResult {
+                        ok: false,
+                        generated,
+                        distinct: seen.len(),
+                        depth: v_depth,
+                        elapsed_ns: std.sys.Clock.now() - t0,
+                        violation: .Some(Violation {
+                            kind: v.kind.clone(),
+                            trace: move tr,
+                        }),
+                    }
+                }
+            }
+
+            let next_frontier: Vec<FrontierEntry> = Vec.with_capacity(total_cands)
+            for b in move batches {
+                for cand in move b.candidates {
+                    let next_id = state_fps.len().to_u32()
+                    if seen.insert(cand.fp, next_id) {
+                        state_fps.push(cand.fp)
+                        state_parents.push(cand.parent_id)
+                        next_frontier.push(FrontierEntry { state: move cand.state, id: next_id })
+                        if options.max_states > 0 && seen.len() >= options.max_states {
+                            hit_max = true
+                            break
+                        }
+                    }
+                }
+                if hit_max {
+                    break
+                }
+            }
+            frontier = move next_frontier
+            if !frontier.is_empty() {
+                depth += 1
+            }
+        }
+    }
+
+    CheckResult {
+        ok: true,
+        generated,
+        distinct: seen.len(),
+        depth,
+        elapsed_ns: std.sys.Clock.now() - t0,
+        violation: .None,
+    }
+}
