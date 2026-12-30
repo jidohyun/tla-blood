@@ -10,14 +10,16 @@ RUNS="${BENCH_RUNS:-3}"
 TLA_TS_ONLY=0
 SKIP_BUILD=0
 NO_PACKED=0
+AOT_MODE=0
 
 for arg in "$@"; do
   case "$arg" in
+    --aot) AOT_MODE=1 ;;
     --tla-ts-only) TLA_TS_ONLY=1 ;;
     --skip-build) SKIP_BUILD=1 ;;
     --no-packed) NO_PACKED=1 ;;
     -h|--help)
-      echo "Usage: $0 [--tla-ts-only] [--skip-build] [--no-packed]"
+      echo "Usage: $0 [--aot] [--tla-ts-only] [--skip-build] [--no-packed]"
       echo "Env:   BENCH_RUNS=3 (median of N runs)"
       exit 0
       ;;
@@ -54,7 +56,7 @@ if [[ "$TLA_TS_ONLY" -eq 0 && ! -x "$ROOT_DIR/tla-blood" ]]; then
   exit 1
 fi
 
-python3 - "$ROOT_DIR" "$RUNS" "$TLA_TS_ONLY" "$NO_PACKED" "$TLA_TS_LABEL" "${TLA_TS_CMD[@]}" <<'PY'
+python3 - "$ROOT_DIR" "$RUNS" "$TLA_TS_ONLY" "$NO_PACKED" "$AOT_MODE" "$TLA_TS_LABEL" "${TLA_TS_CMD[@]}" <<'PY'
 import os
 import re
 import statistics
@@ -66,8 +68,9 @@ root_dir = sys.argv[1]
 runs = int(sys.argv[2])
 tla_ts_only = sys.argv[3] == "1"
 no_packed = sys.argv[4] == "1"
-tla_ts_label = sys.argv[5]
-tla_ts_cmd = sys.argv[6:]
+aot_mode = sys.argv[5] == "1"
+tla_ts_label = sys.argv[6]
+tla_ts_cmd = sys.argv[7:]
 
 benchmarks = [
     ("Queue", os.path.join(root_dir, "benchmarks/queue/Queue.tla"), 44044),
@@ -79,6 +82,7 @@ worker_counts = [1, 4]
 STATS_RE = re.compile(r"(\d+)\s+states generated,\s+(\d+)\s+distinct states found")
 RSS_RE = re.compile(r"(\d+)\s+maximum resident set size")
 REAL_RE = re.compile(r"(\d+(?:\.\d+)?)\s+real")
+COMPILE_RE = re.compile(r"Compiled\s+.+?\s+->\s+.+?\s+in\s+(\d+)ms")
 
 
 def run_once(cmd):
@@ -144,6 +148,32 @@ def measure(cmd, expected_distinct, label):
     }
 
 
+aot_bins = {}
+aot_compile_ms = {}
+if aot_mode and not tla_ts_only:
+    tla_blood_bin = os.path.join(root_dir, "tla-blood")
+    for name, spec_path, _ in benchmarks:
+        out_bin = f"/tmp/tla-blood-aot-{name}"
+        if os.path.exists(out_bin):
+            os.remove(out_bin)
+        t0 = time.perf_counter_ns()
+        proc = subprocess.run(
+            [tla_blood_bin, "-compile", out_bin, spec_path],
+            capture_output=True,
+            text=True,
+            cwd=root_dir,
+        )
+        t1 = time.perf_counter_ns()
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"AOT compile failed for {name} (exit {proc.returncode}):\n{proc.stdout}\n{proc.stderr}"
+            )
+        m = COMPILE_RE.search(proc.stdout)
+        compile_ms = float(m.group(1)) if m else (t1 - t0) / 1_000_000.0
+        aot_bins[name] = out_bin
+        aot_compile_ms[name] = compile_ms
+        print(f"AOT compiled {name} -> {out_bin} in {compile_ms:.0f}ms", file=sys.stderr)
+
 rows = []
 for name, spec_path, expected in benchmarks:
     for workers in worker_counts:
@@ -151,7 +181,7 @@ for name, spec_path, expected in benchmarks:
         ts_res = measure(ts_cmd, expected, f"{tla_ts_label} {name} (w={workers})")
 
         if tla_ts_only:
-            rows.append((name, workers, expected, None, ts_res))
+            rows.append((name, workers, expected, None, None, ts_res))
         else:
             bl_cmd = [os.path.join(root_dir, "tla-blood"), spec_path, "-workers", str(workers)]
             if no_packed:
@@ -162,24 +192,51 @@ for name, spec_path, expected in benchmarks:
                 f"Distinct count mismatch for {name} (w={workers}): "
                 f"tla-blood={bl_res['distinct']} vs tla-ts={ts_res['distinct']} vs expected={expected}"
             )
-            rows.append((name, workers, expected, bl_res, ts_res))
+            aot_res = None
+            if aot_mode:
+                aot_cmd = [aot_bins[name], "-workers", str(workers)]
+                aot_res = measure(aot_cmd, expected, f"tla-blood (AOT) {name} (w={workers})")
+                assert aot_res["distinct"] == expected, (
+                    f"AOT distinct count mismatch for {name} (w={workers}): "
+                    f"aot={aot_res['distinct']} vs expected={expected}"
+                )
+            rows.append((name, workers, expected, aot_res, bl_res, ts_res))
 
 mode_desc = "tla-blood (-no-packed)" if no_packed else "tla-blood (packed)"
-print(f"Benchmark config: median of {runs} runs, wall time + /usr/bin/time -l peak RSS, engine = {mode_desc}, baseline = {tla_ts_label}\n")
-
-if tla_ts_only:
+if aot_mode and not tla_ts_only:
+    compile_summary = ", ".join(
+        f"{name} = {aot_compile_ms[name]:.0f}ms" for name, _, _ in benchmarks
+    )
+    print(
+        f"Benchmark config: median of {runs} runs, wall time + /usr/bin/time -l peak RSS, "
+        f"AOT vs {mode_desc} vs {tla_ts_label}"
+    )
+    print(f"AOT compile times (--release --opt 3): {compile_summary}\n")
+    print(
+        "| Benchmark | Workers | Distinct States | AOT (ms) | Packed (ms) | tla-ts (ms) | AOT vs tla-ts | AOT vs Packed | AOT RSS (MB) | Packed RSS (MB) | tla-ts RSS (MB) |"
+    )
+    print("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+    for name, workers, expected, aot_res, bl_res, ts_res in rows:
+        vs_ts = ts_res["wall_ms"] / aot_res["wall_ms"] if aot_res["wall_ms"] > 0 else 0.0
+        vs_packed = bl_res["wall_ms"] / aot_res["wall_ms"] if aot_res["wall_ms"] > 0 else 0.0
+        print(
+            f"| {name} | {workers} | {expected:,} | {aot_res['wall_ms']:.1f} | {bl_res['wall_ms']:.1f} | {ts_res['wall_ms']:.1f} | {vs_ts:.2f}x | {vs_packed:.2f}x | {aot_res['rss_mb']:.1f} | {bl_res['rss_mb']:.1f} | {ts_res['rss_mb']:.1f} |"
+        )
+elif tla_ts_only:
+    print(f"Benchmark config: median of {runs} runs, wall time + /usr/bin/time -l peak RSS, baseline = {tla_ts_label}\n")
     print("| Benchmark | Workers | Distinct States | tla-ts Wall (ms) | tla-ts RSS (MB) |")
     print("|---|---:|---:|---:|---:|")
-    for name, workers, expected, _, ts_res in rows:
+    for name, workers, expected, _, _, ts_res in rows:
         print(
             f"| {name} | {workers} | {expected:,} | {ts_res['wall_ms']:.1f} | {ts_res['rss_mb']:.1f} |"
         )
 else:
+    print(f"Benchmark config: median of {runs} runs, wall time + /usr/bin/time -l peak RSS, engine = {mode_desc}, baseline = {tla_ts_label}\n")
     print(
         "| Benchmark | Workers | Distinct States | tla-blood (ms) | tla-ts (ms) | Speedup | tla-blood RSS (MB) | tla-ts RSS (MB) | RSS Ratio |"
     )
     print("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
-    for name, workers, expected, bl_res, ts_res in rows:
+    for name, workers, expected, _, bl_res, ts_res in rows:
         speedup = ts_res["wall_ms"] / bl_res["wall_ms"] if bl_res["wall_ms"] > 0 else 0.0
         rss_ratio = ts_res["rss_mb"] / bl_res["rss_mb"] if bl_res["rss_mb"] > 0 else 0.0
         print(

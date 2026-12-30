@@ -1,0 +1,894 @@
+namespace tla_blood
+
+/// Failure category returned by `validate_trace_ndjson`.
+@derive(Eq, Show)
+pub enum TraceErrorKind {
+    EmptyTrace
+    ParseError
+    MissingVar(str)
+    InitMismatch
+    InvalidTransition
+    InvariantViolated(str)
+    ConstraintViolated
+    EvalFailure
+}
+
+/// Result of validating an NDJSON state trace against a compiled TLA+ specification.
+@derive(Eq, Show)
+pub struct TraceResult {
+    pub ok: bool
+    pub steps_checked: u64
+    pub error_step: u64
+    pub kind: Option<TraceErrorKind>
+    pub message: str
+}
+
+priv struct DecodeError {
+    msg: str
+}
+
+priv enum ValSchema {
+    Any
+    Bool
+    Int
+    Str
+    Model
+    Seq(Box<ValSchema>)
+    Set(Box<ValSchema>)
+    Func(Box<ValSchema>, Box<ValSchema>)
+    Record(Vec<str>, Vec<ValSchema>, Box<ValSchema>)
+}
+
+// ============================================================================
+// State Equality & Formatting Helpers
+// ============================================================================
+
+priv fn eq_state(a: [Val], b: [Val]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if !eq_val(a[i], b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn state_in_list(target: [Val], states: [Vec<Val>]) -> bool {
+    for st in states {
+        if eq_state(target, st) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn format_state_brief(cm: CompiledModule, state: [Val]) -> str {
+    let out = "{"
+    let n = cm.var_names.len()
+    for i in 0..n {
+        if i > 0 {
+            out.push(", ")
+        }
+        out.push(cm.var_names[i])
+        out.push(" = ")
+        if i < state.len() {
+            out.push(format_val(state[i], cm.interner))
+        } else {
+            out.push("<missing>")
+        }
+    }
+    out.push("}")
+    out
+}
+
+// ============================================================================
+// Schema Inference (from Init states + TypeOK / Invariants)
+// ============================================================================
+
+priv fn find_record_field(names: [str], target: str) -> Option<u64> {
+    for i in 0..names.len() {
+        if names[i] == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn merge_record_schemas(
+    n1: [str],
+    s1: [ValSchema],
+    d1: ValSchema,
+    n2: [str],
+    s2: [ValSchema],
+    d2: ValSchema,
+) -> ValSchema {
+    let out_names: Vec<str> = Vec.with_capacity(n1.len() + n2.len())
+    let out_schemas: Vec<ValSchema> = Vec.with_capacity(n1.len() + n2.len())
+    for i in 0..n1.len() {
+        out_names.push(n1[i].clone())
+        out_schemas.push(s1[i].clone())
+    }
+    for j in 0..n2.len() {
+        if find_record_field(out_names, n2[j]) is .Some(idx) {
+            let merged = merge_schema(out_schemas[idx], s2[j])
+            out_schemas[idx] = move merged
+        } else {
+            out_names.push(n2[j].clone())
+            out_schemas.push(s2[j].clone())
+        }
+    }
+    .Record(move out_names, move out_schemas, Box.new(merge_schema(d1, d2)))
+}
+
+priv fn merge_schema(a: ValSchema, b: ValSchema) -> ValSchema {
+    match (a, b) {
+        (.Any, x) => x.clone(),
+        (x, .Any) => x.clone(),
+        (.Bool, .Bool) => .Bool,
+        (.Int, .Int) => .Int,
+        (.Str, .Str) => .Str,
+        (.Model, .Model) => .Model,
+        (.Seq(e1), .Seq(e2)) => .Seq(Box.new(merge_schema(e1.view(), e2.view()))),
+        (.Set(e1), .Set(e2)) => .Set(Box.new(merge_schema(e1.view(), e2.view()))),
+        (.Func(k1, v1), .Func(k2, v2)) => {
+            .Func(
+                Box.new(merge_schema(k1.view(), k2.view())),
+                Box.new(merge_schema(v1.view(), v2.view())),
+            )
+        },
+        (.Record(n1, s1, d1), .Record(n2, s2, d2)) => {
+            merge_record_schemas(n1, s1, d1.view(), n2, s2, d2.view())
+        },
+        (.Record(names, schemas, def_s), .Func(k, v)) => {
+            let kv = k.view().to_owned()
+            let vv = v.view().to_owned()
+            if kv is .Any || kv is .Str {
+                if names.is_empty() {
+                    .Func(Box.new(move kv), Box.new(move vv))
+                } else {
+                    let out_schemas: Vec<ValSchema> = Vec.with_capacity(schemas.len())
+                    for s in schemas {
+                        out_schemas.push(merge_schema(s, vv))
+                    }
+                    let out_def = merge_schema(def_s.view(), vv)
+                    .Record(names.clone(), move out_schemas, Box.new(move out_def))
+                }
+            } else {
+                .Any
+            }
+        },
+        (.Func(k, v), .Record(names, schemas, def_s)) => {
+            let kv = k.view().to_owned()
+            let vv = v.view().to_owned()
+            if kv is .Any || kv is .Str {
+                if names.is_empty() {
+                    .Func(Box.new(move kv), Box.new(move vv))
+                } else {
+                    let out_schemas: Vec<ValSchema> = Vec.with_capacity(schemas.len())
+                    for s in schemas {
+                        out_schemas.push(merge_schema(vv, s))
+                    }
+                    let out_def = merge_schema(vv, def_s.view())
+                    .Record(names.clone(), move out_schemas, Box.new(move out_def))
+                }
+            } else {
+                .Any
+            }
+        },
+        _ => .Any,
+    }
+}
+
+priv fn schema_from_val(v: Val) -> ValSchema {
+    match v {
+        .Bool(_) => .Bool,
+        .Int(_) => .Int,
+        .Str(_) => .Str,
+        .ModelVal(_) => .Model,
+        .Seq(elems) => {
+            let elem_s = ValSchema.Any
+            for e in elems {
+                elem_s = merge_schema(elem_s, schema_from_val(e))
+            }
+            .Seq(Box.new(move elem_s))
+        },
+        .Set(elems) => {
+            let elem_s = ValSchema.Any
+            for e in elems {
+                elem_s = merge_schema(elem_s, schema_from_val(e))
+            }
+            .Set(Box.new(move elem_s))
+        },
+        .Interval(_, _) => .Set(Box.new(.Int)),
+        .Func(keys, vals) => {
+            if keys.is_empty() {
+                return .Func(Box.new(.Any), Box.new(.Any))
+            }
+            let all_str = for k in keys {
+                if !(k is .Str(_)) {
+                    break false
+                }
+            } else {
+                true
+            }
+            if all_str {
+                let names: Vec<str> = Vec.with_capacity(keys.len())
+                let fschemas: Vec<ValSchema> = Vec.with_capacity(vals.len())
+                for i in 0..keys.len() {
+                    if keys[i] is .Str(fname) {
+                        names.push(fname.clone())
+                        fschemas.push(schema_from_val(vals[i]))
+                    }
+                }
+                .Record(move names, move fschemas, Box.new(.Any))
+            } else {
+                let ks = ValSchema.Any
+                let vs = ValSchema.Any
+                for k in keys {
+                    ks = merge_schema(ks, schema_from_val(k))
+                }
+                for val in vals {
+                    vs = merge_schema(vs, schema_from_val(val))
+                }
+                .Func(Box.new(move ks), Box.new(move vs))
+            }
+        },
+    }
+}
+
+priv fn schema_of_set_elems(v: Val) -> ValSchema {
+    match v {
+        .Set(elems) => {
+            let out = ValSchema.Any
+            for e in elems {
+                out = merge_schema(out, schema_from_val(e))
+            }
+            out
+        },
+        .Interval(_, _) => .Int,
+        _ => .Any,
+    }
+}
+
+priv fn infer_expr_val_schema(
+    cm: CompiledModule,
+    expr_id: u32,
+    sample_state: [Val],
+    depth: u32,
+    mut scratch: EvalScratch,
+) -> ValSchema {
+    if depth >= 12 {
+        return .Any
+    }
+    match cm.exprs[expr_id.to_u64()] {
+        .Lit(v) => schema_from_val(v),
+        .Tuple(items) => {
+            let es = ValSchema.Any
+            for it in items {
+                es = merge_schema(es, infer_expr_val_schema(cm, it, sample_state, depth + 1, mut scratch))
+            }
+            .Seq(Box.new(move es))
+        },
+        .Record(fields) => {
+            let names: Vec<str> = Vec.with_capacity(fields.len())
+            let schemas: Vec<ValSchema> = Vec.with_capacity(fields.len())
+            for f in fields {
+                names.push(f.name.clone())
+                schemas.push(infer_expr_val_schema(cm, f.expr, sample_state, depth + 1, mut scratch))
+            }
+            .Record(move names, move schemas, Box.new(.Any))
+        },
+        .SetEnum(items) => {
+            let es = ValSchema.Any
+            for it in items {
+                es = merge_schema(es, infer_expr_val_schema(cm, it, sample_state, depth + 1, mut scratch))
+            }
+            .Set(Box.new(move es))
+        },
+        .CallOp(op_id, args) => {
+            if args.is_empty() {
+                let op = cm.ops[op_id.to_u64()]
+                infer_expr_val_schema(cm, op.body, sample_state, depth + 1, mut scratch)
+            } else {
+                .Any
+            }
+        },
+        .Local(_) => .Any,
+        _ => {
+            if !sample_state.is_empty() {
+                scratch.locals.clear()
+                let ev = try eval_expr(cm, expr_id, sample_state, false, 0, Option.None, mut scratch)
+                if ev is .Ok(v) {
+                    return schema_from_val(v)
+                }
+            }
+            .Any
+        },
+    }
+}
+
+priv fn infer_member_schema(
+    cm: CompiledModule,
+    set_expr_id: u32,
+    sample_state: [Val],
+    depth: u32,
+    mut scratch: EvalScratch,
+) -> ValSchema {
+    if depth >= 12 {
+        return .Any
+    }
+    match cm.exprs[set_expr_id.to_u64()] {
+        .Lit(v) => schema_of_set_elems(v),
+        .BuiltinSet(bs) => {
+            match bs {
+                .Nat | .Int => .Int,
+                .Boolean => .Bool,
+                .String => .Str,
+            }
+        },
+        .SeqSet(inner_id) => {
+            .Seq(Box.new(infer_member_schema(cm, inner_id, sample_state, depth + 1, mut scratch)))
+        },
+        .FuncSet(dom_id, rng_id) => {
+            let ks = infer_member_schema(cm, dom_id, sample_state, depth + 1, mut scratch)
+            let vs = infer_member_schema(cm, rng_id, sample_state, depth + 1, mut scratch)
+            .Func(Box.new(move ks), Box.new(move vs))
+        },
+        .RecordSet(fields) => {
+            let names: Vec<str> = Vec.with_capacity(fields.len())
+            let schemas: Vec<ValSchema> = Vec.with_capacity(fields.len())
+            for f in fields {
+                names.push(f.name.clone())
+                schemas.push(infer_member_schema(cm, f.expr, sample_state, depth + 1, mut scratch))
+            }
+            .Record(move names, move schemas, Box.new(.Any))
+        },
+        .Unary(op, inner_id) => {
+            if op == .Subset {
+                .Set(Box.new(infer_member_schema(cm, inner_id, sample_state, depth + 1, mut scratch)))
+            } else if op == .Union {
+                let inner = infer_member_schema(cm, inner_id, sample_state, depth + 1, mut scratch)
+                if inner is .Set(elem) {
+                    elem.view().to_owned()
+                } else {
+                    .Any
+                }
+            } else {
+                .Any
+            }
+        },
+        .Bin(op, lhs_id, rhs_id) => {
+            if op == .DotDot {
+                .Int
+            } else if op == .Cup || op == .Cap {
+                let ls = infer_member_schema(cm, lhs_id, sample_state, depth + 1, mut scratch)
+                let rs = infer_member_schema(cm, rhs_id, sample_state, depth + 1, mut scratch)
+                merge_schema(ls, rs)
+            } else if op == .SetMinus {
+                infer_member_schema(cm, lhs_id, sample_state, depth + 1, mut scratch)
+            } else {
+                .Any
+            }
+        },
+        .SetEnum(items) => {
+            let out = ValSchema.Any
+            for it in items {
+                out = merge_schema(out, infer_expr_val_schema(cm, it, sample_state, depth + 1, mut scratch))
+            }
+            out
+        },
+        .SetFilter(_, dom_id, _) => {
+            infer_member_schema(cm, dom_id, sample_state, depth + 1, mut scratch)
+        },
+        .CallOp(op_id, args) => {
+            if args.is_empty() {
+                let op = cm.ops[op_id.to_u64()]
+                infer_member_schema(cm, op.body, sample_state, depth + 1, mut scratch)
+            } else {
+                .Any
+            }
+        },
+        .Local(_) => .Any,
+        _ => {
+            if !sample_state.is_empty() {
+                scratch.locals.clear()
+                let ev = try eval_expr(cm, set_expr_id, sample_state, false, 0, Option.None, mut scratch)
+                if ev is .Ok(v) {
+                    return schema_of_set_elems(v)
+                }
+            }
+            .Any
+        },
+    }
+}
+
+priv fn collect_predicate_schemas(
+    cm: CompiledModule,
+    expr_id: u32,
+    sample_state: [Val],
+    depth: u32,
+    mut scratch: EvalScratch,
+    mut schemas: Vec<ValSchema>,
+) {
+    if depth >= 12 {
+        return
+    }
+    match cm.exprs[expr_id.to_u64()] {
+        .AndList(items) => {
+            for id in items {
+                collect_predicate_schemas(cm, id, sample_state, depth + 1, mut scratch, mut schemas)
+            }
+        },
+        .Bin(op, lhs_id, rhs_id) => {
+            if op == .And {
+                collect_predicate_schemas(cm, lhs_id, sample_state, depth + 1, mut scratch, mut schemas)
+                collect_predicate_schemas(cm, rhs_id, sample_state, depth + 1, mut scratch, mut schemas)
+            } else if op == .In {
+                if cm.exprs[lhs_id.to_u64()] is .Var(slot) {
+                    let s = infer_member_schema(cm, rhs_id, sample_state, depth + 1, mut scratch)
+                    let idx = slot.to_u64()
+                    if idx < schemas.len() {
+                        schemas[idx] = merge_schema(schemas[idx], s)
+                    }
+                }
+            } else if op == .Subseteq {
+                if cm.exprs[lhs_id.to_u64()] is .Var(slot) {
+                    let elem = infer_member_schema(cm, rhs_id, sample_state, depth + 1, mut scratch)
+                    let idx = slot.to_u64()
+                    if idx < schemas.len() {
+                        schemas[idx] = merge_schema(schemas[idx], .Set(Box.new(move elem)))
+                    }
+                }
+            }
+        },
+        .CallOp(op_id, args) => {
+            if args.is_empty() {
+                let op = cm.ops[op_id.to_u64()]
+                collect_predicate_schemas(cm, op.body, sample_state, depth + 1, mut scratch, mut schemas)
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn infer_var_schemas(
+    cm: CompiledModule,
+    init_states: [Vec<Val>],
+    mut scratch: EvalScratch,
+) -> Vec<ValSchema> {
+    let schemas: Vec<ValSchema> = Vec.filled(cm.num_vars, ValSchema.Any)
+
+    // 1. Infer baseline schemas from Init states (distinguishes Seq vs Set, Func keys, etc.)
+    let init_limit = if init_states.len() > 256 { 256 } else { init_states.len() }
+    for si in 0..init_limit {
+        let st = init_states[si]
+        for vi in 0..cm.num_vars {
+            if vi < st.len() {
+                schemas[vi] = merge_schema(schemas[vi], schema_from_val(st[vi]))
+            }
+        }
+    }
+
+    let empty_sample: Vec<Val> = []
+    let sample_state: [Val] = if !init_states.is_empty() {
+        init_states[0].view_of()
+    } else {
+        empty_sample.view_of()
+    }
+
+    // 2. Enrich with invariants (e.g. TypeOK) and common type-invariant operators even when
+    //    TypeOK is not explicitly listed under INVARIANT in the .cfg file.
+    for inv in cm.invariants {
+        collect_predicate_schemas(cm, inv.expr, sample_state, 0, mut scratch, mut schemas)
+    }
+    for op in cm.ops {
+        if op.param_count == 0 && (op.name == "TypeOK" || op.name == "TypeInv" || op.name == "TypeInvariant") {
+            collect_predicate_schemas(cm, op.body, sample_state, 0, mut scratch, mut schemas)
+        }
+    }
+
+    schemas
+}
+
+// ============================================================================
+// JSON -> TLA+ Val Decoding
+// ============================================================================
+
+priv fn decode_json_key(
+    key: str,
+    key_schema: ValSchema,
+    interner: ModelInterner,
+) -> Val {
+    match key_schema {
+        .Str => .Str(key.clone()),
+        .Model => {
+            if interner.lookup.lookup(key) is .Some(id) {
+                .ModelVal(id)
+            } else {
+                .Str(key.clone())
+            }
+        },
+        .Int => {
+            let parsed: Option<i64> = try std.num.parse_i64(key)
+            if parsed is .Some(n) {
+                .Int(n)
+            } else {
+                .Str(key.clone())
+            }
+        },
+        .Bool => {
+            if key == "true" || key == "TRUE" {
+                .Bool(true)
+            } else if key == "false" || key == "FALSE" {
+                .Bool(false)
+            } else {
+                .Str(key.clone())
+            }
+        },
+        _ => .Str(key.clone()),
+    }
+}
+
+priv fn all_keys_are_models(keys: buf<str>, interner: ModelInterner) -> bool {
+    if keys.len() == 0 {
+        return false
+    }
+    for i in 0..keys.len() {
+        if interner.lookup.lookup(keys[i]).is_none() {
+            return false
+        }
+    }
+    true
+}
+
+priv fn all_keys_are_ints(keys: buf<str>) -> bool {
+    if keys.len() == 0 {
+        return false
+    }
+    for i in 0..keys.len() {
+        let parsed: Option<i64> = try std.num.parse_i64(keys[i])
+        if parsed.is_none() {
+            return false
+        }
+    }
+    true
+}
+
+priv fn decode_json_val(
+    jv: std.json.Value,
+    schema: ValSchema,
+    interner: ModelInterner,
+) -> Val fails { DecodeError } {
+    match jv {
+        .Null => fail DecodeError { msg: "JSON null is not a valid TLA+ value" },
+        .Bool { value } => .Bool(value),
+        .Number { value } => {
+            let .Some(n) = jv.as_i64() else {
+                fail DecodeError { msg: "expected 64-bit integer, got '${value.text}'" }
+            }
+            .Int(n)
+        },
+        .Str { value } => {
+            match schema {
+                .Str => .Str(value.clone()),
+                .Model => {
+                    if interner.lookup.lookup(value) is .Some(id) {
+                        .ModelVal(id)
+                    } else {
+                        .Str(value.clone())
+                    }
+                },
+                .Any => {
+                    if interner.lookup.lookup(value) is .Some(id) {
+                        .ModelVal(id)
+                    } else {
+                        .Str(value.clone())
+                    }
+                },
+                _ => .Str(value.clone()),
+            }
+        },
+        .List { items } => {
+            match schema {
+                .Set(elem_schema) => {
+                    let es = elem_schema.view().to_owned()
+                    let elems: Vec<Val> = Vec.with_capacity(items.len())
+                    for i in 0..items.len() {
+                        elems.push(decode_json_val(items[i], es, interner)?)
+                    }
+                    val_set_from_vec(move elems)
+                },
+                .Seq(elem_schema) => {
+                    let es = elem_schema.view().to_owned()
+                    let elems: Vec<Val> = Vec.with_capacity(items.len())
+                    for i in 0..items.len() {
+                        elems.push(decode_json_val(items[i], es, interner)?)
+                    }
+                    .Seq(move elems)
+                },
+                _ => {
+                    let elems: Vec<Val> = Vec.with_capacity(items.len())
+                    for i in 0..items.len() {
+                        elems.push(decode_json_val(items[i], .Any, interner)?)
+                    }
+                    .Seq(move elems)
+                },
+            }
+        },
+        .Object { keys, values } => {
+            // Explicit overrides: {"$model": "a"}, {"$set": [...]}, {"$str": "literal"}
+            if keys.len() == 1 {
+                let k0 = keys[0]
+                if k0 == "$$model" {
+                    let .Some(mname) = values[0].as_str() else {
+                        fail DecodeError { msg: "explicit $$model value must be a JSON string" }
+                    }
+                    let .Some(id) = interner.lookup.lookup(mname) else {
+                        fail DecodeError { msg: "unknown model value '$mname' in $$model override" }
+                    }
+                    return .ModelVal(id)
+                }
+                if k0 == "$$set" {
+                    let .List { items } = values[0] else {
+                        fail DecodeError { msg: "explicit $$set value must be a JSON array" }
+                    }
+                    let elem_schema = match schema {
+                        .Set(es) => es.view().to_owned(),
+                        _ => ValSchema.Any,
+                    }
+                    let elems: Vec<Val> = Vec.with_capacity(items.len())
+                    for i in 0..items.len() {
+                        elems.push(decode_json_val(items[i], elem_schema, interner)?)
+                    }
+                    return val_set_from_vec(move elems)
+                }
+                if k0 == "$$str" {
+                    let .Some(sval) = values[0].as_str() else {
+                        fail DecodeError { msg: "explicit $$str value must be a JSON string" }
+                    }
+                    return .Str(move sval)
+                }
+            }
+
+            let out_keys: Vec<Val> = Vec.with_capacity(keys.len())
+            let out_vals: Vec<Val> = Vec.with_capacity(values.len())
+            match schema {
+                .Record(fnames, fschemas, def_schema) => {
+                    let ds = def_schema.view().to_owned()
+                    for i in 0..keys.len() {
+                        let k = keys[i]
+                        out_keys.push(.Str(k.clone()))
+                        if find_record_field(fnames, k) is .Some(idx) {
+                            out_vals.push(decode_json_val(values[i], fschemas[idx], interner)?)
+                        } else {
+                            out_vals.push(decode_json_val(values[i], ds, interner)?)
+                        }
+                    }
+                },
+                .Func(kschema, vschema) => {
+                    let kv = kschema.view().to_owned()
+                    let vv = vschema.view().to_owned()
+                    let inferred_k = if kv is .Any {
+                        if all_keys_are_models(keys, interner) {
+                            ValSchema.Model
+                        } else if all_keys_are_ints(keys) {
+                            ValSchema.Int
+                        } else {
+                            ValSchema.Str
+                        }
+                    } else {
+                        move kv
+                    }
+                    for i in 0..keys.len() {
+                        out_keys.push(decode_json_key(keys[i], inferred_k, interner))
+                        out_vals.push(decode_json_val(values[i], vv, interner)?)
+                    }
+                },
+                _ => {
+                    let inferred_k = if all_keys_are_models(keys, interner) {
+                        ValSchema.Model
+                    } else if all_keys_are_ints(keys) {
+                        ValSchema.Int
+                    } else {
+                        ValSchema.Str
+                    }
+                    for i in 0..keys.len() {
+                        out_keys.push(decode_json_key(keys[i], inferred_k, interner))
+                        out_vals.push(decode_json_val(values[i], .Any, interner)?)
+                    }
+                },
+            }
+            val_func_from_pairs(move out_keys, move out_vals)
+        },
+    }
+}
+
+// ============================================================================
+// Public NDJSON Trace Validation Entrypoint
+// ============================================================================
+
+priv fn trace_fail(
+    steps_checked: u64,
+    error_step: u64,
+    move kind: TraceErrorKind,
+    move message: str,
+) -> TraceResult {
+    TraceResult {
+        ok: false,
+        steps_checked,
+        error_step,
+        kind: .Some(move kind),
+        message: move message,
+    }
+}
+
+/// Validates an NDJSON state trace (one JSON object per non-empty line) against `cm`.
+///
+/// - Step 1 must match a state produced by `eval_init(cm)`.
+/// - Each step `k >= 2` must be either a stuttering step (`curr == prev`, matching `[Next]_vars`)
+///   or a valid successor produced by `eval_next(cm, prev)`.
+/// - Every step must satisfy `check_constraints` and `check_invariants`.
+pub fn validate_trace_ndjson(cm: CompiledModule, ndjson: str) -> TraceResult {
+    let lines: Vec<str> = []
+    for raw in ndjson.lines() {
+        let trimmed = raw.trim()
+        if !trimmed.is_empty() {
+            lines.push(move trimmed)
+        }
+    }
+    if lines.is_empty() {
+        return trace_fail(0, 0, .EmptyTrace, "trace is empty (no JSON state lines found)")
+    }
+
+    let scratch = EvalScratch.new(cm.num_vars)
+    let init_states: Vec<Vec<Val>> = []
+    match try eval_init(cm, mut scratch, mut init_states) {
+        .Ok(_) => {},
+        .Err(e) => {
+            return trace_fail(0, 1, .EvalFailure, "failed evaluating Init: ${e.msg}")
+        },
+    }
+
+    let schemas = infer_var_schemas(cm, init_states, mut scratch)
+    let prev_state: Vec<Val> = []
+    let succs: Vec<Vec<Val>> = Vec.with_capacity(32)
+    let steps_checked: u64 = 0
+
+    for idx in 0..lines.len() {
+        let step = idx + 1
+        let line = lines[idx]
+
+        let jv = std.json.Value.parse(line) catch {
+            std.json.Bad { .. } => {
+                return trace_fail(steps_checked, step, .ParseError, "step $step: malformed JSON")
+            }
+        }
+        if !jv.is_object() {
+            return trace_fail(
+                steps_checked,
+                step,
+                .ParseError,
+                "step $step: expected a JSON object mapping state variables",
+            )
+        }
+
+        let curr: Vec<Val> = Vec.with_capacity(cm.num_vars)
+        for vi in 0..cm.num_vars {
+            let vname = cm.var_names[vi]
+            let .Some(field_val) = jv.get_view(vname) else {
+                return trace_fail(
+                    steps_checked,
+                    step,
+                    .MissingVar(vname.clone()),
+                    "step $step: missing required variable '$vname'",
+                )
+            }
+            let decoded = decode_json_val(field_val, schemas[vi], cm.interner) catch {
+                DecodeError { msg } => {
+                    return trace_fail(
+                        steps_checked,
+                        step,
+                        .ParseError,
+                        "step $step variable '$vname': $msg",
+                    )
+                }
+            }
+            curr.push(move decoded)
+        }
+
+        // Check Init (step 1) or [Next]_vars transition (step >= 2)
+        if step == 1 {
+            if !state_in_list(curr, init_states) {
+                let sdesc = format_state_brief(cm, curr)
+                return trace_fail(
+                    0,
+                    1,
+                    .InitMismatch,
+                    "step 1: state does not satisfy Init: $sdesc",
+                )
+            }
+        } else {
+            if !eq_state(prev_state, curr) {
+                succs.clear()
+                match try eval_next(cm, prev_state, mut scratch, mut succs) {
+                    .Ok(_) => {},
+                    .Err(e) => {
+                        return trace_fail(
+                            steps_checked,
+                            step,
+                            .EvalFailure,
+                            "step $step: failed evaluating Next: ${e.msg}",
+                        )
+                    },
+                }
+                if !state_in_list(curr, succs) {
+                    let prev_desc = format_state_brief(cm, prev_state)
+                    let curr_desc = format_state_brief(cm, curr)
+                    return trace_fail(
+                        steps_checked,
+                        step,
+                        .InvalidTransition,
+                        "step ${step - 1} -> $step: invalid transition (checked ${succs.len()} Next successors): $prev_desc -> $curr_desc",
+                    )
+                }
+            }
+        }
+
+        // Check state constraints
+        let con_ok = match try check_constraints(cm, curr, mut scratch) {
+            .Ok(b) => b,
+            .Err(e) => {
+                return trace_fail(
+                    steps_checked,
+                    step,
+                    .EvalFailure,
+                    "step $step: failed evaluating CONSTRAINT: ${e.msg}",
+                )
+            },
+        }
+        if !con_ok {
+            let sdesc = format_state_brief(cm, curr)
+            return trace_fail(
+                steps_checked,
+                step,
+                .ConstraintViolated,
+                "step $step: state constraint violated: $sdesc",
+            )
+        }
+
+        // Check invariants
+        match try check_invariants(cm, curr, mut scratch) {
+            .Ok(.Some(inv_name)) => {
+                let sdesc = format_state_brief(cm, curr)
+                return trace_fail(
+                    steps_checked,
+                    step,
+                    .InvariantViolated(inv_name.clone()),
+                    "step $step: invariant $inv_name violated: $sdesc",
+                )
+            },
+            .Ok(.None) => {},
+            .Err(e) => {
+                return trace_fail(
+                    steps_checked,
+                    step,
+                    .EvalFailure,
+                    "step $step: failed evaluating INVARIANT: ${e.msg}",
+                )
+            },
+        }
+
+        steps_checked = step
+        prev_state = move curr
+    }
+
+    TraceResult {
+        ok: true,
+        steps_checked,
+        error_step: 0,
+        kind: .None,
+        message: "Trace valid ($steps_checked steps verified)",
+    }
+}

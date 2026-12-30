@@ -1,0 +1,3081 @@
+namespace tla_blood
+
+/// Precomputed variable metadata used during AOT Blood code generation.
+@derive(Copy)
+priv struct AotVarMeta {
+    word_idx: u64
+    num_words: u64
+    cap_len: u64
+    val_lo: i64
+    val_hi: i64
+    full_mask: u64
+}
+
+/// Static usage summary for a `PackedProgram` so the emitted `.blood` file
+/// contains zero dead helper functions and passes `blood lint` with 0 findings.
+priv struct AotUsage {
+    used_tables: Vec<bool>
+    uses_div: bool
+    uses_mod: bool
+    uses_word_index: bool
+    has_constraints: bool
+    active_invariants: Vec<u64>
+}
+
+@derive(Copy, Eq)
+priv enum EmitMode {
+    Single
+    Parallel
+    Collect
+}
+
+priv struct CodeBuf {
+    out: str
+    indent: u64
+    next_tmp: u64
+}
+
+priv fn code_buf_new() -> CodeBuf {
+    CodeBuf {
+        out: "",
+        indent: 0,
+        next_tmp: 0,
+    }
+}
+
+priv fn cb_line(mut cb: CodeBuf, s: str) {
+    if !s.is_empty() {
+        for _ in 0..cb.indent {
+            cb.out.push("    ")
+        }
+        cb.out.push(s)
+    }
+    cb.out.push("\n")
+}
+
+priv fn cb_fresh(mut cb: CodeBuf, prefix: str) -> str {
+    let id = cb.next_tmp
+    cb.next_tmp += 1
+    "${prefix}_${id}"
+}
+
+priv fn aot_scalar_bounds(kind: ScalarKind) -> (i64, i64) {
+    match kind {
+        .Bool => (0, 1),
+        .Enum(vals) => {
+            if vals.is_empty() {
+                (0, -1)
+            } else {
+                (0, vals.len().to_i64() - 1)
+            }
+        },
+        .IntRange(lo, hi) => (lo, hi),
+    }
+}
+
+priv fn build_aot_var_metas(layout: PackedLayout) -> Vec<AotVarMeta> {
+    let metas: Vec<AotVarMeta> = Vec.with_capacity(layout.vars.len())
+    for v in layout.vars {
+        match v {
+            .Scalar { kind, word_idx } => {
+                let (lo, hi) = aot_scalar_bounds(kind)
+                metas.push(AotVarMeta {
+                    word_idx,
+                    num_words: 1,
+                    cap_len: 0,
+                    val_lo: lo,
+                    val_hi: hi,
+                    full_mask: 0,
+                })
+            },
+            .BitSet { universe, word_idx } => {
+                let ulen = universe.len()
+                metas.push(AotVarMeta {
+                    word_idx,
+                    num_words: 1,
+                    cap_len: ulen,
+                    val_lo: 0,
+                    val_hi: 0,
+                    full_mask: packed_bitset_full_mask(ulen),
+                })
+            },
+            .DenseFunc { domain: _, domain_kind: _, range, word_idx, num_words, len } => {
+                let (lo, hi) = aot_scalar_bounds(range)
+                metas.push(AotVarMeta {
+                    word_idx,
+                    num_words,
+                    cap_len: len,
+                    val_lo: lo,
+                    val_hi: hi,
+                    full_mask: 0,
+                })
+            },
+            .BoundedSeq { elem_universe: _, elem_kind, max_len: _, cap_len, word_idx, num_words } => {
+                let (lo, hi) = aot_scalar_bounds(elem_kind)
+                metas.push(AotVarMeta {
+                    word_idx,
+                    num_words,
+                    cap_len,
+                    val_lo: lo,
+                    val_hi: hi,
+                    full_mask: 0,
+                })
+            },
+        }
+    }
+    metas
+}
+
+priv fn scan_expr_usage(prog: PackedProgram, eid: u32, mut usage: AotUsage) {
+    match prog.exprs[eid.to_u64()] {
+        .AlwaysTrue | .Const(_) | .Local(_) | .VarScalar(_) | .VarBitSet(_)
+        | .VarSeqLen(_) | .VarSeqHead(_) | .BitSetEqConst(_, _) => {},
+        .VarFuncAt(_, key_e) => scan_expr_usage(prog, key_e, mut usage),
+        .VarSeqAt(_, idx_e) => scan_expr_usage(prog, idx_e, mut usage),
+        .BitSetHas(_, bit_e) => scan_expr_usage(prog, bit_e, mut usage),
+        .LookupTable(tid, arg_e) => {
+            if tid.to_u64() < usage.used_tables.len() {
+                usage.used_tables[tid.to_u64()] = true
+            }
+            scan_expr_usage(prog, arg_e, mut usage)
+        },
+        .Unary(_, inner) => scan_expr_usage(prog, inner, mut usage),
+        .Bin(op, lhs, rhs) => {
+            if op == .Div {
+                usage.uses_div = true
+            } else if op == .Mod {
+                usage.uses_mod = true
+            }
+            scan_expr_usage(prog, lhs, mut usage)
+            scan_expr_usage(prog, rhs, mut usage)
+        },
+        .If(c, t, e) => {
+            scan_expr_usage(prog, c, mut usage)
+            scan_expr_usage(prog, t, mut usage)
+            scan_expr_usage(prog, e, mut usage)
+        },
+        .LetBind(_, val_e, body_e) => {
+            scan_expr_usage(prog, val_e, mut usage)
+            scan_expr_usage(prog, body_e, mut usage)
+        },
+        .ForallRange(_, _, _, body_e) | .ExistsRange(_, _, _, body_e) => {
+            scan_expr_usage(prog, body_e, mut usage)
+        },
+    }
+}
+
+priv fn scan_action_usage(prog: PackedProgram, aid: u32, mut usage: AotUsage) {
+    match prog.actions[aid.to_u64()] {
+        .Guard(e) => scan_expr_usage(prog, e, mut usage),
+        .Seq(steps) => {
+            for s in steps {
+                scan_action_usage(prog, s, mut usage)
+            }
+        },
+        .Choice(branches) => {
+            for b in branches {
+                scan_action_usage(prog, b, mut usage)
+            }
+        },
+        .ExistsRange(_, _, _, body) => scan_action_usage(prog, body, mut usage),
+        .ExistsTwo(_, e0, e1, body) => {
+            scan_expr_usage(prog, e0, mut usage)
+            scan_expr_usage(prog, e1, mut usage)
+            scan_action_usage(prog, body, mut usage)
+        },
+        .If(c, t, e) => {
+            scan_expr_usage(prog, c, mut usage)
+            scan_action_usage(prog, t, mut usage)
+            scan_action_usage(prog, e, mut usage)
+        },
+        .LetBind(_, val_e, body) => {
+            scan_expr_usage(prog, val_e, mut usage)
+            scan_action_usage(prog, body, mut usage)
+        },
+        .AssignScalar(_, val_e) => scan_expr_usage(prog, val_e, mut usage),
+        .AssignFuncExcept(_, key_e, val_e) => {
+            scan_expr_usage(prog, key_e, mut usage)
+            scan_expr_usage(prog, val_e, mut usage)
+        },
+        .AssignFuncMap(_, _, val_e) => scan_expr_usage(prog, val_e, mut usage),
+        .AssignBitSetInsert(_, bit_e) => scan_expr_usage(prog, bit_e, mut usage),
+        .AssignBitSetRemove(_, bit_e) => scan_expr_usage(prog, bit_e, mut usage),
+        .AssignBitSetExpr(_, mask_e) => scan_expr_usage(prog, mask_e, mut usage),
+        .AssignSeqAppend(_, elem_e) => scan_expr_usage(prog, elem_e, mut usage),
+        .AssignSeqTail(_) | .AssignSeqEmpty(_) => {},
+    }
+}
+
+priv fn analyze_usage(prog: PackedProgram, metas: [AotVarMeta]) -> AotUsage {
+    let used_tables = Vec.filled(prog.tables.len(), false)
+    let uses_word_index = false
+    for m in metas {
+        if m.num_words > 1 {
+            uses_word_index = true
+        }
+    }
+    let active_invariants: Vec<u64> = []
+    for i in 0..prog.invariants.len() {
+        let eid = prog.invariants[i].expr
+        if !(prog.exprs[eid.to_u64()] is .AlwaysTrue) {
+            active_invariants.push(i)
+        }
+    }
+    let usage = AotUsage {
+        used_tables: move used_tables,
+        uses_div: false,
+        uses_mod: false,
+        uses_word_index,
+        has_constraints: !prog.constraints.is_empty(),
+        active_invariants: move active_invariants,
+    }
+    for cid in prog.constraints {
+        scan_expr_usage(prog, cid, mut usage)
+    }
+    for idx in usage.active_invariants {
+        scan_expr_usage(prog, prog.invariants[idx].expr, mut usage)
+    }
+    scan_action_usage(prog, prog.next_action, mut usage)
+    usage
+}
+
+// ============================================================================
+// Literal & Blood string formatting helpers
+// ============================================================================
+
+priv fn escape_blood_str(s: str) -> str {
+    let out = "\""
+    let start: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' || b == '\\' || b == '\n' || b == '\r' || b == '\t' || b == '$' {
+            if i > start {
+                out.push(s[start..i])
+            }
+            if b == '"' {
+                out.push("\\\"")
+            } else if b == '\\' {
+                out.push("\\\\")
+            } else if b == '\n' {
+                out.push("\\n")
+            } else if b == '\r' {
+                out.push("\\r")
+            } else if b == '\t' {
+                out.push("\\t")
+            } else {
+                out.push("$$$$")
+            }
+            start = i + 1
+        }
+    }
+    if start < s.len() {
+        out.push(s[start..s.len()])
+    }
+    out.push("\"")
+    out
+}
+
+priv fn fmt_i64_lit(v: i64) -> str {
+    if v == -9223372036854775807 - 1 {
+        "(-9223372036854775807i64 - 1)"
+    } else if v < 0 {
+        "(${v}i64)"
+    } else {
+        "${v}i64"
+    }
+}
+
+@overflow(wrap)
+@inline
+priv fn aot_i64_bits(v: i64) -> u64 {
+    v.to_u64()
+}
+
+priv fn fmt_u64_lit(v: u64) -> str {
+    "${v}u64"
+}
+
+priv fn is_aot_record_keys(keys: [Val]) -> bool {
+    if keys.is_empty() {
+        return false
+    }
+    for k in keys {
+        if !(k is .Str(s)) || s.is_empty() {
+            return false
+        }
+    }
+    true
+}
+
+// ============================================================================
+// Proven-range environment for sound bounds-check elision
+// ============================================================================
+
+priv struct LocalEnv {
+    names: Vec<str>
+    has_range: Vec<bool>
+    lo: Vec<i64>
+    hi: Vec<i64>
+}
+
+priv fn local_env_new() -> LocalEnv {
+    LocalEnv {
+        names: Vec.filled(MAX_PACKED_LOCALS, ""),
+        has_range: Vec.filled(MAX_PACKED_LOCALS, false),
+        lo: Vec.filled(MAX_PACKED_LOCALS, 0),
+        hi: Vec.filled(MAX_PACKED_LOCALS, 0),
+    }
+}
+
+priv struct SavedLocal {
+    slot: u64
+    name: str
+    has_range: bool
+    lo: i64
+    hi: i64
+}
+
+priv fn local_env_push(
+    mut env: LocalEnv,
+    slot: u32,
+    move name: str,
+    has_range: bool,
+    lo: i64,
+    hi: i64,
+) -> SavedLocal {
+    let si = slot.to_u64()
+    let saved = SavedLocal {
+        slot: si,
+        name: env.names[si].clone(),
+        has_range: env.has_range[si],
+        lo: env.lo[si],
+        hi: env.hi[si],
+    }
+    env.names[si] = move name
+    env.has_range[si] = has_range
+    env.lo[si] = lo
+    env.hi[si] = hi
+    saved
+}
+
+priv fn local_env_pop(mut env: LocalEnv, move saved: SavedLocal) {
+    let si = saved.slot
+    env.names[si] = move saved.name
+    env.has_range[si] = saved.has_range
+    env.lo[si] = saved.lo
+    env.hi[si] = saved.hi
+}
+
+priv fn expr_proven_range(
+    prog: PackedProgram,
+    metas: [AotVarMeta],
+    env: LocalEnv,
+    eid: u32,
+) -> (bool, i64, i64) {
+    match prog.exprs[eid.to_u64()] {
+        .AlwaysTrue => (true, 1, 1),
+        .Const(v) => (true, v, v),
+        .Local(slot) => {
+            let si = slot.to_u64()
+            (env.has_range[si], env.lo[si], env.hi[si])
+        },
+        .VarScalar(vi) => {
+            let m = metas[vi.to_u64()]
+            (m.val_lo <= m.val_hi, m.val_lo, m.val_hi)
+        },
+        .VarSeqLen(vi) => {
+            let m = metas[vi.to_u64()]
+            (true, 0, m.cap_len.to_i64())
+        },
+        .VarFuncAt(vi, _) => {
+            let m = metas[vi.to_u64()]
+            (m.val_lo <= m.val_hi, m.val_lo, m.val_hi)
+        },
+        .BitSetHas(_, _) | .BitSetEqConst(_, _) | .ForallRange(_, _, _, _) | .ExistsRange(_, _, _, _) => {
+            (true, 0, 1)
+        },
+        .LookupTable(tid, arg_e) => {
+            let tbl = prog.tables[tid.to_u64()]
+            if tbl.is_empty() {
+                return (true, -1, -1)
+            }
+            let (has_arg, alo, ahi) = expr_proven_range(prog, metas, env, arg_e)
+            if has_arg && alo >= 0 && ahi.to_u64() < tbl.len() {
+                let mn = tbl[alo.to_u64()]
+                let mx = mn
+                let k = alo
+                loop {
+                    let v = tbl[k.to_u64()]
+                    if v < mn { mn = v }
+                    if v > mx { mx = v }
+                    if k == ahi { break }
+                    k += 1
+                }
+                (true, mn, mx)
+            } else {
+                let mn: i64 = -1
+                let mx: i64 = -1
+                for v in tbl {
+                    if v < mn { mn = v }
+                    if v > mx { mx = v }
+                }
+                (true, mn, mx)
+            }
+        },
+        .Unary(op, _) => {
+            if op == .Not { (true, 0, 1) } else { (false, 0, 0) }
+        },
+        .Bin(op, _, _) => {
+            match op {
+                .And | .Or | .Implies | .Iff | .Eq | .Neq | .Lt | .Le | .Gt | .Ge => (true, 0, 1),
+                _ => (false, 0, 0),
+            }
+        },
+        .If(_, then_e, else_e) => {
+            let (ht, tlo, thi) = expr_proven_range(prog, metas, env, then_e)
+            let (he, elo, ehi) = expr_proven_range(prog, metas, env, else_e)
+            if ht && he {
+                let lo = if tlo < elo { tlo } else { elo }
+                let hi = if thi > ehi { thi } else { ehi }
+                (true, lo, hi)
+            } else {
+                (false, 0, 0)
+            }
+        },
+        _ => (false, 0, 0),
+    }
+}
+
+/// Returns `true` iff `eid` can be lowered directly to a pure inline Blood expression
+/// with zero statements and zero possible runtime `deopt`.
+priv fn is_pure_inline(
+    prog: PackedProgram,
+    metas: [AotVarMeta],
+    env: LocalEnv,
+    eid: u32,
+) -> bool {
+    match prog.exprs[eid.to_u64()] {
+        .AlwaysTrue | .Const(_) | .Local(_) | .VarScalar(_) | .VarBitSet(_)
+        | .VarSeqLen(_) | .BitSetEqConst(_, _) => true,
+        .VarSeqHead(_) | .VarSeqAt(_, _) | .LetBind(_, _, _)
+        | .ForallRange(_, _, _, _) | .ExistsRange(_, _, _, _) => false,
+        .VarFuncAt(vi, key_e) => {
+            if !is_pure_inline(prog, metas, env, key_e) {
+                return false
+            }
+            let (has_r, lo, hi) = expr_proven_range(prog, metas, env, key_e)
+            let m = metas[vi.to_u64()]
+            has_r && lo >= 0 && hi.to_u64() < m.cap_len
+        },
+        .BitSetHas(_, bit_e) => is_pure_inline(prog, metas, env, bit_e),
+        .LookupTable(_, arg_e) => is_pure_inline(prog, metas, env, arg_e),
+        .Unary(_, inner) => is_pure_inline(prog, metas, env, inner),
+        .Bin(op, lhs, rhs) => {
+            if op == .Div || op == .Mod {
+                return false
+            }
+            is_pure_inline(prog, metas, env, lhs) && is_pure_inline(prog, metas, env, rhs)
+        },
+        .If(c, t, e) => {
+            is_pure_inline(prog, metas, env, c)
+                && is_pure_inline(prog, metas, env, t)
+                && is_pure_inline(prog, metas, env, e)
+        },
+    }
+}
+
+// ============================================================================
+// Pure inline expression formatter (`i64` and `bool` views)
+// ============================================================================
+
+priv fn emit_func_get_expr(m: AotVarMeta, key_expr: str) -> str {
+    let raw_expr = if m.num_words == 1 {
+        "((curr.w${m.word_idx} >> ((${key_expr}).to_u64() << 3)) & 0xff)"
+    } else {
+        "((get_word(curr, ${m.word_idx}u64 + ((${key_expr}).to_u64() >> 3)) >> (((${key_expr}).to_u64() & 7) << 3)) & 0xff)"
+    }
+    if m.val_lo == 0 {
+        "${raw_expr}.to_i64()"
+    } else {
+        "(${fmt_u64_lit(aot_i64_bits(m.val_lo))} + ${raw_expr}).to_i64()"
+    }
+}
+
+priv fn emit_inline_i64(
+    prog: PackedProgram,
+    metas: [AotVarMeta],
+    env: LocalEnv,
+    eid: u32,
+) -> str {
+    match prog.exprs[eid.to_u64()] {
+        .AlwaysTrue => "1i64",
+        .Const(v) => fmt_i64_lit(v),
+        .Local(slot) => env.names[slot.to_u64()].clone(),
+        .VarScalar(vi) => "curr.w${metas[vi.to_u64()].word_idx}.to_i64()",
+        .VarBitSet(vi) => "curr.w${metas[vi.to_u64()].word_idx}.to_i64()",
+        .VarSeqLen(vi) => "(curr.w${metas[vi.to_u64()].word_idx} & 0xff).to_i64()",
+        .VarFuncAt(vi, key_e) => {
+            let k = emit_inline_i64(prog, metas, env, key_e)
+            emit_func_get_expr(metas[vi.to_u64()], k)
+        },
+        .BitSetHas(_, _) | .BitSetEqConst(_, _) => {
+            let b = emit_inline_bool(prog, metas, env, eid)
+            "(if ${b} { 1i64 } else { 0i64 })"
+        },
+        .LookupTable(tid, arg_e) => {
+            let a = emit_inline_i64(prog, metas, env, arg_e)
+            "lut_${tid}(${a})"
+        },
+        .Unary(op, inner) => {
+            match op {
+                .Not => {
+                    let b = emit_inline_bool(prog, metas, env, inner)
+                    "(if !(${b}) { 1i64 } else { 0i64 })"
+                },
+                .Neg => {
+                    let v = emit_inline_i64(prog, metas, env, inner)
+                    "(-(${v}))"
+                },
+            }
+        },
+        .Bin(op, lhs, rhs) => {
+            match op {
+                .And | .Or | .Implies | .Iff | .Eq | .Neq | .Lt | .Le | .Gt | .Ge => {
+                    let b = emit_inline_bool(prog, metas, env, eid)
+                    "(if ${b} { 1i64 } else { 0i64 })"
+                },
+                .Add => "(${emit_inline_i64(prog, metas, env, lhs)} + ${emit_inline_i64(prog, metas, env, rhs)})",
+                .Sub => "(${emit_inline_i64(prog, metas, env, lhs)} - ${emit_inline_i64(prog, metas, env, rhs)})",
+                .Mul => "(${emit_inline_i64(prog, metas, env, lhs)} * ${emit_inline_i64(prog, metas, env, rhs)})",
+                .BitOr => "((${emit_inline_i64(prog, metas, env, lhs)}).to_u64() | (${emit_inline_i64(prog, metas, env, rhs)}).to_u64()).to_i64()",
+                .BitAnd => "((${emit_inline_i64(prog, metas, env, lhs)}).to_u64() & (${emit_inline_i64(prog, metas, env, rhs)}).to_u64()).to_i64()",
+                .BitAndNot => "((${emit_inline_i64(prog, metas, env, lhs)}).to_u64() & ((${emit_inline_i64(prog, metas, env, rhs)}).to_u64() ^ 0xffffffffffffffff)).to_i64()",
+                .Div | .Mod => "0i64",
+            }
+        },
+        .If(c, t, e) => {
+            let bc = emit_inline_bool(prog, metas, env, c)
+            let vt = emit_inline_i64(prog, metas, env, t)
+            let ve = emit_inline_i64(prog, metas, env, e)
+            "(if ${bc} { ${vt} } else { ${ve} })"
+        },
+        _ => "0i64",
+    }
+}
+
+priv fn emit_inline_bool(
+    prog: PackedProgram,
+    metas: [AotVarMeta],
+    env: LocalEnv,
+    eid: u32,
+) -> str {
+    match prog.exprs[eid.to_u64()] {
+        .AlwaysTrue => "true",
+        .Const(v) => if v != 0 { "true" } else { "false" },
+        .BitSetEqConst(vi, mask) => "(curr.w${metas[vi.to_u64()].word_idx} == ${fmt_u64_lit(mask)})",
+        .BitSetHas(vi, bit_e) => {
+            let wi = metas[vi.to_u64()].word_idx
+            let b = emit_inline_i64(prog, metas, env, bit_e)
+            let (has_r, lo, hi) = expr_proven_range(prog, metas, env, bit_e)
+            if has_r && lo >= 0 && hi < 64 {
+                "(((curr.w${wi} >> (${b}).to_u64()) & 1) != 0)"
+            } else {
+                "((${b}) >= 0 && (${b}) < 64 && (((curr.w${wi} >> (${b}).to_u64()) & 1) != 0))"
+            }
+        },
+        .Unary(.Not, inner) => "(!(${emit_inline_bool(prog, metas, env, inner)}))",
+        .Bin(op, lhs, rhs) => {
+            match op {
+                .And => "(${emit_inline_bool(prog, metas, env, lhs)} && ${emit_inline_bool(prog, metas, env, rhs)})",
+                .Or => "(${emit_inline_bool(prog, metas, env, lhs)} || ${emit_inline_bool(prog, metas, env, rhs)})",
+                .Implies => "((!(${emit_inline_bool(prog, metas, env, lhs)})) || ${emit_inline_bool(prog, metas, env, rhs)})",
+                .Iff => "(${emit_inline_bool(prog, metas, env, lhs)} == ${emit_inline_bool(prog, metas, env, rhs)})",
+                .Eq => "(${emit_inline_i64(prog, metas, env, lhs)} == ${emit_inline_i64(prog, metas, env, rhs)})",
+                .Neq => "(${emit_inline_i64(prog, metas, env, lhs)} != ${emit_inline_i64(prog, metas, env, rhs)})",
+                .Lt => "(${emit_inline_i64(prog, metas, env, lhs)} < ${emit_inline_i64(prog, metas, env, rhs)})",
+                .Le => "(${emit_inline_i64(prog, metas, env, lhs)} <= ${emit_inline_i64(prog, metas, env, rhs)})",
+                .Gt => "(${emit_inline_i64(prog, metas, env, lhs)} > ${emit_inline_i64(prog, metas, env, rhs)})",
+                .Ge => "(${emit_inline_i64(prog, metas, env, lhs)} >= ${emit_inline_i64(prog, metas, env, rhs)})",
+                _ => "((${emit_inline_i64(prog, metas, env, eid)}) != 0)",
+            }
+        },
+        .If(c, t, e) => {
+            let bc = emit_inline_bool(prog, metas, env, c)
+            let bt = emit_inline_bool(prog, metas, env, t)
+            let be = emit_inline_bool(prog, metas, env, e)
+            "(if ${bc} { ${bt} } else { ${be} })"
+        },
+        _ => "((${emit_inline_i64(prog, metas, env, eid)}) != 0)",
+    }
+}
+
+// ============================================================================
+// General statement-backed expression compiler (preserves exact deopt & short-circuit)
+// ============================================================================
+
+priv fn emit_deopt_abort(mut cb: CodeBuf, mode: EmitMode, is_expr_fn: bool, expr_ret: str) {
+    if is_expr_fn {
+        cb_line(mut cb, "deopt = true")
+        cb_line(mut cb, "return ${expr_ret}")
+        return
+    }
+    match mode {
+        .Single => {
+            cb_line(mut cb, "ctx.deopt = true")
+            cb_line(mut cb, "ctx.stop = true")
+            cb_line(mut cb, "return")
+        },
+        .Parallel => {
+            cb_line(mut cb, "w.deopt = true")
+            cb_line(mut cb, "w.stop = true")
+            cb_line(mut cb, "stop_flag.store(true, .Relaxed)")
+            cb_line(mut cb, "return")
+        },
+        .Collect => {
+            cb_line(mut cb, "deopt = true")
+            cb_line(mut cb, "return")
+        },
+    }
+}
+
+priv fn emit_eval_i64(
+    prog: PackedProgram,
+    metas: [AotVarMeta],
+    mut env: LocalEnv,
+    eid: u32,
+    mut cb: CodeBuf,
+    mode: EmitMode,
+    is_expr_fn: bool,
+    expr_ret: str,
+) -> str {
+    if is_pure_inline(prog, metas, env, eid) {
+        return emit_inline_i64(prog, metas, env, eid)
+    }
+    match prog.exprs[eid.to_u64()] {
+        .VarFuncAt(vi, key_e) => {
+            let k_expr = emit_eval_i64(prog, metas, mut env, key_e, mut cb, mode, is_expr_fn, expr_ret)
+            let k = cb_fresh(mut cb, "fk")
+            cb_line(mut cb, "let ${k}: i64 = ${k_expr}")
+            let m = metas[vi.to_u64()]
+            let (has_r, lo, hi) = expr_proven_range(prog, metas, env, key_e)
+            if !(has_r && lo >= 0 && hi.to_u64() < m.cap_len) {
+                cb_line(mut cb, "if ${k} < 0 || ${k}.to_u64() >= ${fmt_u64_lit(m.cap_len)} {")
+                cb.indent += 1
+                emit_deopt_abort(mut cb, mode, is_expr_fn, expr_ret)
+                cb.indent -= 1
+                cb_line(mut cb, "}")
+            }
+            let res = cb_fresh(mut cb, "fv")
+            cb_line(mut cb, "let ${res}: i64 = ${emit_func_get_expr(m, k)}")
+            res
+        },
+        .VarSeqHead(vi) => {
+            let m = metas[vi.to_u64()]
+            let wv = cb_fresh(mut cb, "shw")
+            cb_line(mut cb, "let ${wv} = curr.w${m.word_idx}")
+            cb_line(mut cb, "if (${wv} & 0xff) == 0 {")
+            cb.indent += 1
+            emit_deopt_abort(mut cb, mode, is_expr_fn, expr_ret)
+            cb.indent -= 1
+            cb_line(mut cb, "}")
+            let res = cb_fresh(mut cb, "sh")
+            if m.val_lo == 0 {
+                cb_line(mut cb, "let ${res}: i64 = ((${wv} >> 8) & 0xff).to_i64()")
+            } else {
+                cb_line(mut cb, "let ${res}: i64 = (${fmt_u64_lit(aot_i64_bits(m.val_lo))} + ((${wv} >> 8) & 0xff)).to_i64()")
+            }
+            res
+        },
+        .VarSeqAt(vi, idx_e) => {
+            let idx_expr = emit_eval_i64(prog, metas, mut env, idx_e, mut cb, mode, is_expr_fn, expr_ret)
+            let idx = cb_fresh(mut cb, "si")
+            let slen = cb_fresh(mut cb, "slen")
+            let m = metas[vi.to_u64()]
+            cb_line(mut cb, "let ${idx}: i64 = ${idx_expr}")
+            cb_line(mut cb, "let ${slen} = curr.w${m.word_idx} & 0xff")
+            cb_line(mut cb, "if ${idx} < 1 || ${idx}.to_u64() > ${slen} {")
+            cb.indent += 1
+            emit_deopt_abort(mut cb, mode, is_expr_fn, expr_ret)
+            cb.indent -= 1
+            cb_line(mut cb, "}")
+            let raw_expr = if m.num_words == 1 {
+                "((curr.w${m.word_idx} >> (${idx}.to_u64() << 3)) & 0xff)"
+            } else {
+                "((get_word(curr, ${m.word_idx}u64 + (${idx}.to_u64() >> 3)) >> ((${idx}.to_u64() & 7) << 3)) & 0xff)"
+            }
+            let res = cb_fresh(mut cb, "sa")
+            if m.val_lo == 0 {
+                cb_line(mut cb, "let ${res}: i64 = ${raw_expr}.to_i64()")
+            } else {
+                cb_line(mut cb, "let ${res}: i64 = (${fmt_u64_lit(aot_i64_bits(m.val_lo))} + ${raw_expr}).to_i64()")
+            }
+            res
+        },
+        .BitSetHas(_, _) | .ForallRange(_, _, _, _) | .ExistsRange(_, _, _, _) => {
+            let b = emit_eval_bool(prog, metas, mut env, eid, mut cb, mode, is_expr_fn, expr_ret)
+            "(if ${b} { 1i64 } else { 0i64 })"
+        },
+        .LookupTable(tid, arg_e) => {
+            let a = emit_eval_i64(prog, metas, mut env, arg_e, mut cb, mode, is_expr_fn, expr_ret)
+            "lut_${tid}(${a})"
+        },
+        .Unary(op, inner) => {
+            match op {
+                .Not => {
+                    let b = emit_eval_bool(prog, metas, mut env, inner, mut cb, mode, is_expr_fn, expr_ret)
+                    "(if !(${b}) { 1i64 } else { 0i64 })"
+                },
+                .Neg => {
+                    let v = emit_eval_i64(prog, metas, mut env, inner, mut cb, mode, is_expr_fn, expr_ret)
+                    "(-(${v}))"
+                },
+            }
+        },
+        .Bin(op, lhs, rhs) => {
+            match op {
+                .And | .Or | .Implies | .Iff | .Eq | .Neq | .Lt | .Le | .Gt | .Ge => {
+                    let b = emit_eval_bool(prog, metas, mut env, eid, mut cb, mode, is_expr_fn, expr_ret)
+                    "(if ${b} { 1i64 } else { 0i64 })"
+                },
+                .Div | .Mod => {
+                    let lv = emit_eval_i64(prog, metas, mut env, lhs, mut cb, mode, is_expr_fn, expr_ret)
+                    let rv = emit_eval_i64(prog, metas, mut env, rhs, mut cb, mode, is_expr_fn, expr_ret)
+                    let dv = cb_fresh(mut cb, "dm")
+                    let ok = cb_fresh(mut cb, "dm_ok")
+                    let fn_name = if op == .Div { "tla_div" } else { "tla_mod" }
+                    cb_line(mut cb, "let ${ok} = false")
+                    cb_line(mut cb, "let ${dv}: i64 = ${fn_name}(${lv}, ${rv}, mut ${ok})")
+                    cb_line(mut cb, "if ${ok} {")
+                    cb.indent += 1
+                    emit_deopt_abort(mut cb, mode, is_expr_fn, expr_ret)
+                    cb.indent -= 1
+                    cb_line(mut cb, "}")
+                    dv
+                },
+                .Add => {
+                    let lv = emit_eval_i64(prog, metas, mut env, lhs, mut cb, mode, is_expr_fn, expr_ret)
+                    let rv = emit_eval_i64(prog, metas, mut env, rhs, mut cb, mode, is_expr_fn, expr_ret)
+                    "(${lv} + ${rv})"
+                },
+                .Sub => {
+                    let lv = emit_eval_i64(prog, metas, mut env, lhs, mut cb, mode, is_expr_fn, expr_ret)
+                    let rv = emit_eval_i64(prog, metas, mut env, rhs, mut cb, mode, is_expr_fn, expr_ret)
+                    "(${lv} - ${rv})"
+                },
+                .Mul => {
+                    let lv = emit_eval_i64(prog, metas, mut env, lhs, mut cb, mode, is_expr_fn, expr_ret)
+                    let rv = emit_eval_i64(prog, metas, mut env, rhs, mut cb, mode, is_expr_fn, expr_ret)
+                    "(${lv} * ${rv})"
+                },
+                .BitOr => {
+                    let lv = emit_eval_i64(prog, metas, mut env, lhs, mut cb, mode, is_expr_fn, expr_ret)
+                    let rv = emit_eval_i64(prog, metas, mut env, rhs, mut cb, mode, is_expr_fn, expr_ret)
+                    "((${lv}).to_u64() | (${rv}).to_u64()).to_i64()"
+                },
+                .BitAnd => {
+                    let lv = emit_eval_i64(prog, metas, mut env, lhs, mut cb, mode, is_expr_fn, expr_ret)
+                    let rv = emit_eval_i64(prog, metas, mut env, rhs, mut cb, mode, is_expr_fn, expr_ret)
+                    "((${lv}).to_u64() & (${rv}).to_u64()).to_i64()"
+                },
+                .BitAndNot => {
+                    let lv = emit_eval_i64(prog, metas, mut env, lhs, mut cb, mode, is_expr_fn, expr_ret)
+                    let rv = emit_eval_i64(prog, metas, mut env, rhs, mut cb, mode, is_expr_fn, expr_ret)
+                    "((${lv}).to_u64() & ((${rv}).to_u64() ^ 0xffffffffffffffff)).to_i64()"
+                },
+            }
+        },
+        .If(c, t, e) => {
+            let bc = emit_eval_bool(prog, metas, mut env, c, mut cb, mode, is_expr_fn, expr_ret)
+            let res = cb_fresh(mut cb, "ifv")
+            cb_line(mut cb, "let ${res}: i64 = 0")
+            cb_line(mut cb, "if ${bc} {")
+            cb.indent += 1
+            let vt = emit_eval_i64(prog, metas, mut env, t, mut cb, mode, is_expr_fn, expr_ret)
+            cb_line(mut cb, "${res} = ${vt}")
+            cb.indent -= 1
+            cb_line(mut cb, "} else {")
+            cb.indent += 1
+            let ve = emit_eval_i64(prog, metas, mut env, e, mut cb, mode, is_expr_fn, expr_ret)
+            cb_line(mut cb, "${res} = ${ve}")
+            cb.indent -= 1
+            cb_line(mut cb, "}")
+            res
+        },
+        .LetBind(slot, val_e, body_e) => {
+            let ve = emit_eval_i64(prog, metas, mut env, val_e, mut cb, mode, is_expr_fn, expr_ret)
+            let (hr, rlo, rhi) = expr_proven_range(prog, metas, env, val_e)
+            let vname = cb_fresh(mut cb, "lb")
+            cb_line(mut cb, "let ${vname}: i64 = ${ve}")
+            let saved = local_env_push(mut env, slot, vname.clone(), hr, rlo, rhi)
+            let res = emit_eval_i64(prog, metas, mut env, body_e, mut cb, mode, is_expr_fn, expr_ret)
+            local_env_pop(mut env, move saved)
+            res
+        },
+        _ => emit_inline_i64(prog, metas, env, eid),
+    }
+}
+
+priv fn emit_eval_bool(
+    prog: PackedProgram,
+    metas: [AotVarMeta],
+    mut env: LocalEnv,
+    eid: u32,
+    mut cb: CodeBuf,
+    mode: EmitMode,
+    is_expr_fn: bool,
+    expr_ret: str,
+) -> str {
+    if is_pure_inline(prog, metas, env, eid) {
+        return emit_inline_bool(prog, metas, env, eid)
+    }
+    match prog.exprs[eid.to_u64()] {
+        .BitSetHas(vi, bit_e) => {
+            let wi = metas[vi.to_u64()].word_idx
+            let b_expr = emit_eval_i64(prog, metas, mut env, bit_e, mut cb, mode, is_expr_fn, expr_ret)
+            let b = cb_fresh(mut cb, "bit")
+            cb_line(mut cb, "let ${b}: i64 = ${b_expr}")
+            let (has_r, lo, hi) = expr_proven_range(prog, metas, env, bit_e)
+            if has_r && lo >= 0 && hi < 64 {
+                "(((curr.w${wi} >> ${b}.to_u64()) & 1) != 0)"
+            } else {
+                "(${b} >= 0 && ${b} < 64 && (((curr.w${wi} >> ${b}.to_u64()) & 1) != 0))"
+            }
+        },
+        .Unary(.Not, inner) => {
+            let b = emit_eval_bool(prog, metas, mut env, inner, mut cb, mode, is_expr_fn, expr_ret)
+            "(!(${b}))"
+        },
+        .Bin(op, lhs, rhs) => {
+            match op {
+                .And => {
+                    let lb = emit_eval_bool(prog, metas, mut env, lhs, mut cb, mode, is_expr_fn, expr_ret)
+                    if is_pure_inline(prog, metas, env, rhs) {
+                        let rb = emit_inline_bool(prog, metas, env, rhs)
+                        "(${lb} && ${rb})"
+                    } else {
+                        let res = cb_fresh(mut cb, "and")
+                        cb_line(mut cb, "let ${res} = false")
+                        cb_line(mut cb, "if ${lb} {")
+                        cb.indent += 1
+                        let rb = emit_eval_bool(prog, metas, mut env, rhs, mut cb, mode, is_expr_fn, expr_ret)
+                        cb_line(mut cb, "${res} = ${rb}")
+                        cb.indent -= 1
+                        cb_line(mut cb, "}")
+                        res
+                    }
+                },
+                .Or => {
+                    let lb = emit_eval_bool(prog, metas, mut env, lhs, mut cb, mode, is_expr_fn, expr_ret)
+                    if is_pure_inline(prog, metas, env, rhs) {
+                        let rb = emit_inline_bool(prog, metas, env, rhs)
+                        "(${lb} || ${rb})"
+                    } else {
+                        let res = cb_fresh(mut cb, "or")
+                        cb_line(mut cb, "let ${res} = true")
+                        cb_line(mut cb, "if !(${lb}) {")
+                        cb.indent += 1
+                        let rb = emit_eval_bool(prog, metas, mut env, rhs, mut cb, mode, is_expr_fn, expr_ret)
+                        cb_line(mut cb, "${res} = ${rb}")
+                        cb.indent -= 1
+                        cb_line(mut cb, "}")
+                        res
+                    }
+                },
+                .Implies => {
+                    let lb = emit_eval_bool(prog, metas, mut env, lhs, mut cb, mode, is_expr_fn, expr_ret)
+                    if is_pure_inline(prog, metas, env, rhs) {
+                        let rb = emit_inline_bool(prog, metas, env, rhs)
+                        "((!(${lb})) || ${rb})"
+                    } else {
+                        let res = cb_fresh(mut cb, "imp")
+                        cb_line(mut cb, "let ${res} = true")
+                        cb_line(mut cb, "if ${lb} {")
+                        cb.indent += 1
+                        let rb = emit_eval_bool(prog, metas, mut env, rhs, mut cb, mode, is_expr_fn, expr_ret)
+                        cb_line(mut cb, "${res} = ${rb}")
+                        cb.indent -= 1
+                        cb_line(mut cb, "}")
+                        res
+                    }
+                },
+                .Iff => {
+                    let lb = emit_eval_bool(prog, metas, mut env, lhs, mut cb, mode, is_expr_fn, expr_ret)
+                    let rb = emit_eval_bool(prog, metas, mut env, rhs, mut cb, mode, is_expr_fn, expr_ret)
+                    "(${lb} == ${rb})"
+                },
+                .Eq => {
+                    let lv = emit_eval_i64(prog, metas, mut env, lhs, mut cb, mode, is_expr_fn, expr_ret)
+                    let rv = emit_eval_i64(prog, metas, mut env, rhs, mut cb, mode, is_expr_fn, expr_ret)
+                    "(${lv} == ${rv})"
+                },
+                .Neq => {
+                    let lv = emit_eval_i64(prog, metas, mut env, lhs, mut cb, mode, is_expr_fn, expr_ret)
+                    let rv = emit_eval_i64(prog, metas, mut env, rhs, mut cb, mode, is_expr_fn, expr_ret)
+                    "(${lv} != ${rv})"
+                },
+                .Lt => {
+                    let lv = emit_eval_i64(prog, metas, mut env, lhs, mut cb, mode, is_expr_fn, expr_ret)
+                    let rv = emit_eval_i64(prog, metas, mut env, rhs, mut cb, mode, is_expr_fn, expr_ret)
+                    "(${lv} < ${rv})"
+                },
+                .Le => {
+                    let lv = emit_eval_i64(prog, metas, mut env, lhs, mut cb, mode, is_expr_fn, expr_ret)
+                    let rv = emit_eval_i64(prog, metas, mut env, rhs, mut cb, mode, is_expr_fn, expr_ret)
+                    "(${lv} <= ${rv})"
+                },
+                .Gt => {
+                    let lv = emit_eval_i64(prog, metas, mut env, lhs, mut cb, mode, is_expr_fn, expr_ret)
+                    let rv = emit_eval_i64(prog, metas, mut env, rhs, mut cb, mode, is_expr_fn, expr_ret)
+                    "(${lv} > ${rv})"
+                },
+                .Ge => {
+                    let lv = emit_eval_i64(prog, metas, mut env, lhs, mut cb, mode, is_expr_fn, expr_ret)
+                    let rv = emit_eval_i64(prog, metas, mut env, rhs, mut cb, mode, is_expr_fn, expr_ret)
+                    "(${lv} >= ${rv})"
+                },
+                _ => {
+                    let v = emit_eval_i64(prog, metas, mut env, eid, mut cb, mode, is_expr_fn, expr_ret)
+                    "((${v}) != 0)"
+                },
+            }
+        },
+        .If(c, t, e) => {
+            let bc = emit_eval_bool(prog, metas, mut env, c, mut cb, mode, is_expr_fn, expr_ret)
+            let res = cb_fresh(mut cb, "ifb")
+            cb_line(mut cb, "let ${res} = false")
+            cb_line(mut cb, "if ${bc} {")
+            cb.indent += 1
+            let bt = emit_eval_bool(prog, metas, mut env, t, mut cb, mode, is_expr_fn, expr_ret)
+            cb_line(mut cb, "${res} = ${bt}")
+            cb.indent -= 1
+            cb_line(mut cb, "} else {")
+            cb.indent += 1
+            let be = emit_eval_bool(prog, metas, mut env, e, mut cb, mode, is_expr_fn, expr_ret)
+            cb_line(mut cb, "${res} = ${be}")
+            cb.indent -= 1
+            cb_line(mut cb, "}")
+            res
+        },
+        .LetBind(slot, val_e, body_e) => {
+            let ve = emit_eval_i64(prog, metas, mut env, val_e, mut cb, mode, is_expr_fn, expr_ret)
+            let (hr, rlo, rhi) = expr_proven_range(prog, metas, env, val_e)
+            let vname = cb_fresh(mut cb, "lb")
+            cb_line(mut cb, "let ${vname}: i64 = ${ve}")
+            let saved = local_env_push(mut env, slot, vname.clone(), hr, rlo, rhi)
+            let res = emit_eval_bool(prog, metas, mut env, body_e, mut cb, mode, is_expr_fn, expr_ret)
+            local_env_pop(mut env, move saved)
+            res
+        },
+        .ForallRange(slot, lo, hi, body_e) => {
+            if lo > hi {
+                return "true"
+            }
+            let res = cb_fresh(mut cb, "fa")
+            let lv = cb_fresh(mut cb, "q")
+            cb_line(mut cb, "let ${res} = true")
+            if lo == hi {
+                cb_line(mut cb, "let ${lv}: i64 = ${fmt_i64_lit(lo)}")
+                let saved = local_env_push(mut env, slot, lv.clone(), true, lo, hi)
+                let bb = emit_eval_bool(prog, metas, mut env, body_e, mut cb, mode, is_expr_fn, expr_ret)
+                local_env_pop(mut env, move saved)
+                cb_line(mut cb, "if !(${bb}) { ${res} = false }")
+            } else {
+                cb_line(mut cb, "let ${lv}: i64 = ${fmt_i64_lit(lo)}")
+                cb_line(mut cb, "loop {")
+                cb.indent += 1
+                let saved = local_env_push(mut env, slot, lv.clone(), true, lo, hi)
+                let bb = emit_eval_bool(prog, metas, mut env, body_e, mut cb, mode, is_expr_fn, expr_ret)
+                local_env_pop(mut env, move saved)
+                cb_line(mut cb, "if !(${bb}) {")
+                cb.indent += 1
+                cb_line(mut cb, "${res} = false")
+                cb_line(mut cb, "break")
+                cb.indent -= 1
+                cb_line(mut cb, "}")
+                cb_line(mut cb, "if ${lv} == ${fmt_i64_lit(hi)} { break }")
+                cb_line(mut cb, "${lv} += 1")
+                cb.indent -= 1
+                cb_line(mut cb, "}")
+            }
+            res
+        },
+        .ExistsRange(slot, lo, hi, body_e) => {
+            if lo > hi {
+                return "false"
+            }
+            let res = cb_fresh(mut cb, "ex")
+            let lv = cb_fresh(mut cb, "q")
+            cb_line(mut cb, "let ${res} = false")
+            if lo == hi {
+                cb_line(mut cb, "let ${lv}: i64 = ${fmt_i64_lit(lo)}")
+                let saved = local_env_push(mut env, slot, lv.clone(), true, lo, hi)
+                let bb = emit_eval_bool(prog, metas, mut env, body_e, mut cb, mode, is_expr_fn, expr_ret)
+                local_env_pop(mut env, move saved)
+                cb_line(mut cb, "if ${bb} { ${res} = true }")
+            } else {
+                cb_line(mut cb, "let ${lv}: i64 = ${fmt_i64_lit(lo)}")
+                cb_line(mut cb, "loop {")
+                cb.indent += 1
+                let saved = local_env_push(mut env, slot, lv.clone(), true, lo, hi)
+                let bb = emit_eval_bool(prog, metas, mut env, body_e, mut cb, mode, is_expr_fn, expr_ret)
+                local_env_pop(mut env, move saved)
+                cb_line(mut cb, "if ${bb} {")
+                cb.indent += 1
+                cb_line(mut cb, "${res} = true")
+                cb_line(mut cb, "break")
+                cb.indent -= 1
+                cb_line(mut cb, "}")
+                cb_line(mut cb, "if ${lv} == ${fmt_i64_lit(hi)} { break }")
+                cb_line(mut cb, "${lv} += 1")
+                cb.indent -= 1
+                cb_line(mut cb, "}")
+            }
+            res
+        },
+        _ => {
+            let v = emit_eval_i64(prog, metas, mut env, eid, mut cb, mode, is_expr_fn, expr_ret)
+            "((${v}) != 0)"
+        },
+    }
+}
+
+// ============================================================================
+// Straight-line `PAction` compiler (fused leaf sink!)
+// ============================================================================
+
+priv fn emit_leaf_sink(mut cb: CodeBuf, state_expr: str, mode: EmitMode) {
+    match mode {
+        .Single => {
+            cb_line(mut cb, "on_succ_single(${state_expr}, parent_id, mut ctx)")
+            cb_line(mut cb, "if ctx.stop { return }")
+        },
+        .Parallel => {
+            cb_line(mut cb, "on_succ_parallel(${state_expr}, parent_id, seen_slots, seen_mask, stop_flag, mut w)")
+            cb_line(mut cb, "if w.stop { return }")
+        },
+        .Collect => {
+            cb_line(mut cb, "out.push(${state_expr})")
+        },
+    }
+}
+
+priv fn emit_stop_check(mode: EmitMode) -> str {
+    match mode {
+        .Single => "ctx.stop",
+        .Parallel => "w.stop",
+        .Collect => "deopt",
+    }
+}
+
+priv fn is_aot_branching(a: PAction) -> bool {
+    match a {
+        .Seq(_) | .Choice(_) | .ExistsRange(_, _, _, _) | .ExistsTwo(_, _, _, _)
+        | .If(_, _, _) | .LetBind(_, _, _) => true,
+        _ => false,
+    }
+}
+
+priv fn emit_func_set_inline(mut cb: CodeBuf, next_name: str, m: AotVarMeta, slot_u64_expr: str, byte_u64_expr: str) {
+    if m.num_words == 1 {
+        let sh = cb_fresh(mut cb, "sh")
+        cb_line(mut cb, "let ${sh} = (${slot_u64_expr}) << 3")
+        cb_line(mut cb, "${next_name}.w${m.word_idx} = (${next_name}.w${m.word_idx} & ((0xffu64 << ${sh}) ^ 0xffffffffffffffff)) | (((${byte_u64_expr}) & 0xff) << ${sh})")
+    } else {
+        let slot_v = cb_fresh(mut cb, "sl")
+        let wi = cb_fresh(mut cb, "wi")
+        let sh = cb_fresh(mut cb, "sh")
+        cb_line(mut cb, "let ${slot_v} = ${slot_u64_expr}")
+        cb_line(mut cb, "let ${wi} = ${fmt_u64_lit(m.word_idx)} + (${slot_v} >> 3)")
+        cb_line(mut cb, "let ${sh} = (${slot_v} & 7) << 3")
+        cb_line(mut cb, "let old_w_${sh} = get_word(${next_name}, ${wi})")
+        cb_line(mut cb, "set_word(mut ${next_name}, ${wi}, (old_w_${sh} & ((0xffu64 << ${sh}) ^ 0xffffffffffffffff)) | (((${byte_u64_expr}) & 0xff) << ${sh}))")
+    }
+}
+
+/// Emits a non-branching `Assign*` step mutating `next_name` in place.
+priv fn emit_assign_step(
+    prog: PackedProgram,
+    metas: [AotVarMeta],
+    mut env: LocalEnv,
+    action_id: u32,
+    next_name: str,
+    mut cb: CodeBuf,
+    mode: EmitMode,
+) {
+    match prog.actions[action_id.to_u64()] {
+        .AssignScalar(vi, val_e) => {
+            let m = metas[vi.to_u64()]
+            let ve = emit_eval_i64(prog, metas, mut env, val_e, mut cb, mode, false, "")
+            let (hr, rlo, rhi) = expr_proven_range(prog, metas, env, val_e)
+            if hr && rlo >= m.val_lo && rhi <= m.val_hi {
+                cb_line(mut cb, "${next_name}.w${m.word_idx} = (${ve}).to_u64()")
+            } else {
+                let v = cb_fresh(mut cb, "sv")
+                cb_line(mut cb, "let ${v}: i64 = ${ve}")
+                cb_line(mut cb, "if ${v} < ${fmt_i64_lit(m.val_lo)} || ${v} > ${fmt_i64_lit(m.val_hi)} {")
+                cb.indent += 1
+                emit_deopt_abort(mut cb, mode, false, "")
+                cb.indent -= 1
+                cb_line(mut cb, "}")
+                cb_line(mut cb, "${next_name}.w${m.word_idx} = ${v}.to_u64()")
+            }
+        },
+        .AssignFuncExcept(vi, key_e, val_e) => {
+            let m = metas[vi.to_u64()]
+            let ke = emit_eval_i64(prog, metas, mut env, key_e, mut cb, mode, false, "")
+            let (hkr, klo, khi) = expr_proven_range(prog, metas, env, key_e)
+            let k_var = if hkr && klo >= 0 && khi.to_u64() < m.cap_len && is_pure_inline(prog, metas, env, key_e) {
+                ke
+            } else {
+                let kv = cb_fresh(mut cb, "ak")
+                cb_line(mut cb, "let ${kv}: i64 = ${ke}")
+                if !(hkr && klo >= 0 && khi.to_u64() < m.cap_len) {
+                    cb_line(mut cb, "if ${kv} < 0 || ${kv}.to_u64() >= ${fmt_u64_lit(m.cap_len)} {")
+                    cb.indent += 1
+                    emit_deopt_abort(mut cb, mode, false, "")
+                    cb.indent -= 1
+                    cb_line(mut cb, "}")
+                }
+                kv
+            }
+            let ve = emit_eval_i64(prog, metas, mut env, val_e, mut cb, mode, false, "")
+            let (hvr, vlo, vhi) = expr_proven_range(prog, metas, env, val_e)
+            let byte_expr = if hvr && vlo >= m.val_lo && vhi <= m.val_hi {
+                if m.val_lo == 0 {
+                    "(${ve}).to_u64()"
+                } else {
+                    "((${ve}).to_u64() - ${fmt_u64_lit(aot_i64_bits(m.val_lo))})"
+                }
+            } else {
+                let vv = cb_fresh(mut cb, "av")
+                cb_line(mut cb, "let ${vv}: i64 = ${ve}")
+                cb_line(mut cb, "if ${vv} < ${fmt_i64_lit(m.val_lo)} || ${vv} > ${fmt_i64_lit(m.val_hi)} {")
+                cb.indent += 1
+                emit_deopt_abort(mut cb, mode, false, "")
+                cb.indent -= 1
+                cb_line(mut cb, "}")
+                if m.val_lo == 0 {
+                    "${vv}.to_u64()"
+                } else {
+                    "(${vv}.to_u64() - ${fmt_u64_lit(aot_i64_bits(m.val_lo))})"
+                }
+            }
+            emit_func_set_inline(mut cb, next_name, m, "(${k_var}).to_u64()", byte_expr)
+        },
+        .AssignFuncMap(vi, slot, val_e) => {
+            let m = metas[vi.to_u64()]
+            let k_u64 = cb_fresh(mut cb, "mk")
+            let lv = cb_fresh(mut cb, "ml")
+            if m.num_words == 1 {
+                let acc = cb_fresh(mut cb, "mw")
+                cb_line(mut cb, "let ${acc}: u64 = 0")
+                cb_line(mut cb, "for ${k_u64} in 0u64..${fmt_u64_lit(m.cap_len)} {")
+                cb.indent += 1
+                cb_line(mut cb, "let ${lv}: i64 = ${k_u64}.to_i64()")
+                let saved = local_env_push(mut env, slot, lv.clone(), true, 0, m.cap_len.to_i64() - 1)
+                let ve = emit_eval_i64(prog, metas, mut env, val_e, mut cb, mode, false, "")
+                let (hvr, vlo, vhi) = expr_proven_range(prog, metas, env, val_e)
+                local_env_pop(mut env, move saved)
+                if hvr && vlo >= m.val_lo && vhi <= m.val_hi {
+                    let b_expr = if m.val_lo == 0 {
+                        "(${ve}).to_u64()"
+                    } else {
+                        "((${ve}).to_u64() - ${fmt_u64_lit(aot_i64_bits(m.val_lo))})"
+                    }
+                    cb_line(mut cb, "${acc} = ${acc} | ((${b_expr} & 0xff) << (${k_u64} << 3))")
+                } else {
+                    let vv = cb_fresh(mut cb, "mv")
+                    cb_line(mut cb, "let ${vv}: i64 = ${ve}")
+                    cb_line(mut cb, "if ${vv} < ${fmt_i64_lit(m.val_lo)} || ${vv} > ${fmt_i64_lit(m.val_hi)} {")
+                    cb.indent += 1
+                    emit_deopt_abort(mut cb, mode, false, "")
+                    cb.indent -= 1
+                    cb_line(mut cb, "}")
+                    let b_expr = if m.val_lo == 0 {
+                        "${vv}.to_u64()"
+                    } else {
+                        "(${vv}.to_u64() - ${fmt_u64_lit(aot_i64_bits(m.val_lo))})"
+                    }
+                    cb_line(mut cb, "${acc} = ${acc} | ((${b_expr} & 0xff) << (${k_u64} << 3))")
+                }
+                cb.indent -= 1
+                cb_line(mut cb, "}")
+                cb_line(mut cb, "${next_name}.w${m.word_idx} = ${acc}")
+            } else {
+                for j in 0..m.num_words {
+                    cb_line(mut cb, "${next_name}.w${m.word_idx + j} = 0")
+                }
+                cb_line(mut cb, "for ${k_u64} in 0u64..${fmt_u64_lit(m.cap_len)} {")
+                cb.indent += 1
+                cb_line(mut cb, "let ${lv}: i64 = ${k_u64}.to_i64()")
+                let saved = local_env_push(mut env, slot, lv.clone(), true, 0, m.cap_len.to_i64() - 1)
+                let ve = emit_eval_i64(prog, metas, mut env, val_e, mut cb, mode, false, "")
+                let (hvr, vlo, vhi) = expr_proven_range(prog, metas, env, val_e)
+                local_env_pop(mut env, move saved)
+                let b_expr = if hvr && vlo >= m.val_lo && vhi <= m.val_hi {
+                    if m.val_lo == 0 {
+                        "(${ve}).to_u64()"
+                    } else {
+                        "((${ve}).to_u64() - ${fmt_u64_lit(aot_i64_bits(m.val_lo))})"
+                    }
+                } else {
+                    let vv = cb_fresh(mut cb, "mv")
+                    cb_line(mut cb, "let ${vv}: i64 = ${ve}")
+                    cb_line(mut cb, "if ${vv} < ${fmt_i64_lit(m.val_lo)} || ${vv} > ${fmt_i64_lit(m.val_hi)} {")
+                    cb.indent += 1
+                    emit_deopt_abort(mut cb, mode, false, "")
+                    cb.indent -= 1
+                    cb_line(mut cb, "}")
+                    if m.val_lo == 0 {
+                        "${vv}.to_u64()"
+                    } else {
+                        "(${vv}.to_u64() - ${fmt_u64_lit(aot_i64_bits(m.val_lo))})"
+                    }
+                }
+                emit_func_set_inline(mut cb, next_name, m, k_u64, b_expr)
+                cb.indent -= 1
+                cb_line(mut cb, "}")
+            }
+        },
+        .AssignBitSetInsert(vi, bit_e) => {
+            let m = metas[vi.to_u64()]
+            let be = emit_eval_i64(prog, metas, mut env, bit_e, mut cb, mode, false, "")
+            let (hr, blo, bhi) = expr_proven_range(prog, metas, env, bit_e)
+            if hr && blo >= 0 && bhi.to_u64() < m.cap_len {
+                cb_line(mut cb, "${next_name}.w${m.word_idx} = ${next_name}.w${m.word_idx} | (1u64 << (${be}).to_u64())")
+            } else {
+                let bv = cb_fresh(mut cb, "bi")
+                cb_line(mut cb, "let ${bv}: i64 = ${be}")
+                cb_line(mut cb, "if ${bv} < 0 || ${bv}.to_u64() >= ${fmt_u64_lit(m.cap_len)} {")
+                cb.indent += 1
+                emit_deopt_abort(mut cb, mode, false, "")
+                cb.indent -= 1
+                cb_line(mut cb, "}")
+                cb_line(mut cb, "${next_name}.w${m.word_idx} = ${next_name}.w${m.word_idx} | (1u64 << ${bv}.to_u64())")
+            }
+        },
+        .AssignBitSetRemove(vi, bit_e) => {
+            let m = metas[vi.to_u64()]
+            let be = emit_eval_i64(prog, metas, mut env, bit_e, mut cb, mode, false, "")
+            let (hr, blo, bhi) = expr_proven_range(prog, metas, env, bit_e)
+            if hr && blo >= 0 && bhi.to_u64() < m.cap_len {
+                cb_line(mut cb, "${next_name}.w${m.word_idx} = ${next_name}.w${m.word_idx} & ((1u64 << (${be}).to_u64()) ^ 0xffffffffffffffff)")
+            } else {
+                let bv = cb_fresh(mut cb, "br")
+                cb_line(mut cb, "let ${bv}: i64 = ${be}")
+                cb_line(mut cb, "if ${bv} >= 0 && ${bv}.to_u64() < ${fmt_u64_lit(m.cap_len)} {")
+                cb.indent += 1
+                cb_line(mut cb, "${next_name}.w${m.word_idx} = ${next_name}.w${m.word_idx} & ((1u64 << ${bv}.to_u64()) ^ 0xffffffffffffffff)")
+                cb.indent -= 1
+                cb_line(mut cb, "}")
+            }
+        },
+        .AssignBitSetExpr(vi, mask_e) => {
+            let m = metas[vi.to_u64()]
+            let me = emit_eval_i64(prog, metas, mut env, mask_e, mut cb, mode, false, "")
+            let bits = cb_fresh(mut cb, "bs")
+            let inv_mask = m.full_mask ^ 0xffffffffffffffff
+            cb_line(mut cb, "let ${bits} = (${me}).to_u64()")
+            if inv_mask != 0 {
+                cb_line(mut cb, "if (${bits} & ${fmt_u64_lit(inv_mask)}) != 0 {")
+                cb.indent += 1
+                emit_deopt_abort(mut cb, mode, false, "")
+                cb.indent -= 1
+                cb_line(mut cb, "}")
+            }
+            cb_line(mut cb, "${next_name}.w${m.word_idx} = ${bits}")
+        },
+        .AssignSeqAppend(vi, elem_e) => {
+            let m = metas[vi.to_u64()]
+            let ee = emit_eval_i64(prog, metas, mut env, elem_e, mut cb, mode, false, "")
+            let (hr, elo, ehi) = expr_proven_range(prog, metas, env, elem_e)
+            let byte_expr = if hr && elo >= m.val_lo && ehi <= m.val_hi {
+                if m.val_lo == 0 {
+                    "(${ee}).to_u64()"
+                } else {
+                    "((${ee}).to_u64() - ${fmt_u64_lit(aot_i64_bits(m.val_lo))})"
+                }
+            } else {
+                let ev = cb_fresh(mut cb, "se")
+                cb_line(mut cb, "let ${ev}: i64 = ${ee}")
+                cb_line(mut cb, "if ${ev} < ${fmt_i64_lit(m.val_lo)} || ${ev} > ${fmt_i64_lit(m.val_hi)} {")
+                cb.indent += 1
+                emit_deopt_abort(mut cb, mode, false, "")
+                cb.indent -= 1
+                cb_line(mut cb, "}")
+                if m.val_lo == 0 {
+                    "${ev}.to_u64()"
+                } else {
+                    "(${ev}.to_u64() - ${fmt_u64_lit(aot_i64_bits(m.val_lo))})"
+                }
+            }
+            let sw = cb_fresh(mut cb, "sw")
+            let sl = cb_fresh(mut cb, "sl")
+            cb_line(mut cb, "let ${sw} = ${next_name}.w${m.word_idx}")
+            cb_line(mut cb, "let ${sl} = ${sw} & 0xff")
+            cb_line(mut cb, "if ${sl} >= ${fmt_u64_lit(m.cap_len)} {")
+            cb.indent += 1
+            emit_deopt_abort(mut cb, mode, false, "")
+            cb.indent -= 1
+            cb_line(mut cb, "}")
+            if m.num_words == 1 {
+                cb_line(mut cb, "${next_name}.w${m.word_idx} = (${sw} + 1) | ((${byte_expr} & 0xff) << ((${sl} + 1) << 3))")
+            } else {
+                let pos = cb_fresh(mut cb, "sp")
+                let wi = cb_fresh(mut cb, "swi")
+                let sh = cb_fresh(mut cb, "ssh")
+                cb_line(mut cb, "${next_name}.w${m.word_idx} = ${sw} + 1")
+                cb_line(mut cb, "let ${pos} = ${sl} + 1")
+                cb_line(mut cb, "let ${wi} = ${fmt_u64_lit(m.word_idx)} + (${pos} >> 3)")
+                cb_line(mut cb, "let ${sh} = (${pos} & 7) << 3")
+                cb_line(mut cb, "set_word(mut ${next_name}, ${wi}, get_word(${next_name}, ${wi}) | ((${byte_expr} & 0xff) << ${sh}))")
+            }
+        },
+        .AssignSeqTail(vi) => {
+            let m = metas[vi.to_u64()]
+            let sw = cb_fresh(mut cb, "tw")
+            let sl = cb_fresh(mut cb, "tl")
+            cb_line(mut cb, "let ${sw} = ${next_name}.w${m.word_idx}")
+            cb_line(mut cb, "let ${sl} = ${sw} & 0xff")
+            cb_line(mut cb, "if ${sl} == 0 {")
+            cb.indent += 1
+            emit_deopt_abort(mut cb, mode, false, "")
+            cb.indent -= 1
+            cb_line(mut cb, "}")
+            if m.num_words == 1 {
+                cb_line(mut cb, "${next_name}.w${m.word_idx} = ((${sw} >> 8) & 0xffffffffffffff00) | (${sl} - 1)")
+            } else {
+                for j in 0..m.num_words {
+                    let wi = m.word_idx + j
+                    let cur_w = if j == 0 { "${sw}" } else { "${next_name}.w${wi}" }
+                    let shifted = if j + 1 < m.num_words {
+                        "((${cur_w} >> 8) | ((${next_name}.w${wi + 1} & 0xff) << 56))"
+                    } else {
+                        "(${cur_w} >> 8)"
+                    }
+                    if j == 0 {
+                        cb_line(mut cb, "${next_name}.w${wi} = (${shifted} & 0xffffffffffffff00) | (${sl} - 1)")
+                    } else {
+                        cb_line(mut cb, "${next_name}.w${wi} = ${shifted}")
+                    }
+                }
+            }
+        },
+        .AssignSeqEmpty(vi) => {
+            let m = metas[vi.to_u64()]
+            for j in 0..m.num_words {
+                cb_line(mut cb, "${next_name}.w${m.word_idx + j} = 0")
+            }
+        },
+        _ => {
+            emit_deopt_abort(mut cb, mode, false, "")
+        },
+    }
+}
+
+priv fn emit_seq_steps(
+    prog: PackedProgram,
+    metas: [AotVarMeta],
+    mut env: LocalEnv,
+    steps: [u32],
+    start: u64,
+    base_state: str,
+    owned_next: bool,
+    mut cb: CodeBuf,
+    mode: EmitMode,
+) {
+    let n = steps.len()
+    if start >= n {
+        emit_leaf_sink(mut cb, base_state, mode)
+        return
+    }
+    let sid = steps[start]
+    match prog.actions[sid.to_u64()] {
+        .Guard(e) => {
+            let cond = emit_eval_bool(prog, metas, mut env, e, mut cb, mode, false, "")
+            cb_line(mut cb, "if ${cond} {")
+            cb.indent += 1
+            emit_seq_steps(prog, metas, mut env, steps, start + 1, base_state, owned_next, mut cb, mode)
+            cb.indent -= 1
+            cb_line(mut cb, "}")
+        },
+        _ => {
+            if start == n - 1 && is_aot_branching(prog.actions[sid.to_u64()]) {
+                emit_action(prog, metas, mut env, sid, base_state, false, mut cb, mode)
+                return
+            }
+            if is_aot_branching(prog.actions[sid.to_u64()]) {
+                emit_deopt_abort(mut cb, mode, false, "")
+                return
+            }
+            let cur_next = if owned_next {
+                base_state
+            } else {
+                let nn = cb_fresh(mut cb, "next")
+                cb_line(mut cb, "let ${nn} = ${base_state}")
+                nn
+            }
+            emit_assign_step(prog, metas, mut env, sid, cur_next, mut cb, mode)
+            emit_seq_steps(prog, metas, mut env, steps, start + 1, cur_next, true, mut cb, mode)
+        },
+    }
+}
+
+priv fn emit_action(
+    prog: PackedProgram,
+    metas: [AotVarMeta],
+    mut env: LocalEnv,
+    action_id: u32,
+    base_state: str,
+    owned_next: bool,
+    mut cb: CodeBuf,
+    mode: EmitMode,
+) {
+    match prog.actions[action_id.to_u64()] {
+        .Seq(steps) => {
+            emit_seq_steps(prog, metas, mut env, steps, 0, base_state, owned_next, mut cb, mode)
+        },
+        .Choice(branches) => {
+            for b in branches {
+                emit_action(prog, metas, mut env, b, base_state, false, mut cb, mode)
+            }
+        },
+        .ExistsRange(slot, lo, hi, body) => {
+            if lo > hi {
+                return
+            }
+            let lv = cb_fresh(mut cb, "loc")
+            if lo == hi {
+                cb_line(mut cb, "let ${lv}: i64 = ${fmt_i64_lit(lo)}")
+                let saved = local_env_push(mut env, slot, lv.clone(), true, lo, hi)
+                emit_action(prog, metas, mut env, body, base_state, false, mut cb, mode)
+                local_env_pop(mut env, move saved)
+            } else if lo >= 0 && hi < 9223372036854775807 {
+                cb_line(mut cb, "for ${lv} in ${lo}i64..=${hi}i64 {")
+                cb.indent += 1
+                let saved = local_env_push(mut env, slot, lv.clone(), true, lo, hi)
+                emit_action(prog, metas, mut env, body, base_state, false, mut cb, mode)
+                local_env_pop(mut env, move saved)
+                cb.indent -= 1
+                cb_line(mut cb, "}")
+            } else {
+                cb_line(mut cb, "let ${lv}: i64 = ${fmt_i64_lit(lo)}")
+                cb_line(mut cb, "loop {")
+                cb.indent += 1
+                let saved = local_env_push(mut env, slot, lv.clone(), true, lo, hi)
+                emit_action(prog, metas, mut env, body, base_state, false, mut cb, mode)
+                local_env_pop(mut env, move saved)
+                cb_line(mut cb, "if ${emit_stop_check(mode)} || ${lv} == ${fmt_i64_lit(hi)} { break }")
+                cb_line(mut cb, "${lv} += 1")
+                cb.indent -= 1
+                cb_line(mut cb, "}")
+            }
+        },
+        .ExistsTwo(slot, e0, e1, body) => {
+            let v0_expr = emit_eval_i64(prog, metas, mut env, e0, mut cb, mode, false, "")
+            let v0 = cb_fresh(mut cb, "e0")
+            cb_line(mut cb, "let ${v0}: i64 = ${v0_expr}")
+            let v1_expr = emit_eval_i64(prog, metas, mut env, e1, mut cb, mode, false, "")
+            let v1 = cb_fresh(mut cb, "e1")
+            cb_line(mut cb, "let ${v1}: i64 = ${v1_expr}")
+            let (h0, lo0, hi0) = expr_proven_range(prog, metas, env, e0)
+            let (h1, lo1, hi1) = expr_proven_range(prog, metas, env, e1)
+            let hr = h0 && h1
+            let rlo = if lo0 < lo1 { lo0 } else { lo1 }
+            let rhi = if hi0 > hi1 { hi0 } else { hi1 }
+            let iter = cb_fresh(mut cb, "ti")
+            let lv = cb_fresh(mut cb, "loc")
+            cb_line(mut cb, "let ${iter}: u64 = 0")
+            cb_line(mut cb, "while ${iter} < 2 {")
+            cb.indent += 1
+            cb_line(mut cb, "if ${iter} == 1 && ${v1} == ${v0} { break }")
+            cb_line(mut cb, "let ${lv}: i64 = if ${iter} == 0 { ${v0} } else { ${v1} }")
+            let saved = local_env_push(mut env, slot, lv.clone(), hr, rlo, rhi)
+            emit_action(prog, metas, mut env, body, base_state, false, mut cb, mode)
+            local_env_pop(mut env, move saved)
+            cb_line(mut cb, "${iter} += 1")
+            cb.indent -= 1
+            cb_line(mut cb, "}")
+        },
+        .If(cond_e, then_a, else_a) => {
+            let cond = emit_eval_bool(prog, metas, mut env, cond_e, mut cb, mode, false, "")
+            cb_line(mut cb, "if ${cond} {")
+            cb.indent += 1
+            emit_action(prog, metas, mut env, then_a, base_state, false, mut cb, mode)
+            cb.indent -= 1
+            cb_line(mut cb, "} else {")
+            cb.indent += 1
+            emit_action(prog, metas, mut env, else_a, base_state, false, mut cb, mode)
+            cb.indent -= 1
+            cb_line(mut cb, "}")
+        },
+        .LetBind(slot, val_e, body_a) => {
+            let ve = emit_eval_i64(prog, metas, mut env, val_e, mut cb, mode, false, "")
+            let (hr, rlo, rhi) = expr_proven_range(prog, metas, env, val_e)
+            let lv = cb_fresh(mut cb, "loc")
+            cb_line(mut cb, "let ${lv}: i64 = ${ve}")
+            let saved = local_env_push(mut env, slot, lv.clone(), hr, rlo, rhi)
+            emit_action(prog, metas, mut env, body_a, base_state, false, mut cb, mode)
+            local_env_pop(mut env, move saved)
+        },
+        .Guard(e) => {
+            let cond = emit_eval_bool(prog, metas, mut env, e, mut cb, mode, false, "")
+            cb_line(mut cb, "if ${cond} {")
+            cb.indent += 1
+            emit_leaf_sink(mut cb, base_state, mode)
+            cb.indent -= 1
+            cb_line(mut cb, "}")
+        },
+        _ => {
+            let nn = cb_fresh(mut cb, "next")
+            cb_line(mut cb, "let ${nn} = ${base_state}")
+            emit_assign_step(prog, metas, mut env, action_id, nn, mut cb, mode)
+            emit_leaf_sink(mut cb, nn, mode)
+        },
+    }
+}
+
+// ============================================================================
+// Formatting codegen (`format_state` with baked-in TLC value tables)
+// ============================================================================
+
+priv fn emit_enum_formatter(mut cb: CodeBuf, fn_name: str, vals: [Val], interner: ModelInterner) {
+    cb_line(mut cb, "priv fn ${fn_name}(idx: u64) -> str {")
+    cb.indent += 1
+    if vals.is_empty() {
+        cb_line(mut cb, "let _ = idx")
+        cb_line(mut cb, "\"FALSE\"")
+    } else {
+        cb_line(mut cb, "match idx {")
+        cb.indent += 1
+        for i in 0..vals.len() {
+            let formatted = escape_blood_str(format_val(vals[i], interner))
+            cb_line(mut cb, "${i} => ${formatted},")
+        }
+        cb_line(mut cb, "_ => \"FALSE\",")
+        cb.indent -= 1
+        cb_line(mut cb, "}")
+    }
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "")
+}
+
+priv fn emit_format_state(
+    mut cb: CodeBuf,
+    layout: PackedLayout,
+    var_names: [str],
+    interner: ModelInterner,
+) {
+    // Emit dedicated enum/seq-elem formatter functions first
+    for vi in 0..layout.vars.len() {
+        match layout.vars[vi] {
+            .Scalar { kind, word_idx: _ } => {
+                if kind is .Enum(vals) {
+                    emit_enum_formatter(mut cb, "fmt_var_${vi}_enum", vals, interner)
+                }
+            },
+            .DenseFunc { domain: _, domain_kind: _, range, word_idx: _, num_words: _, len: _ } => {
+                if range is .Enum(vals) {
+                    emit_enum_formatter(mut cb, "fmt_var_${vi}_range", vals, interner)
+                }
+            },
+            .BoundedSeq { elem_universe, elem_kind: _, max_len: _, cap_len: _, word_idx: _, num_words: _ } => {
+                emit_enum_formatter(mut cb, "fmt_var_${vi}_elem", elem_universe, interner)
+            },
+            .BitSet { universe: _, word_idx: _ } => {},
+        }
+    }
+
+    cb_line(mut cb, "@overflow(wrap)")
+    cb_line(mut cb, "priv fn format_state(s: State) -> str {")
+    cb.indent += 1
+    cb_line(mut cb, "let out = \"\"")
+    for vi in 0..layout.vars.len() {
+        let vname = if vi < var_names.len() { var_names[vi].clone() } else { "v${vi}" }
+        let prefix = escape_blood_str("/\\ ${vname} = ")
+        cb_line(mut cb, "out.push(${prefix})")
+        match layout.vars[vi] {
+            .Scalar { kind, word_idx } => {
+                match kind {
+                    .Bool => {
+                        cb_line(mut cb, "out.push(if s.w${word_idx} != 0 { \"TRUE\" } else { \"FALSE\" })")
+                    },
+                    .IntRange(_, _) => {
+                        cb_line(mut cb, "std.text.push_i64(mut out, s.w${word_idx}.to_i64())")
+                    },
+                    .Enum(_) => {
+                        cb_line(mut cb, "out.push(fmt_var_${vi}_enum(s.w${word_idx}))")
+                    },
+                }
+            },
+            .BitSet { universe, word_idx } => {
+                cb_line(mut cb, "out.push(\"{\")")
+                if !universe.is_empty() {
+                    cb_line(mut cb, "let first_${vi} = true")
+                    cb_line(mut cb, "let mask_${vi} = s.w${word_idx}")
+                    for b in 0..universe.len() {
+                        let formatted = escape_blood_str(format_val(universe[b], interner))
+                        cb_line(mut cb, "if ((mask_${vi} >> ${b}u64) & 1) != 0 {")
+                        cb.indent += 1
+                        cb_line(mut cb, "if !first_${vi} { out.push(\", \") }")
+                        cb_line(mut cb, "first_${vi} = false")
+                        cb_line(mut cb, "out.push(${formatted})")
+                        cb.indent -= 1
+                        cb_line(mut cb, "}")
+                    }
+                }
+                cb_line(mut cb, "out.push(\"}\")")
+            },
+            .DenseFunc { domain, domain_kind: _, range, word_idx, num_words: _, len } => {
+                if len == 0 {
+                    cb_line(mut cb, "out.push(\"<<>>\")")
+                } else {
+                    let is_rec = is_aot_record_keys(domain)
+                    cb_line(mut cb, if is_rec { "out.push(\"[\")" } else { "out.push(\"(\")" })
+                    for k in 0..len {
+                        if k > 0 {
+                            cb_line(mut cb, if is_rec { "out.push(\", \")" } else { "out.push(\" @@ \")" })
+                        }
+                        if is_rec {
+                            if domain[k] is .Str(field) {
+                                cb_line(mut cb, "out.push(${escape_blood_str("${field} |-> ")})")
+                            }
+                        } else {
+                            let kf = format_val(domain[k], interner)
+                            cb_line(mut cb, "out.push(${escape_blood_str("${kf} :> ")})")
+                        }
+                        let wi = word_idx + (k >> 3)
+                        let sh = (k & 7) << 3
+                        let raw_expr = if sh == 0 {
+                            "(s.w${wi} & 0xff)"
+                        } else {
+                            "((s.w${wi} >> ${sh}u64) & 0xff)"
+                        }
+                        match range {
+                            .Bool => {
+                                cb_line(mut cb, "out.push(if ${raw_expr} != 0 { \"TRUE\" } else { \"FALSE\" })")
+                            },
+                            .IntRange(lo, _) => {
+                                if lo == 0 {
+                                    cb_line(mut cb, "std.text.push_i64(mut out, ${raw_expr}.to_i64())")
+                                } else {
+                                    cb_line(mut cb, "std.text.push_i64(mut out, (${fmt_u64_lit(aot_i64_bits(lo))} + ${raw_expr}).to_i64())")
+                                }
+                            },
+                            .Enum(_) => {
+                                cb_line(mut cb, "out.push(fmt_var_${vi}_range(${raw_expr}))")
+                            },
+                        }
+                    }
+                    cb_line(mut cb, if is_rec { "out.push(\"]\")" } else { "out.push(\")\")" })
+                }
+            },
+            .BoundedSeq { elem_universe: _, elem_kind: _, max_len: _, cap_len: _, word_idx, num_words } => {
+                cb_line(mut cb, "out.push(\"<<\")")
+                cb_line(mut cb, "let slen_${vi} = s.w${word_idx} & 0xff")
+                cb_line(mut cb, "for k_${vi} in 0u64..slen_${vi} {")
+                cb.indent += 1
+                cb_line(mut cb, "if k_${vi} > 0 { out.push(\", \") }")
+                if num_words == 1 {
+                    cb_line(mut cb, "let raw_${vi} = (s.w${word_idx} >> ((k_${vi} + 1) << 3)) & 0xff")
+                } else {
+                    cb_line(mut cb, "let pos_${vi} = k_${vi} + 1")
+                    cb_line(mut cb, "let raw_${vi} = (get_word(s, ${word_idx}u64 + (pos_${vi} >> 3)) >> ((pos_${vi} & 7) << 3)) & 0xff")
+                }
+                cb_line(mut cb, "out.push(fmt_var_${vi}_elem(raw_${vi}))")
+                cb.indent -= 1
+                cb_line(mut cb, "}")
+                cb_line(mut cb, "out.push(\">>\")")
+            },
+        }
+        cb_line(mut cb, "out.push(\"\\n\")")
+    }
+    cb_line(mut cb, "out")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "")
+}
+
+// ============================================================================
+// Top-level emitter (`emit_blood_checker`)
+// ============================================================================
+
+/// Emits a complete, standalone, zero-allocation Blood v0.0.26 model checker (`namespace tla_spec`)
+/// compiled directly from `prog` with exact 1:1 semantics to `packed_exec.blood`.
+pub fn emit_blood_checker(
+    prog: PackedProgram,
+    spec_name: str,
+    var_names: [str],
+    interner: ModelInterner,
+) -> str {
+    let stride = prog.layout.stride
+    let metas = build_aot_var_metas(prog.layout)
+    let usage = analyze_usage(prog, metas)
+    let cb = code_buf_new()
+
+    cb_line(mut cb, "// Generated by tla-blood AOT compiler for spec: ${spec_name}")
+    cb_line(mut cb, "namespace tla_spec")
+    cb_line(mut cb, "")
+    cb_line(mut cb, "priv const SPEC_NAME: str = ${escape_blood_str(spec_name)}")
+    cb_line(mut cb, "priv const DEFAULT_CHECK_DEADLOCK: bool = ${if prog.check_deadlock { "true" } else { "false" }}")
+    cb_line(mut cb, "priv const NO_PARENT: u32 = 0xffffffff")
+    cb_line(mut cb, "")
+
+    // Exact-width State struct
+    cb_line(mut cb, "@derive(Copy, Eq)")
+    cb_line(mut cb, "priv struct State {")
+    cb.indent += 1
+    for i in 0..stride {
+        cb_line(mut cb, "w${i}: u64")
+    }
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "")
+
+    // Optional word-indexed helpers (only emitted when a variable spans >1 word)
+    if usage.uses_word_index {
+        cb_line(mut cb, "@inline")
+        cb_line(mut cb, "priv fn get_word(s: State, wi: u64) -> u64 {")
+        cb.indent += 1
+        cb_line(mut cb, "match wi {")
+        cb.indent += 1
+        for i in 0..stride {
+            cb_line(mut cb, "${i} => s.w${i},")
+        }
+        cb_line(mut cb, "_ => 0,")
+        cb.indent -= 1
+        cb_line(mut cb, "}")
+        cb.indent -= 1
+        cb_line(mut cb, "}")
+        cb_line(mut cb, "")
+
+        cb_line(mut cb, "@inline")
+        cb_line(mut cb, "priv fn set_word(mut s: State, wi: u64, v: u64) {")
+        cb.indent += 1
+        cb_line(mut cb, "match wi {")
+        cb.indent += 1
+        for i in 0..stride {
+            cb_line(mut cb, "${i} => { s.w${i} = v },")
+        }
+        cb_line(mut cb, "_ => {},")
+        cb.indent -= 1
+        cb_line(mut cb, "}")
+        cb.indent -= 1
+        cb_line(mut cb, "}")
+        cb_line(mut cb, "")
+    }
+
+    // Hashing & exact-stride fingerprint
+    cb_line(mut cb, "@overflow(wrap)")
+    cb_line(mut cb, "@inline")
+    cb_line(mut cb, "priv fn mix64(x: u64) -> u64 {")
+    cb.indent += 1
+    cb_line(mut cb, "let z = x")
+    cb_line(mut cb, "z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9")
+    cb_line(mut cb, "z = (z ^ (z >> 27)) * 0x94d049bb133111eb")
+    cb_line(mut cb, "z ^ (z >> 31)")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "")
+
+    cb_line(mut cb, "@overflow(wrap)")
+    cb_line(mut cb, "@inline")
+    cb_line(mut cb, "priv fn combine_hash(acc: u64, val: u64) -> u64 {")
+    cb.indent += 1
+    cb_line(mut cb, "mix64(acc ^ (val + 0x9e3779b97f4a7c15 + (acc << 6) + (acc >> 2)))")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "")
+
+    cb_line(mut cb, "@overflow(wrap)")
+    cb_line(mut cb, "@inline")
+    cb_line(mut cb, "priv fn fp_state(s: State) -> u64 {")
+    cb.indent += 1
+    cb_line(mut cb, "let h = mix64(0x9e3779b97f4a7c15 ^ ${stride}u64)")
+    for i in 0..stride {
+        cb_line(mut cb, "h = combine_hash(h, s.w${i})")
+    }
+    cb_line(mut cb, "if h == 0 { 1 } else { h }")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "")
+
+    // Optional TLA+ floor division / Euclidean mod helpers
+    if usage.uses_div {
+        cb_line(mut cb, "@overflow(wrap)")
+        cb_line(mut cb, "@inline")
+        cb_line(mut cb, "priv fn tla_div(a: i64, b: i64, mut deopt: bool) -> i64 {")
+        cb.indent += 1
+        cb_line(mut cb, "if b <= 0 {")
+        cb.indent += 1
+        cb_line(mut cb, "deopt = true")
+        cb_line(mut cb, "return 0")
+        cb.indent -= 1
+        cb_line(mut cb, "}")
+        cb_line(mut cb, "let q = a / b")
+        cb_line(mut cb, "let r = a % b")
+        cb_line(mut cb, "if r < 0 { q - 1 } else { q }")
+        cb.indent -= 1
+        cb_line(mut cb, "}")
+        cb_line(mut cb, "")
+    }
+
+    if usage.uses_mod {
+        cb_line(mut cb, "@overflow(wrap)")
+        cb_line(mut cb, "@inline")
+        cb_line(mut cb, "priv fn tla_mod(a: i64, b: i64, mut deopt: bool) -> i64 {")
+        cb.indent += 1
+        cb_line(mut cb, "if b <= 0 {")
+        cb.indent += 1
+        cb_line(mut cb, "deopt = true")
+        cb_line(mut cb, "return 0")
+        cb.indent -= 1
+        cb_line(mut cb, "}")
+        cb_line(mut cb, "let r = a % b")
+        cb_line(mut cb, "if r < 0 { r + b } else { r }")
+        cb.indent -= 1
+        cb_line(mut cb, "}")
+        cb_line(mut cb, "")
+    }
+
+    // Referenced compile-time lookup tables
+    for tid in 0..prog.tables.len() {
+        if !usage.used_tables[tid] {
+            continue
+        }
+        let tbl = prog.tables[tid]
+        cb_line(mut cb, "@inline")
+        cb_line(mut cb, "priv fn lut_${tid}(idx: i64) -> i64 {")
+        cb.indent += 1
+        if tbl.is_empty() {
+            cb_line(mut cb, "let _ = idx")
+            cb_line(mut cb, "-1")
+        } else {
+            cb_line(mut cb, "match idx {")
+            cb.indent += 1
+            for k in 0..tbl.len() {
+                cb_line(mut cb, "${k} => ${fmt_i64_lit(tbl[k])},")
+            }
+            cb_line(mut cb, "_ => -1,")
+            cb.indent -= 1
+            cb_line(mut cb, "}")
+        }
+        cb.indent -= 1
+        cb_line(mut cb, "}")
+        cb_line(mut cb, "")
+    }
+
+    // Initial states
+    cb_line(mut cb, "priv fn init_states() -> Vec<State> {")
+    cb.indent += 1
+    if prog.init_states.is_empty() {
+        cb_line(mut cb, "[]")
+    } else {
+        cb_line(mut cb, "[")
+        cb.indent += 1
+        for st in prog.init_states {
+            let fields = ""
+            for i in 0..stride {
+                if i > 0 {
+                    fields.push(", ")
+                }
+                fields.push("w${i}: ${fmt_u64_lit(st.words[i])}")
+            }
+            cb_line(mut cb, "State { ${fields} },")
+        }
+        cb.indent -= 1
+        cb_line(mut cb, "]")
+    }
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "")
+
+    // Compiled constraints (only emitted when present)
+    if usage.has_constraints {
+        cb_line(mut cb, "@overflow(wrap)")
+        cb_line(mut cb, "@inline")
+        cb_line(mut cb, "priv fn check_constraints(curr: State, mut deopt: bool) -> bool {")
+        cb.indent += 1
+        let c_env = local_env_new()
+        let used_deopt = false
+        for cid in prog.constraints {
+            if !is_pure_inline(prog, metas, c_env, cid) {
+                used_deopt = true
+            }
+            let cond = emit_eval_bool(prog, metas, mut c_env, cid, mut cb, .Single, true, "false")
+            cb_line(mut cb, "if !(${cond}) { return false }")
+        }
+        if !used_deopt {
+            cb_line(mut cb, "let _ = deopt")
+        }
+        cb_line(mut cb, "true")
+        cb.indent -= 1
+        cb_line(mut cb, "}")
+        cb_line(mut cb, "")
+    }
+
+    // Compiled invariants (AlwaysTrue invariants folded away completely)
+    let has_invs = !usage.active_invariants.is_empty()
+    if has_invs {
+        cb_line(mut cb, "priv fn inv_name(idx: i64) -> str {")
+        cb.indent += 1
+        cb_line(mut cb, "match idx {")
+        cb.indent += 1
+        for i in usage.active_invariants {
+            cb_line(mut cb, "${i} => ${escape_blood_str(prog.invariants[i].name)},")
+        }
+        cb_line(mut cb, "_ => \"\",")
+        cb.indent -= 1
+        cb_line(mut cb, "}")
+        cb.indent -= 1
+        cb_line(mut cb, "}")
+        cb_line(mut cb, "")
+
+        cb_line(mut cb, "@overflow(wrap)")
+        cb_line(mut cb, "@inline")
+        cb_line(mut cb, "priv fn check_invariants(curr: State, mut deopt: bool) -> i64 {")
+        cb.indent += 1
+        let i_env = local_env_new()
+        let inv_used_deopt = false
+        for i in usage.active_invariants {
+            let eid = prog.invariants[i].expr
+            if !is_pure_inline(prog, metas, i_env, eid) {
+                inv_used_deopt = true
+            }
+            let cond = emit_eval_bool(prog, metas, mut i_env, eid, mut cb, .Single, true, "-1")
+            cb_line(mut cb, "if !(${cond}) { return ${i}i64 }")
+        }
+        if !inv_used_deopt {
+            cb_line(mut cb, "let _ = deopt")
+        }
+        cb_line(mut cb, "-1")
+        cb.indent -= 1
+        cb_line(mut cb, "}")
+        cb_line(mut cb, "")
+    }
+
+    // Trace state formatter
+    emit_format_state(mut cb, prog.layout, var_names, interner)
+
+    // Trace formatter
+    cb_line(mut cb, "priv fn format_trace(trace: [State]) -> str {")
+    cb.indent += 1
+    cb_line(mut cb, "let out = \"\"")
+    cb_line(mut cb, "for step in 0u64..trace.len() {")
+    cb.indent += 1
+    cb_line(mut cb, "let state_num = step + 1")
+    cb_line(mut cb, "if step == 0 {")
+    cb.indent += 1
+    cb_line(mut cb, "out.push(\"State $$state_num: <Initial predicate>\\n\")")
+    cb.indent -= 1
+    cb_line(mut cb, "} else {")
+    cb.indent += 1
+    cb_line(mut cb, "out.push(\"State $$state_num: <Action>\\n\")")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "out.push(format_state(trace[step]))")
+    cb_line(mut cb, "out.push(\"\\n\")")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "out")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "")
+
+    // Open-addressing hash sets (single-worker & lock-free atomic multi-worker)
+    emit_fp_sets(mut cb)
+
+    // Worker & single-thread contexts + fused hot/cold leaf sinks
+    emit_bfs_contexts(mut cb, usage.has_constraints, has_invs)
+
+    // Compiled straight-line Next action (3 specialized entrypoints: single, parallel, trace-replay)
+    cb_line(mut cb, "@overflow(wrap)")
+    cb_line(mut cb, "priv fn expand_single(curr: State, parent_id: u32, mut ctx: SingleCtx) {")
+    cb.indent += 1
+    let env_s = local_env_new()
+    emit_action(prog, metas, mut env_s, prog.next_action, "curr", false, mut cb, .Single)
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "")
+
+    cb_line(mut cb, "@overflow(wrap)")
+    cb_line(mut cb, "priv fn expand_parallel(")
+    cb.indent += 1
+    cb_line(mut cb, "curr: State,")
+    cb_line(mut cb, "parent_id: u32,")
+    cb_line(mut cb, "seen_slots: [std.sync.Atomic<u64>],")
+    cb_line(mut cb, "seen_mask: u64,")
+    cb_line(mut cb, "stop_flag: std.sync.Atomic<bool>,")
+    cb_line(mut cb, "mut w: WorkerCtx,")
+    cb.indent -= 1
+    cb_line(mut cb, ") {")
+    cb.indent += 1
+    let env_p = local_env_new()
+    emit_action(prog, metas, mut env_p, prog.next_action, "curr", false, mut cb, .Parallel)
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "")
+
+    cb_line(mut cb, "@overflow(wrap)")
+    cb_line(mut cb, "priv fn collect_succs(curr: State, mut out: Vec<State>, mut deopt: bool) {")
+    cb.indent += 1
+    let env_c = local_env_new()
+    emit_action(prog, metas, mut env_c, prog.next_action, "curr", false, mut cb, .Collect)
+    cb_line(mut cb, "let _ = deopt")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "")
+
+    // Trace reconstruction, BFS runners, and CLI main
+    emit_bfs_runners_and_main(mut cb, usage.has_constraints, has_invs)
+
+    cb.out
+}
+
+priv fn emit_fp_sets(mut cb: CodeBuf) {
+    cb_line(mut cb, "priv fn next_pow2(n: u64) -> u64 {")
+    cb.indent += 1
+    cb_line(mut cb, "let cap: u64 = 16")
+    cb_line(mut cb, "while cap < n {")
+    cb.indent += 1
+    cb_line(mut cb, "cap = cap << 1")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "cap")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "")
+
+    cb_line(mut cb, "priv struct FpSet {")
+    cb.indent += 1
+    cb_line(mut cb, "slots: Vec<u64>")
+    cb_line(mut cb, "count: u64")
+    cb_line(mut cb, "mask: u64")
+    cb_line(mut cb, "max_load: u64")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "")
+
+    cb_line(mut cb, "priv fn fp_set_new(cap: u64) -> FpSet {")
+    cb.indent += 1
+    cb_line(mut cb, "let actual = next_pow2(cap)")
+    cb_line(mut cb, "FpSet {")
+    cb.indent += 1
+    cb_line(mut cb, "slots: Vec.filled(actual, 0),")
+    cb_line(mut cb, "count: 0,")
+    cb_line(mut cb, "mask: actual - 1,")
+    cb_line(mut cb, "max_load: (actual * 65) / 100,")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "")
+
+    cb_line(mut cb, "@overflow(wrap)")
+    cb_line(mut cb, "priv fn fp_set_grow(mut s: FpSet) {")
+    cb.indent += 1
+    cb_line(mut cb, "let old_cap = s.slots.len()")
+    cb_line(mut cb, "let new_cap = old_cap << 1")
+    cb_line(mut cb, "let new_mask = new_cap - 1")
+    cb_line(mut cb, "let new_slots: Vec<u64> = Vec.filled(new_cap, 0)")
+    cb_line(mut cb, "for i in 0..old_cap {")
+    cb.indent += 1
+    cb_line(mut cb, "let key = s.slots[i]")
+    cb_line(mut cb, "if key != 0 {")
+    cb.indent += 1
+    cb_line(mut cb, "let idx = key & new_mask")
+    cb_line(mut cb, "while new_slots[idx] != 0 {")
+    cb.indent += 1
+    cb_line(mut cb, "idx = (idx + 1) & new_mask")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "new_slots[idx] = key")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "s.slots = move new_slots")
+    cb_line(mut cb, "s.mask = new_mask")
+    cb_line(mut cb, "s.max_load = (new_cap * 65) / 100")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "")
+
+    cb_line(mut cb, "@overflow(wrap)")
+    cb_line(mut cb, "@inline")
+    cb_line(mut cb, "priv fn fp_set_insert(mut s: FpSet, fp: u64) -> bool {")
+    cb.indent += 1
+    cb_line(mut cb, "let key = if fp == 0 { 1 } else { fp }")
+    cb_line(mut cb, "if s.count >= s.max_load {")
+    cb.indent += 1
+    cb_line(mut cb, "fp_set_grow(mut s)")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "let idx = key & s.mask")
+    cb_line(mut cb, "loop {")
+    cb.indent += 1
+    cb_line(mut cb, "let cur = s.slots[idx]")
+    cb_line(mut cb, "if cur == 0 {")
+    cb.indent += 1
+    cb_line(mut cb, "s.slots[idx] = key")
+    cb_line(mut cb, "s.count += 1")
+    cb_line(mut cb, "break true")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "if cur == key {")
+    cb.indent += 1
+    cb_line(mut cb, "break false")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "idx = (idx + 1) & s.mask")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "")
+
+    cb_line(mut cb, "priv struct AtomicFpSet {")
+    cb.indent += 1
+    cb_line(mut cb, "slots: Vec<std.sync.Atomic<u64>>")
+    cb_line(mut cb, "mask: u64")
+    cb_line(mut cb, "count: u64")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "")
+
+    cb_line(mut cb, "priv fn atomic_fp_set_new(cap: u64) -> AtomicFpSet {")
+    cb.indent += 1
+    cb_line(mut cb, "let actual = next_pow2(cap)")
+    cb_line(mut cb, "AtomicFpSet {")
+    cb.indent += 1
+    cb_line(mut cb, "slots: Vec.zeroed_atomic_u64(actual),")
+    cb_line(mut cb, "mask: actual - 1,")
+    cb_line(mut cb, "count: 0,")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "")
+
+    cb_line(mut cb, "@overflow(wrap)")
+    cb_line(mut cb, "priv fn atomic_fp_set_grow_to(mut s: AtomicFpSet, min_cap: u64) {")
+    cb.indent += 1
+    cb_line(mut cb, "let old_cap = s.slots.len()")
+    cb_line(mut cb, "let new_cap = old_cap << 1")
+    cb_line(mut cb, "while new_cap < min_cap {")
+    cb.indent += 1
+    cb_line(mut cb, "new_cap = new_cap << 1")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "let new_mask = new_cap - 1")
+    cb_line(mut cb, "let new_slots = Vec.zeroed_atomic_u64(new_cap)")
+    cb_line(mut cb, "for i in 0..old_cap {")
+    cb.indent += 1
+    cb_line(mut cb, "let key = s.slots[i].load(.Relaxed)")
+    cb_line(mut cb, "if key != 0 {")
+    cb.indent += 1
+    cb_line(mut cb, "let idx = key & new_mask")
+    cb_line(mut cb, "while new_slots[idx].load(.Relaxed) != 0 {")
+    cb.indent += 1
+    cb_line(mut cb, "idx = (idx + 1) & new_mask")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "new_slots[idx].store(key, .Relaxed)")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "s.slots = move new_slots")
+    cb_line(mut cb, "s.mask = new_mask")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "")
+
+    cb_line(mut cb, "@overflow(wrap)")
+    cb_line(mut cb, "@inline")
+    cb_line(mut cb, "priv fn atomic_fp_try_insert(slots: [std.sync.Atomic<u64>], mask: u64, fp: u64) -> u8 {")
+    cb.indent += 1
+    cb_line(mut cb, "let key = if fp == 0 { 1 } else { fp }")
+    cb_line(mut cb, "let idx = key & mask")
+    cb_line(mut cb, "let max_probes: u64 = if mask < 256 { mask + 1 } else { 256 }")
+    cb_line(mut cb, "let probes: u64 = 0")
+    cb_line(mut cb, "while probes < max_probes {")
+    cb.indent += 1
+    cb_line(mut cb, "let cur = slots[idx].load(.Relaxed)")
+    cb_line(mut cb, "if cur == key { return 0u8 }")
+    cb_line(mut cb, "if cur == 0 {")
+    cb.indent += 1
+    cb_line(mut cb, "let (prev, ok) = slots[idx].compare_exchange(0, key, .Relaxed, .Relaxed)")
+    cb_line(mut cb, "if ok { return 1u8 }")
+    cb_line(mut cb, "if prev == key { return 0u8 }")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "idx = (idx + 1) & mask")
+    cb_line(mut cb, "probes += 1")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "2u8")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "")
+}
+
+priv fn emit_bfs_contexts(mut cb: CodeBuf, has_constraints: bool, has_invs: bool) {
+    cb_line(mut cb, "priv struct ViolationInfo {")
+    cb.indent += 1
+    cb_line(mut cb, "is_deadlock: bool")
+    cb_line(mut cb, "inv_idx: i64")
+    cb_line(mut cb, "parent_id: u32")
+    cb_line(mut cb, "final_state: Option<State>")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "")
+
+    cb_line(mut cb, "priv struct OverflowItem {")
+    cb.indent += 1
+    cb_line(mut cb, "fp: u64")
+    cb_line(mut cb, "parent_id: u32")
+    cb_line(mut cb, "state: State")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "")
+
+    cb_line(mut cb, "priv struct SingleCtx {")
+    cb.indent += 1
+    cb_line(mut cb, "seen: FpSet")
+    cb_line(mut cb, "state_fps: Vec<u64>")
+    cb_line(mut cb, "state_parents: Vec<u32>")
+    cb_line(mut cb, "next_states: Vec<State>")
+    cb_line(mut cb, "next_ids: Vec<u32>")
+    cb_line(mut cb, "generated: u64")
+    cb_line(mut cb, "had_succ: bool")
+    cb_line(mut cb, "deopt: bool")
+    cb_line(mut cb, "stop: bool")
+    cb_line(mut cb, "violation: Option<ViolationInfo>")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "")
+
+    cb_line(mut cb, "priv fn on_new_single(next: State, fp: u64, parent_id: u32, mut ctx: SingleCtx) {")
+    cb.indent += 1
+    if has_invs {
+        cb_line(mut cb, "let inv_deopt = false")
+        cb_line(mut cb, "let inv_idx = check_invariants(next, mut inv_deopt)")
+        cb_line(mut cb, "if inv_deopt {")
+        cb.indent += 1
+        cb_line(mut cb, "ctx.deopt = true")
+        cb_line(mut cb, "ctx.stop = true")
+        cb_line(mut cb, "return")
+        cb.indent -= 1
+        cb_line(mut cb, "}")
+        cb_line(mut cb, "if inv_idx >= 0 {")
+        cb.indent += 1
+        cb_line(mut cb, "ctx.violation = .Some(ViolationInfo { is_deadlock: false, inv_idx, parent_id, final_state: .Some(next) })")
+        cb_line(mut cb, "ctx.stop = true")
+        cb_line(mut cb, "return")
+        cb.indent -= 1
+        cb_line(mut cb, "}")
+    }
+    cb_line(mut cb, "let next_id = ctx.state_fps.len().to_u32()")
+    cb_line(mut cb, "ctx.state_fps.push(fp)")
+    cb_line(mut cb, "ctx.state_parents.push(parent_id)")
+    cb_line(mut cb, "ctx.next_states.push(next)")
+    cb_line(mut cb, "ctx.next_ids.push(next_id)")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "")
+
+    cb_line(mut cb, "@inline")
+    cb_line(mut cb, "priv fn on_succ_single(next: State, parent_id: u32, mut ctx: SingleCtx) {")
+    cb.indent += 1
+    cb_line(mut cb, "ctx.had_succ = true")
+    if has_constraints {
+        cb_line(mut cb, "let con_deopt = false")
+        cb_line(mut cb, "let con_ok = check_constraints(next, mut con_deopt)")
+        cb_line(mut cb, "if con_deopt {")
+        cb.indent += 1
+        cb_line(mut cb, "ctx.deopt = true")
+        cb_line(mut cb, "ctx.stop = true")
+        cb_line(mut cb, "return")
+        cb.indent -= 1
+        cb_line(mut cb, "}")
+        cb_line(mut cb, "if !con_ok { return }")
+    }
+    cb_line(mut cb, "ctx.generated += 1")
+    cb_line(mut cb, "let fp = fp_state(next)")
+    cb_line(mut cb, "if fp_set_insert(mut ctx.seen, fp) {")
+    cb.indent += 1
+    cb_line(mut cb, "on_new_single(next, fp, parent_id, mut ctx)")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "")
+
+    cb_line(mut cb, "priv struct WorkerCtx {")
+    cb.indent += 1
+    cb_line(mut cb, "generated: u64")
+    cb_line(mut cb, "had_succ: bool")
+    cb_line(mut cb, "deopt: bool")
+    cb_line(mut cb, "stop: bool")
+    cb_line(mut cb, "out_states: Vec<State>")
+    cb_line(mut cb, "out_fps: Vec<u64>")
+    cb_line(mut cb, "out_parents: Vec<u32>")
+    cb_line(mut cb, "overflow: Vec<OverflowItem>")
+    cb_line(mut cb, "violation: Option<ViolationInfo>")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "")
+
+    cb_line(mut cb, "priv fn on_new_parallel(")
+    cb.indent += 1
+    cb_line(mut cb, "next: State,")
+    cb_line(mut cb, "fp: u64,")
+    cb_line(mut cb, "ins: u8,")
+    cb_line(mut cb, "parent_id: u32,")
+    cb_line(mut cb, if has_invs { "stop_flag: std.sync.Atomic<bool>," } else { "_stop_flag: std.sync.Atomic<bool>," })
+    cb_line(mut cb, "mut w: WorkerCtx,")
+    cb.indent -= 1
+    cb_line(mut cb, ") {")
+    cb.indent += 1
+    cb_line(mut cb, "if ins == 2u8 {")
+    cb.indent += 1
+    cb_line(mut cb, "w.overflow.push(OverflowItem { fp, parent_id, state: next })")
+    cb_line(mut cb, "return")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    if has_invs {
+        cb_line(mut cb, "let inv_deopt = false")
+        cb_line(mut cb, "let inv_idx = check_invariants(next, mut inv_deopt)")
+        cb_line(mut cb, "if inv_deopt {")
+        cb.indent += 1
+        cb_line(mut cb, "w.deopt = true")
+        cb_line(mut cb, "w.stop = true")
+        cb_line(mut cb, "stop_flag.store(true, .Relaxed)")
+        cb_line(mut cb, "return")
+        cb.indent -= 1
+        cb_line(mut cb, "}")
+        cb_line(mut cb, "if inv_idx >= 0 {")
+        cb.indent += 1
+        cb_line(mut cb, "w.violation = .Some(ViolationInfo { is_deadlock: false, inv_idx, parent_id, final_state: .Some(next) })")
+        cb_line(mut cb, "w.stop = true")
+        cb_line(mut cb, "stop_flag.store(true, .Relaxed)")
+        cb_line(mut cb, "return")
+        cb.indent -= 1
+        cb_line(mut cb, "}")
+    }
+    cb_line(mut cb, "w.out_states.push(next)")
+    cb_line(mut cb, "w.out_fps.push(fp)")
+    cb_line(mut cb, "w.out_parents.push(parent_id)")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "")
+
+    cb_line(mut cb, "@inline")
+    cb_line(mut cb, "priv fn on_succ_parallel(")
+    cb.indent += 1
+    cb_line(mut cb, "next: State,")
+    cb_line(mut cb, "parent_id: u32,")
+    cb_line(mut cb, "seen_slots: [std.sync.Atomic<u64>],")
+    cb_line(mut cb, "seen_mask: u64,")
+    cb_line(mut cb, "stop_flag: std.sync.Atomic<bool>,")
+    cb_line(mut cb, "mut w: WorkerCtx,")
+    cb.indent -= 1
+    cb_line(mut cb, ") {")
+    cb.indent += 1
+    cb_line(mut cb, "w.had_succ = true")
+    if has_constraints {
+        cb_line(mut cb, "let con_deopt = false")
+        cb_line(mut cb, "let con_ok = check_constraints(next, mut con_deopt)")
+        cb_line(mut cb, "if con_deopt {")
+        cb.indent += 1
+        cb_line(mut cb, "w.deopt = true")
+        cb_line(mut cb, "w.stop = true")
+        cb_line(mut cb, "stop_flag.store(true, .Relaxed)")
+        cb_line(mut cb, "return")
+        cb.indent -= 1
+        cb_line(mut cb, "}")
+        cb_line(mut cb, "if !con_ok { return }")
+    }
+    cb_line(mut cb, "w.generated += 1")
+    cb_line(mut cb, "let fp = fp_state(next)")
+    cb_line(mut cb, "let ins = atomic_fp_try_insert(seen_slots, seen_mask, fp)")
+    cb_line(mut cb, "if ins != 0u8 {")
+    cb.indent += 1
+    cb_line(mut cb, "on_new_parallel(next, fp, ins, parent_id, stop_flag, mut w)")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "")
+}
+
+priv fn emit_bfs_runners_and_main(mut cb: CodeBuf, has_constraints: bool, has_invs: bool) {
+    // Trace reconstruction
+    cb_line(mut cb, "priv fn reconstruct_trace(")
+    cb.indent += 1
+    cb_line(mut cb, "state_fps: [u64],")
+    cb_line(mut cb, "state_parents: [u32],")
+    cb_line(mut cb, "parent_id: u32,")
+    cb_line(mut cb, "final_state: Option<State>,")
+    cb.indent -= 1
+    cb_line(mut cb, ") -> Vec<State> {")
+    cb.indent += 1
+    cb_line(mut cb, "if parent_id == NO_PARENT {")
+    cb.indent += 1
+    cb_line(mut cb, "return match final_state {")
+    cb.indent += 1
+    cb_line(mut cb, ".Some(fs) => [fs],")
+    cb_line(mut cb, ".None => [],")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "let fp_chain: Vec<u64> = []")
+    cb_line(mut cb, "let cur = parent_id")
+    cb_line(mut cb, "let limit = state_fps.len()")
+    cb_line(mut cb, "let steps: u64 = 0")
+    cb_line(mut cb, "while cur != NO_PARENT && cur.to_u64() < limit && steps < limit {")
+    cb.indent += 1
+    cb_line(mut cb, "fp_chain.push(state_fps[cur.to_u64()])")
+    cb_line(mut cb, "cur = state_parents[cur.to_u64()]")
+    cb_line(mut cb, "steps += 1")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "fp_chain.reverse()")
+    cb_line(mut cb, "let trace: Vec<State> = Vec.with_capacity(fp_chain.len() + 1)")
+    cb_line(mut cb, "if !fp_chain.is_empty() {")
+    cb.indent += 1
+    cb_line(mut cb, "let target0 = fp_chain[0]")
+    cb_line(mut cb, "let found0: Option<State> = .None")
+    cb_line(mut cb, "for st in init_states() {")
+    cb.indent += 1
+    cb_line(mut cb, "if fp_state(st) == target0 {")
+    cb.indent += 1
+    cb_line(mut cb, "found0 = .Some(st)")
+    cb_line(mut cb, "break")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "if found0 is .Some(st0) {")
+    cb.indent += 1
+    cb_line(mut cb, "trace.push(st0)")
+    cb_line(mut cb, "let cur_s = st0")
+    cb_line(mut cb, "let succs: Vec<State> = Vec.with_capacity(32)")
+    cb_line(mut cb, "for k in 1..fp_chain.len() {")
+    cb.indent += 1
+    cb_line(mut cb, "let target = fp_chain[k]")
+    cb_line(mut cb, "succs.clear()")
+    cb_line(mut cb, "let r_deopt = false")
+    cb_line(mut cb, "collect_succs(cur_s, mut succs, mut r_deopt)")
+    cb_line(mut cb, "if r_deopt { break }")
+    cb_line(mut cb, "let matched: Option<State> = .None")
+    cb_line(mut cb, "for s in succs {")
+    cb.indent += 1
+    cb_line(mut cb, "if fp_state(s) == target {")
+    cb.indent += 1
+    cb_line(mut cb, "matched = .Some(s)")
+    cb_line(mut cb, "break")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "if matched is .Some(ms) {")
+    cb.indent += 1
+    cb_line(mut cb, "trace.push(ms)")
+    cb_line(mut cb, "cur_s = ms")
+    cb.indent -= 1
+    cb_line(mut cb, "} else {")
+    cb.indent += 1
+    cb_line(mut cb, "break")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "if final_state is .Some(fs) {")
+    cb.indent += 1
+    cb_line(mut cb, "trace.push(fs)")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "trace")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "")
+
+    // Result struct
+    cb_line(mut cb, "priv struct RunOutcome {")
+    cb.indent += 1
+    cb_line(mut cb, "status: u8")
+    cb_line(mut cb, "generated: u64")
+    cb_line(mut cb, "distinct: u64")
+    cb_line(mut cb, "elapsed_ns: u64")
+    cb_line(mut cb, "inv_idx: i64")
+    cb_line(mut cb, "trace: Vec<State>")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "")
+
+    // Single-worker BFS
+    cb_line(mut cb, "priv fn run_single(do_deadlock: bool, t0: u64) -> RunOutcome needs { std.sys.Clock } {")
+    cb.indent += 1
+    cb_line(mut cb, "let ctx = SingleCtx {")
+    cb.indent += 1
+    cb_line(mut cb, "seen: fp_set_new(65536),")
+    cb_line(mut cb, "state_fps: Vec.with_capacity(65536),")
+    cb_line(mut cb, "state_parents: Vec.with_capacity(65536),")
+    cb_line(mut cb, "next_states: Vec.with_capacity(2048),")
+    cb_line(mut cb, "next_ids: Vec.with_capacity(2048),")
+    cb_line(mut cb, "generated: 0,")
+    cb_line(mut cb, "had_succ: false,")
+    cb_line(mut cb, "deopt: false,")
+    cb_line(mut cb, "stop: false,")
+    cb_line(mut cb, "violation: .None,")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "let curr_states: Vec<State> = Vec.with_capacity(2048)")
+    cb_line(mut cb, "let curr_ids: Vec<u32> = Vec.with_capacity(2048)")
+    cb_line(mut cb, "for st in init_states() {")
+    cb.indent += 1
+    cb_line(mut cb, "on_succ_single(st, NO_PARENT, mut ctx)")
+    cb_line(mut cb, "if ctx.deopt {")
+    cb.indent += 1
+    cb_line(mut cb, "return RunOutcome { status: 2, generated: ctx.generated, distinct: ctx.seen.count, elapsed_ns: std.sys.Clock.now() - t0, inv_idx: -1, trace: [] }")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "if ctx.violation is .Some(v) {")
+    cb.indent += 1
+    cb_line(mut cb, "let tr = reconstruct_trace(ctx.state_fps, ctx.state_parents, v.parent_id, v.final_state)")
+    cb_line(mut cb, "return RunOutcome { status: 12, generated: ctx.generated, distinct: ctx.seen.count, elapsed_ns: std.sys.Clock.now() - t0, inv_idx: v.inv_idx, trace: move tr }")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "let tmp_s0 = move curr_states")
+    cb_line(mut cb, "curr_states = move ctx.next_states")
+    cb_line(mut cb, "ctx.next_states = move tmp_s0")
+    cb_line(mut cb, "let tmp_i0 = move curr_ids")
+    cb_line(mut cb, "curr_ids = move ctx.next_ids")
+    cb_line(mut cb, "ctx.next_ids = move tmp_i0")
+    cb_line(mut cb, "while !curr_ids.is_empty() {")
+    cb.indent += 1
+    cb_line(mut cb, "let flen = curr_ids.len()")
+    cb_line(mut cb, "ctx.next_states.clear()")
+    cb_line(mut cb, "ctx.next_ids.clear()")
+    cb_line(mut cb, "for idx in 0..flen {")
+    cb.indent += 1
+    cb_line(mut cb, "let entry_id = curr_ids[idx]")
+    cb_line(mut cb, "ctx.had_succ = false")
+    cb_line(mut cb, "expand_single(curr_states[idx], entry_id, mut ctx)")
+    cb_line(mut cb, "if ctx.deopt {")
+    cb.indent += 1
+    cb_line(mut cb, "return RunOutcome { status: 2, generated: ctx.generated, distinct: ctx.seen.count, elapsed_ns: std.sys.Clock.now() - t0, inv_idx: -1, trace: [] }")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "if ctx.violation is .Some(v) {")
+    cb.indent += 1
+    cb_line(mut cb, "let tr = reconstruct_trace(ctx.state_fps, ctx.state_parents, v.parent_id, v.final_state)")
+    cb_line(mut cb, "return RunOutcome { status: 12, generated: ctx.generated, distinct: ctx.seen.count, elapsed_ns: std.sys.Clock.now() - t0, inv_idx: v.inv_idx, trace: move tr }")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "if do_deadlock && !ctx.had_succ {")
+    cb.indent += 1
+    cb_line(mut cb, "let tr = reconstruct_trace(ctx.state_fps, ctx.state_parents, entry_id, .None)")
+    cb_line(mut cb, "return RunOutcome { status: 11, generated: ctx.generated, distinct: ctx.seen.count, elapsed_ns: std.sys.Clock.now() - t0, inv_idx: -1, trace: move tr }")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "let tmp_s = move curr_states")
+    cb_line(mut cb, "curr_states = move ctx.next_states")
+    cb_line(mut cb, "ctx.next_states = move tmp_s")
+    cb_line(mut cb, "let tmp_i = move curr_ids")
+    cb_line(mut cb, "curr_ids = move ctx.next_ids")
+    cb_line(mut cb, "ctx.next_ids = move tmp_i")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "RunOutcome { status: 0, generated: ctx.generated, distinct: ctx.seen.count, elapsed_ns: std.sys.Clock.now() - t0, inv_idx: -1, trace: [] }")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "")
+
+    // Multi-worker lock-free parallel BFS
+    cb_line(mut cb, "priv fn run_parallel(workers: u64, do_deadlock: bool, t0: u64) -> RunOutcome needs { std.tasks.Tasks, std.sys.Clock } {")
+    cb.indent += 1
+    cb_line(mut cb, "let seen = atomic_fp_set_new(65536)")
+    cb_line(mut cb, "let state_fps: Vec<u64> = Vec.with_capacity(65536)")
+    cb_line(mut cb, "let state_parents: Vec<u32> = Vec.with_capacity(65536)")
+    cb_line(mut cb, "let curr_states: Vec<State> = Vec.with_capacity(2048)")
+    cb_line(mut cb, "let curr_ids: Vec<u32> = Vec.with_capacity(2048)")
+    cb_line(mut cb, "let next_states: Vec<State> = Vec.with_capacity(2048)")
+    cb_line(mut cb, "let next_ids: Vec<u32> = Vec.with_capacity(2048)")
+    cb_line(mut cb, "let generated: u64 = 0")
+    cb_line(mut cb, "for st in init_states() {")
+    cb.indent += 1
+    if has_constraints {
+        cb_line(mut cb, "let con_deopt = false")
+        cb_line(mut cb, "let con_ok = check_constraints(st, mut con_deopt)")
+        cb_line(mut cb, "if con_deopt {")
+        cb.indent += 1
+        cb_line(mut cb, "return RunOutcome { status: 2, generated, distinct: seen.count, elapsed_ns: std.sys.Clock.now() - t0, inv_idx: -1, trace: [] }")
+        cb.indent -= 1
+        cb_line(mut cb, "}")
+        cb_line(mut cb, "if !con_ok { continue }")
+    }
+    cb_line(mut cb, "generated += 1")
+    cb_line(mut cb, "let fp = fp_state(st)")
+    cb_line(mut cb, "let cap = seen.slots.len()")
+    cb_line(mut cb, "if seen.count * 2 >= cap { atomic_fp_set_grow_to(mut seen, cap << 1) }")
+    cb_line(mut cb, "let ins = atomic_fp_try_insert(seen.slots.view_of(), seen.mask, fp)")
+    cb_line(mut cb, "if ins == 2u8 {")
+    cb.indent += 1
+    cb_line(mut cb, "atomic_fp_set_grow_to(mut seen, seen.slots.len() << 1)")
+    cb_line(mut cb, "ins = atomic_fp_try_insert(seen.slots.view_of(), seen.mask, fp)")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "if ins == 1u8 {")
+    cb.indent += 1
+    cb_line(mut cb, "seen.count += 1")
+    if has_invs {
+        cb_line(mut cb, "let inv_deopt = false")
+        cb_line(mut cb, "let inv_idx = check_invariants(st, mut inv_deopt)")
+        cb_line(mut cb, "if inv_deopt {")
+        cb.indent += 1
+        cb_line(mut cb, "return RunOutcome { status: 2, generated, distinct: seen.count, elapsed_ns: std.sys.Clock.now() - t0, inv_idx: -1, trace: [] }")
+        cb.indent -= 1
+        cb_line(mut cb, "}")
+        cb_line(mut cb, "if inv_idx >= 0 {")
+        cb.indent += 1
+        cb_line(mut cb, "return RunOutcome { status: 12, generated, distinct: seen.count, elapsed_ns: std.sys.Clock.now() - t0, inv_idx, trace: [st] }")
+        cb.indent -= 1
+        cb_line(mut cb, "}")
+    }
+    cb_line(mut cb, "let next_id = state_fps.len().to_u32()")
+    cb_line(mut cb, "state_fps.push(fp)")
+    cb_line(mut cb, "state_parents.push(NO_PARENT)")
+    cb_line(mut cb, "curr_states.push(st)")
+    cb_line(mut cb, "curr_ids.push(next_id)")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+
+    cb_line(mut cb, "while !curr_ids.is_empty() {")
+    cb.indent += 1
+    cb_line(mut cb, "let flen = curr_ids.len()")
+    cb_line(mut cb, "next_states.clear()")
+    cb_line(mut cb, "next_ids.clear()")
+    cb_line(mut cb, "let cap = seen.slots.len()")
+    cb_line(mut cb, "let est_load = seen.count + flen * 2")
+    cb_line(mut cb, "if est_load > (cap * 65) / 100 {")
+    cb.indent += 1
+    cb_line(mut cb, "let target = next_pow2((est_load * 100) / 55)")
+    cb_line(mut cb, "atomic_fp_set_grow_to(mut seen, target)")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+
+    cb_line(mut cb, "if flen < 128 {")
+    cb.indent += 1
+    cb_line(mut cb, "let stop_dummy = std.sync.Atomic.new(false)")
+    cb_line(mut cb, "let w = WorkerCtx {")
+    cb.indent += 1
+    cb_line(mut cb, "generated: 0,")
+    cb_line(mut cb, "had_succ: false,")
+    cb_line(mut cb, "deopt: false,")
+    cb_line(mut cb, "stop: false,")
+    cb_line(mut cb, "out_states: Vec.with_capacity(256),")
+    cb_line(mut cb, "out_fps: Vec.with_capacity(256),")
+    cb_line(mut cb, "out_parents: Vec.with_capacity(256),")
+    cb_line(mut cb, "overflow: [],")
+    cb_line(mut cb, "violation: .None,")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "for idx in 0..flen {")
+    cb.indent += 1
+    cb_line(mut cb, "let entry_id = curr_ids[idx]")
+    cb_line(mut cb, "w.had_succ = false")
+    cb_line(mut cb, "expand_parallel(curr_states[idx], entry_id, seen.slots.view_of(), seen.mask, stop_dummy, mut w)")
+    cb_line(mut cb, "if w.deopt {")
+    cb.indent += 1
+    cb_line(mut cb, "return RunOutcome { status: 2, generated: generated + w.generated, distinct: seen.count, elapsed_ns: std.sys.Clock.now() - t0, inv_idx: -1, trace: [] }")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "if w.violation is .Some(v) {")
+    cb.indent += 1
+    cb_line(mut cb, "seen.count += w.out_fps.len() + 1")
+    cb_line(mut cb, "let tr = reconstruct_trace(state_fps, state_parents, v.parent_id, v.final_state)")
+    cb_line(mut cb, "return RunOutcome { status: 12, generated: generated + w.generated, distinct: seen.count, elapsed_ns: std.sys.Clock.now() - t0, inv_idx: v.inv_idx, trace: move tr }")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "if do_deadlock && !w.had_succ {")
+    cb.indent += 1
+    cb_line(mut cb, "seen.count += w.out_fps.len()")
+    cb_line(mut cb, "let tr = reconstruct_trace(state_fps, state_parents, entry_id, .None)")
+    cb_line(mut cb, "return RunOutcome { status: 11, generated: generated + w.generated, distinct: seen.count, elapsed_ns: std.sys.Clock.now() - t0, inv_idx: -1, trace: move tr }")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "generated += w.generated")
+    cb_line(mut cb, "seen.count += w.out_fps.len()")
+    cb_line(mut cb, "let n_small = w.out_fps.len()")
+    cb_line(mut cb, "let base_id = state_fps.len().to_u32()")
+    cb_line(mut cb, "for k in 0..n_small {")
+    cb.indent += 1
+    cb_line(mut cb, "state_fps.push(w.out_fps[k])")
+    cb_line(mut cb, "state_parents.push(w.out_parents[k])")
+    cb_line(mut cb, "next_states.push(w.out_states[k])")
+    cb_line(mut cb, "next_ids.push(base_id + k.to_u32())")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "if !w.overflow.is_empty() {")
+    cb.indent += 1
+    cb_line(mut cb, "let target = next_pow2(((seen.count + w.overflow.len()) * 100) / 55)")
+    cb_line(mut cb, "atomic_fp_set_grow_to(mut seen, target)")
+    cb_line(mut cb, "for ov in w.overflow {")
+    cb.indent += 1
+    cb_line(mut cb, "let ins = atomic_fp_try_insert(seen.slots.view_of(), seen.mask, ov.fp)")
+    cb_line(mut cb, "if ins == 2u8 {")
+    cb.indent += 1
+    cb_line(mut cb, "atomic_fp_set_grow_to(mut seen, seen.slots.len() << 1)")
+    cb_line(mut cb, "ins = atomic_fp_try_insert(seen.slots.view_of(), seen.mask, ov.fp)")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "if ins == 1u8 {")
+    cb.indent += 1
+    cb_line(mut cb, "seen.count += 1")
+    if has_invs {
+        cb_line(mut cb, "let inv_deopt = false")
+        cb_line(mut cb, "let inv_idx = check_invariants(ov.state, mut inv_deopt)")
+        cb_line(mut cb, "if inv_deopt {")
+        cb.indent += 1
+        cb_line(mut cb, "return RunOutcome { status: 2, generated, distinct: seen.count, elapsed_ns: std.sys.Clock.now() - t0, inv_idx: -1, trace: [] }")
+        cb.indent -= 1
+        cb_line(mut cb, "}")
+        cb_line(mut cb, "if inv_idx >= 0 {")
+        cb.indent += 1
+        cb_line(mut cb, "let tr = reconstruct_trace(state_fps, state_parents, ov.parent_id, .Some(ov.state))")
+        cb_line(mut cb, "return RunOutcome { status: 12, generated, distinct: seen.count, elapsed_ns: std.sys.Clock.now() - t0, inv_idx, trace: move tr }")
+        cb.indent -= 1
+        cb_line(mut cb, "}")
+    }
+    cb_line(mut cb, "let nid = state_fps.len().to_u32()")
+    cb_line(mut cb, "state_fps.push(ov.fp)")
+    cb_line(mut cb, "state_parents.push(ov.parent_id)")
+    cb_line(mut cb, "next_states.push(ov.state)")
+    cb_line(mut cb, "next_ids.push(nid)")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb.indent -= 1
+    cb_line(mut cb, "} else {")
+    cb.indent += 1
+    cb_line(mut cb, "let chunk_size: u64 = if flen >= 8192 { 512 } else if flen >= 2048 { 256 } else { 64 }")
+    cb_line(mut cb, "let num_chunks = (flen + chunk_size - 1) / chunk_size")
+    cb_line(mut cb, "let actual_workers = if workers < num_chunks { workers } else { num_chunks }")
+    cb_line(mut cb, "let next_chunk = std.sync.Atomic.new(0u64)")
+    cb_line(mut cb, "let stop_flag = std.sync.Atomic.new(false)")
+    cb_line(mut cb, "let seen_view = seen.slots.view_of()")
+    cb_line(mut cb, "let seen_mask = seen.mask")
+    cb_line(mut cb, "let states_view = curr_states.view_of()")
+    cb_line(mut cb, "let ids_view = curr_ids.view_of()")
+    cb_line(mut cb, "let batches = std.tasks.run_workers(actual_workers) { _wid =>")
+    cb.indent += 1
+    cb_line(mut cb, "let est_out = (flen / actual_workers) + 64")
+    cb_line(mut cb, "let w = WorkerCtx {")
+    cb.indent += 1
+    cb_line(mut cb, "generated: 0,")
+    cb_line(mut cb, "had_succ: false,")
+    cb_line(mut cb, "deopt: false,")
+    cb_line(mut cb, "stop: false,")
+    cb_line(mut cb, "out_states: Vec.with_capacity(est_out),")
+    cb_line(mut cb, "out_fps: Vec.with_capacity(est_out),")
+    cb_line(mut cb, "out_parents: Vec.with_capacity(est_out),")
+    cb_line(mut cb, "overflow: [],")
+    cb_line(mut cb, "violation: .None,")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "while !stop_flag.load(.Relaxed) {")
+    cb.indent += 1
+    cb_line(mut cb, "let cidx = next_chunk.fetch_add(1u64, .Relaxed)")
+    cb_line(mut cb, "if cidx >= num_chunks { break }")
+    cb_line(mut cb, "let lo = cidx * chunk_size")
+    cb_line(mut cb, "let rem = flen - lo")
+    cb_line(mut cb, "let hi = if rem < chunk_size { flen } else { lo + chunk_size }")
+    cb_line(mut cb, "for i in lo..hi {")
+    cb.indent += 1
+    cb_line(mut cb, "if stop_flag.load(.Relaxed) { break }")
+    cb_line(mut cb, "let parent_id = ids_view[i]")
+    cb_line(mut cb, "w.had_succ = false")
+    cb_line(mut cb, "expand_parallel(states_view[i], parent_id, seen_view, seen_mask, stop_flag, mut w)")
+    cb_line(mut cb, "if w.stop { break }")
+    cb_line(mut cb, "if do_deadlock && !w.had_succ {")
+    cb.indent += 1
+    cb_line(mut cb, "stop_flag.store(true, .Relaxed)")
+    cb_line(mut cb, "w.violation = .Some(ViolationInfo { is_deadlock: true, inv_idx: -1, parent_id, final_state: .None })")
+    cb_line(mut cb, "w.stop = true")
+    cb_line(mut cb, "break")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "w")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "let total_new: u64 = 0")
+    cb_line(mut cb, "let total_overflow: u64 = 0")
+    cb_line(mut cb, "for b in batches {")
+    cb.indent += 1
+    cb_line(mut cb, "if b.deopt {")
+    cb.indent += 1
+    cb_line(mut cb, "return RunOutcome { status: 2, generated, distinct: seen.count, elapsed_ns: std.sys.Clock.now() - t0, inv_idx: -1, trace: [] }")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "generated += b.generated")
+    cb_line(mut cb, "total_new += b.out_fps.len()")
+    cb_line(mut cb, "total_overflow += b.overflow.len()")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "seen.count += total_new")
+    cb_line(mut cb, "for b in batches {")
+    cb.indent += 1
+    cb_line(mut cb, "if b.violation is .Some(v) {")
+    cb.indent += 1
+    cb_line(mut cb, "if !v.is_deadlock { seen.count += 1 }")
+    cb_line(mut cb, "let tr = reconstruct_trace(state_fps, state_parents, v.parent_id, v.final_state)")
+    cb_line(mut cb, "let st_code: u8 = if v.is_deadlock { 11 } else { 12 }")
+    cb_line(mut cb, "return RunOutcome { status: st_code, generated, distinct: seen.count, elapsed_ns: std.sys.Clock.now() - t0, inv_idx: v.inv_idx, trace: move tr }")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "state_fps.reserve(total_new + total_overflow)")
+    cb_line(mut cb, "state_parents.reserve(total_new + total_overflow)")
+    cb_line(mut cb, "next_states.reserve(total_new + total_overflow)")
+    cb_line(mut cb, "next_ids.reserve(total_new + total_overflow)")
+    cb_line(mut cb, "let pending_overflow: Vec<OverflowItem> = []")
+    cb_line(mut cb, "for b in move batches {")
+    cb.indent += 1
+    cb_line(mut cb, "let n = b.out_fps.len()")
+    cb_line(mut cb, "let base_id = state_fps.len().to_u32()")
+    cb_line(mut cb, "for k in 0..n {")
+    cb.indent += 1
+    cb_line(mut cb, "state_fps.push(b.out_fps[k])")
+    cb_line(mut cb, "state_parents.push(b.out_parents[k])")
+    cb_line(mut cb, "next_states.push(b.out_states[k])")
+    cb_line(mut cb, "next_ids.push(base_id + k.to_u32())")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "for ov in move b.overflow {")
+    cb.indent += 1
+    cb_line(mut cb, "pending_overflow.push(move ov)")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "if !pending_overflow.is_empty() {")
+    cb.indent += 1
+    cb_line(mut cb, "let target = next_pow2(((seen.count + pending_overflow.len()) * 100) / 55)")
+    cb_line(mut cb, "atomic_fp_set_grow_to(mut seen, target)")
+    cb_line(mut cb, "for ov in pending_overflow {")
+    cb.indent += 1
+    cb_line(mut cb, "let cur_cap = seen.slots.len()")
+    cb_line(mut cb, "if seen.count > (cur_cap * 65) / 100 { atomic_fp_set_grow_to(mut seen, cur_cap << 1) }")
+    cb_line(mut cb, "let ins = atomic_fp_try_insert(seen.slots.view_of(), seen.mask, ov.fp)")
+    cb_line(mut cb, "if ins == 2u8 {")
+    cb.indent += 1
+    cb_line(mut cb, "atomic_fp_set_grow_to(mut seen, seen.slots.len() << 1)")
+    cb_line(mut cb, "ins = atomic_fp_try_insert(seen.slots.view_of(), seen.mask, ov.fp)")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "if ins == 1u8 {")
+    cb.indent += 1
+    cb_line(mut cb, "seen.count += 1")
+    if has_invs {
+        cb_line(mut cb, "let inv_deopt = false")
+        cb_line(mut cb, "let inv_idx = check_invariants(ov.state, mut inv_deopt)")
+        cb_line(mut cb, "if inv_deopt {")
+        cb.indent += 1
+        cb_line(mut cb, "return RunOutcome { status: 2, generated, distinct: seen.count, elapsed_ns: std.sys.Clock.now() - t0, inv_idx: -1, trace: [] }")
+        cb.indent -= 1
+        cb_line(mut cb, "}")
+        cb_line(mut cb, "if inv_idx >= 0 {")
+        cb.indent += 1
+        cb_line(mut cb, "let tr = reconstruct_trace(state_fps, state_parents, ov.parent_id, .Some(ov.state))")
+        cb_line(mut cb, "return RunOutcome { status: 12, generated, distinct: seen.count, elapsed_ns: std.sys.Clock.now() - t0, inv_idx, trace: move tr }")
+        cb.indent -= 1
+        cb_line(mut cb, "}")
+    }
+    cb_line(mut cb, "let nid = state_fps.len().to_u32()")
+    cb_line(mut cb, "state_fps.push(ov.fp)")
+    cb_line(mut cb, "state_parents.push(ov.parent_id)")
+    cb_line(mut cb, "next_states.push(ov.state)")
+    cb_line(mut cb, "next_ids.push(nid)")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "let tmp_s = move curr_states")
+    cb_line(mut cb, "curr_states = move next_states")
+    cb_line(mut cb, "next_states = move tmp_s")
+    cb_line(mut cb, "let tmp_i = move curr_ids")
+    cb_line(mut cb, "curr_ids = move next_ids")
+    cb_line(mut cb, "next_ids = move tmp_i")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "RunOutcome { status: 0, generated, distinct: seen.count, elapsed_ns: std.sys.Clock.now() - t0, inv_idx: -1, trace: [] }")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "")
+
+    // CLI & main
+    cb_line(mut cb, "priv fn write_stdout(s: str) needs { std.sys.Stdio } {")
+    cb.indent += 1
+    cb_line(mut cb, "std.sys.Stdio.write_out(s) catch {")
+    cb.indent += 1
+    cb_line(mut cb, "std.sys.IoError { .. } => { std.sys.Stdio.eprintln(\"Error: failed writing to stdout\") }")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "")
+
+    cb_line(mut cb, "priv fn run_main(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {")
+    cb.indent += 1
+    cb_line(mut cb, "let workers: u64 = 1")
+    cb_line(mut cb, "let do_deadlock = DEFAULT_CHECK_DEADLOCK")
+    cb_line(mut cb, "let i: u64 = 0")
+    cb_line(mut cb, "while i < args.len() {")
+    cb.indent += 1
+    cb_line(mut cb, "let a = args[i]")
+    cb_line(mut cb, "if a == \"-h\" || a == \"--help\" {")
+    cb.indent += 1
+    cb_line(mut cb, "write_stdout(\"Usage: $$SPEC_NAME [-workers <N>] [-deadlock | -nodeadlock]\\n\")")
+    cb_line(mut cb, "return 0")
+    cb.indent -= 1
+    cb_line(mut cb, "} else if a == \"-workers\" || a == \"--workers\" {")
+    cb.indent += 1
+    cb_line(mut cb, "if i + 1 >= args.len() {")
+    cb.indent += 1
+    cb_line(mut cb, "std.sys.Stdio.eprintln(\"Error: missing value for -workers\")")
+    cb_line(mut cb, "return 1")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "let raw = args[i + 1]")
+    cb_line(mut cb, "let parsed = std.num.parse_u64(raw) catch {")
+    cb.indent += 1
+    cb_line(mut cb, "std.Malformed { .. } => {")
+    cb.indent += 1
+    cb_line(mut cb, "std.sys.Stdio.eprintln(\"Error: invalid -workers value: $$raw\")")
+    cb_line(mut cb, "return 1")
+    cb.indent -= 1
+    cb_line(mut cb, "},")
+    cb_line(mut cb, "std.Overflow { .. } => {")
+    cb.indent += 1
+    cb_line(mut cb, "std.sys.Stdio.eprintln(\"Error: invalid -workers value: $$raw\")")
+    cb_line(mut cb, "return 1")
+    cb.indent -= 1
+    cb_line(mut cb, "},")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "if parsed == 0 {")
+    cb.indent += 1
+    cb_line(mut cb, "std.sys.Stdio.eprintln(\"Error: -workers must be >= 1\")")
+    cb_line(mut cb, "return 1")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "workers = parsed")
+    cb_line(mut cb, "i += 2")
+    cb.indent -= 1
+    cb_line(mut cb, "} else if a == \"-deadlock\" || a == \"--deadlock\" {")
+    cb.indent += 1
+    cb_line(mut cb, "do_deadlock = true")
+    cb_line(mut cb, "i += 1")
+    cb.indent -= 1
+    cb_line(mut cb, "} else if a == \"-nodeadlock\" || a == \"--nodeadlock\" {")
+    cb.indent += 1
+    cb_line(mut cb, "do_deadlock = false")
+    cb_line(mut cb, "i += 1")
+    cb.indent -= 1
+    cb_line(mut cb, "} else {")
+    cb.indent += 1
+    cb_line(mut cb, "std.sys.Stdio.eprintln(\"Error: unknown argument: $$a\")")
+    cb_line(mut cb, "return 1")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "let banner = \"tla-blood AOT checker ($$SPEC_NAME)\\n\"")
+    cb_line(mut cb, "banner.push(\"Running breadth-first search Model-Checking with $$workers worker(s)\\n\")")
+    cb_line(mut cb, "write_stdout(banner)")
+    cb_line(mut cb, "let t0 = std.sys.Clock.now()")
+    cb_line(mut cb, "let res = if workers > 1 { run_parallel(workers, do_deadlock, t0) } else { run_single(do_deadlock, t0) }")
+    cb_line(mut cb, "let elapsed_ms = res.elapsed_ns / 1_000_000")
+    cb_line(mut cb, "if res.status == 0 {")
+    cb.indent += 1
+    cb_line(mut cb, "let out = \"Model checking completed. No error has been found.\\n\"")
+    cb_line(mut cb, "out.push(\"$${res.generated} states generated, $${res.distinct} distinct states found, 0 states left on queue.\\n\")")
+    cb_line(mut cb, "out.push(\"Finished in $${elapsed_ms}ms\\n\")")
+    cb_line(mut cb, "write_stdout(out)")
+    cb_line(mut cb, "return 0")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "if res.status == 12 {")
+    cb.indent += 1
+    if has_invs {
+        cb_line(mut cb, "let name = inv_name(res.inv_idx)")
+    } else {
+        cb_line(mut cb, "let _ = res.inv_idx")
+        cb_line(mut cb, "let name = \"Invariant\"")
+    }
+    cb_line(mut cb, "let out = \"Error: Invariant $$name is violated.\\n\"")
+    cb_line(mut cb, "out.push(\"Error: The behavior up to this point is:\\n\")")
+    cb_line(mut cb, "out.push(format_trace(res.trace))")
+    cb_line(mut cb, "out.push(\"$${res.generated} states generated, $${res.distinct} distinct states found.\\n\")")
+    cb_line(mut cb, "out.push(\"Finished in $${elapsed_ms}ms\\n\")")
+    cb_line(mut cb, "write_stdout(out)")
+    cb_line(mut cb, "return 12")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "if res.status == 11 {")
+    cb.indent += 1
+    cb_line(mut cb, "let out = \"Error: Deadlock reached.\\n\"")
+    cb_line(mut cb, "out.push(\"Error: The behavior up to this point is:\\n\")")
+    cb_line(mut cb, "out.push(format_trace(res.trace))")
+    cb_line(mut cb, "out.push(\"$${res.generated} states generated, $${res.distinct} distinct states found.\\n\")")
+    cb_line(mut cb, "out.push(\"Finished in $${elapsed_ms}ms\\n\")")
+    cb_line(mut cb, "write_stdout(out)")
+    cb_line(mut cb, "return 11")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "std.sys.Stdio.eprintln(\"Error: runtime bounds check triggered (deopt); fall back to tla-blood interpreter.\")")
+    cb_line(mut cb, "2")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb_line(mut cb, "")
+
+    cb_line(mut cb, "pub fn main() -> u8 {")
+    cb.indent += 1
+    cb_line(mut cb, "provide { std.sys.Host, std.tasks.PoolTasks } {")
+    cb.indent += 1
+    cb_line(mut cb, "let args = std.os.args()")
+    cb_line(mut cb, "run_main(args)")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+    cb.indent -= 1
+    cb_line(mut cb, "}")
+}

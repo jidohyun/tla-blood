@@ -1,0 +1,319 @@
+namespace tla_blood
+
+priv fn trace_compile_spec_str(tla_src: str, cfg_src: str) -> CompiledModule fails { ParseError, EvalError } {
+    let m = parse_module(tla_src)?
+    let c = parse_config(cfg_src)?
+    compile_module(m, c)?
+}
+
+priv fn trace_compile_spec_files(
+    tla_path: str,
+    cfg_path: str,
+) -> CompiledModule needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, ParseError, EvalError } {
+    let tla_src = std.sys.Fs.read_text(tla_path)?
+    let cfg_src = std.sys.Fs.read_text(cfg_path)?
+    trace_compile_spec_str(tla_src, cfg_src)?
+}
+
+test "trace Queue valid multi-step with produce, consume, and stuttering" {
+    provide { std.sys.Host } {
+        let cm = trace_compile_spec_files("benchmarks/queue/Queue.tla", "benchmarks/queue/Queue.cfg")?
+        let ndjson = """
+{"queue": [], "received": []}
+{"queue": ["a"], "received": []}
+{"queue": ["a", "b"], "received": []}
+{"queue": ["b"], "received": ["a"]}
+{"queue": ["b"], "received": ["a"]}
+"""
+        let r = validate_trace_ndjson(cm, ndjson)
+        assert r.ok
+        assert r.steps_checked == 5
+        assert r.error_step == 0
+        assert r.kind.is_none()
+    }
+}
+
+test "trace Commit valid multi-step with ModelVal keys, Set vars, and Record elements" {
+    provide { std.sys.Host } {
+        let cm = trace_compile_spec_files("benchmarks/commit/Commit.tla", "benchmarks/commit/Commit.cfg")?
+        let ndjson = """
+{"participantState": {"p1": "working", "p2": "working", "p3": "working", "p4": "working", "p5": "working", "p6": "working", "p7": "working"}, "coordinatorState": "init", "prepared": [], "messages": []}
+{"participantState": {"p1": "prepared", "p2": "working", "p3": "working", "p4": "working", "p5": "working", "p6": "working", "p7": "working"}, "coordinatorState": "init", "prepared": [], "messages": [{"kind": "prepared", "from": "p1"}]}
+{"participantState": {"p1": "prepared", "p2": "working", "p3": "working", "p4": "working", "p5": "working", "p6": "working", "p7": "working"}, "coordinatorState": "init", "prepared": ["p1"], "messages": [{"kind": "prepared", "from": "p1"}]}
+{"participantState": {"p1": "prepared", "p2": "prepared", "p3": "working", "p4": "working", "p5": "working", "p6": "working", "p7": "working"}, "coordinatorState": "init", "prepared": ["p1"], "messages": [{"kind": "prepared", "from": "p2"}, {"kind": "prepared", "from": "p1"}]}
+{"participantState": {"p1": "prepared", "p2": "prepared", "p3": "working", "p4": "working", "p5": "working", "p6": "working", "p7": "working"}, "coordinatorState": "done", "prepared": ["p1"], "messages": [{"kind": "abort"}, {"kind": "prepared", "from": "p1"}, {"kind": "prepared", "from": "p2"}]}
+{"participantState": {"p1": "aborted", "p2": "prepared", "p3": "working", "p4": "working", "p5": "working", "p6": "working", "p7": "working"}, "coordinatorState": "done", "prepared": ["p1"], "messages": [{"kind": "abort"}, {"kind": "prepared", "from": "p1"}, {"kind": "prepared", "from": "p2"}]}
+"""
+        let r = validate_trace_ndjson(cm, ndjson)
+        assert r.ok
+        assert r.steps_checked == 6
+        assert r.error_step == 0
+        assert r.kind.is_none()
+    }
+}
+
+test "trace Philosophers valid multi-step with integer-keyed functions" {
+    provide { std.sys.Host } {
+        let cm = trace_compile_spec_files("benchmarks/philosophers/Philosophers.tla", "benchmarks/philosophers/Philosophers.cfg")?
+        let ndjson = """
+{"phase": {"0": "thinking", "1": "thinking", "2": "thinking", "3": "thinking", "4": "thinking"}, "owner": {"0": 5, "1": 5, "2": 5, "3": 5, "4": 5}, "meals": {"0": 0, "1": 0, "2": 0, "3": 0, "4": 0}}
+{"phase": {"0": "hungry", "1": "thinking", "2": "thinking", "3": "thinking", "4": "thinking"}, "owner": {"0": 5, "1": 5, "2": 5, "3": 5, "4": 5}, "meals": {"0": 0, "1": 0, "2": 0, "3": 0, "4": 0}}
+{"phase": {"0": "hungry", "1": "thinking", "2": "thinking", "3": "thinking", "4": "thinking"}, "owner": {"0": 0, "1": 5, "2": 5, "3": 5, "4": 5}, "meals": {"0": 0, "1": 0, "2": 0, "3": 0, "4": 0}}
+{"phase": {"0": "hungry", "1": "thinking", "2": "thinking", "3": "thinking", "4": "thinking"}, "owner": {"0": 0, "1": 0, "2": 5, "3": 5, "4": 5}, "meals": {"0": 0, "1": 0, "2": 0, "3": 0, "4": 0}}
+{"phase": {"0": "eating", "1": "thinking", "2": "thinking", "3": "thinking", "4": "thinking"}, "owner": {"0": 0, "1": 0, "2": 5, "3": 5, "4": 5}, "meals": {"0": 1, "1": 0, "2": 0, "3": 0, "4": 0}}
+"""
+        let r = validate_trace_ndjson(cm, ndjson)
+        assert r.ok
+        assert r.steps_checked == 5
+        assert r.error_step == 0
+        assert r.kind.is_none()
+    }
+}
+
+test "trace InitMismatch at step 1" {
+    provide { std.sys.Host } {
+        let cm = trace_compile_spec_files("benchmarks/queue/Queue.tla", "benchmarks/queue/Queue.cfg")?
+        let ndjson = """
+{"queue": ["a"], "received": []}
+{"queue": ["a", "b"], "received": []}
+"""
+        let r = validate_trace_ndjson(cm, ndjson)
+        assert !r.ok
+        assert r.steps_checked == 0
+        assert r.error_step == 1
+        assert r.kind == .Some(.InitMismatch)
+    }
+}
+
+test "trace InvalidTransition at exact step" {
+    provide { std.sys.Host } {
+        let cm = trace_compile_spec_files("benchmarks/queue/Queue.tla", "benchmarks/queue/Queue.cfg")?
+        let ndjson = """
+{"queue": [], "received": []}
+{"queue": ["a"], "received": []}
+{"queue": ["a", "b", "c"], "received": []}
+"""
+        let r = validate_trace_ndjson(cm, ndjson)
+        assert !r.ok
+        assert r.steps_checked == 2
+        assert r.error_step == 3
+        assert r.kind == .Some(.InvalidTransition)
+        assert r.message.contains("2 -> 3")
+    }
+}
+
+test "trace Queue InvariantViolated ReceivedIsShort at exact step" {
+    provide { std.sys.Host } {
+        let tla_src = std.sys.Fs.read_text("benchmarks/queue/Queue.tla")?
+        let cfg_src = """
+SPECIFICATION Spec
+CONSTANTS
+  Items = {a, b, c}
+  Capacity = 4
+CONSTRAINT ReceivedIsBounded
+INVARIANT ReceivedIsShort
+CHECK_DEADLOCK FALSE
+"""
+        let cm = trace_compile_spec_str(tla_src, cfg_src)?
+        let ndjson = """
+{"queue": [], "received": []}
+{"queue": ["a"], "received": []}
+{"queue": [], "received": ["a"]}
+{"queue": ["b"], "received": ["a"]}
+{"queue": [], "received": ["a", "b"]}
+{"queue": ["c"], "received": ["a", "b"]}
+{"queue": [], "received": ["a", "b", "c"]}
+"""
+        let r = validate_trace_ndjson(cm, ndjson)
+        assert !r.ok
+        assert r.steps_checked == 6
+        assert r.error_step == 7
+        assert r.kind == .Some(.InvariantViolated("ReceivedIsShort"))
+    }
+}
+
+test "trace Queue ConstraintViolated at exact step" {
+    provide { std.sys.Host } {
+        let cm = trace_compile_spec_files("benchmarks/queue/Queue.tla", "benchmarks/queue/Queue.cfg")?
+        // ReceivedIsBounded requires Len(received) <= 5.
+        // Produce 4, consume 4, produce 2, consume 2 -> step 13 hits Len(received) == 6.
+        let ndjson = """
+{"queue": [], "received": []}
+{"queue": ["a"], "received": []}
+{"queue": ["a", "b"], "received": []}
+{"queue": ["a", "b", "c"], "received": []}
+{"queue": ["a", "b", "c", "a"], "received": []}
+{"queue": ["b", "c", "a"], "received": ["a"]}
+{"queue": ["c", "a"], "received": ["a", "b"]}
+{"queue": ["a"], "received": ["a", "b", "c"]}
+{"queue": [], "received": ["a", "b", "c", "a"]}
+{"queue": ["b"], "received": ["a", "b", "c", "a"]}
+{"queue": ["b", "c"], "received": ["a", "b", "c", "a"]}
+{"queue": ["c"], "received": ["a", "b", "c", "a", "b"]}
+{"queue": [], "received": ["a", "b", "c", "a", "b", "c"]}
+"""
+        let r = validate_trace_ndjson(cm, ndjson)
+        assert !r.ok
+        assert r.steps_checked == 12
+        assert r.error_step == 13
+        assert r.kind == .Some(.ConstraintViolated)
+    }
+}
+
+test "trace explicit model and set overrides and string/model disambiguation" {
+    let tla = r#"
+---- MODULE Disambig ----
+CONSTANTS Items
+VARIABLES tag, bag
+TypeOK == /\ tag \in {"a", "b"}
+          /\ bag \subseteq Items
+Init == /\ tag = "a"
+        /\ bag = {}
+Next == /\ tag' = "b"
+        /\ bag' = Items
+Spec == Init /\ [][Next]_<<tag, bag>>
+====
+"#
+    let cfg = """
+SPECIFICATION Spec
+CONSTANTS Items = {a, b}
+INVARIANT TypeOK
+CHECK_DEADLOCK FALSE
+"""
+    let cm = trace_compile_spec_str(tla, cfg)?
+    // Both "a" as Str (for tag) and "a" as ModelVal (in bag) work simultaneously,
+    // and explicit {"$set": [{"$model": "a"}, {"$model": "b"}]} also works.
+    let ndjson = r#"
+{"tag": "a", "bag": {"$set": []}}
+{"tag": "b", "bag": {"$set": [{"$model": "a"}, {"$model": "b"}]}}
+"#
+    let r = validate_trace_ndjson(cm, ndjson)
+    assert r.ok
+    assert r.steps_checked == 2
+
+    // Unknown model value in explicit $model override produces ParseError
+    let bad_override = r#"
+{"tag": "a", "bag": {"$set": [{"$model": "no_such_item"}]}}
+"#
+    let rb = validate_trace_ndjson(cm, bad_override)
+    assert !rb.ok
+    assert rb.error_step == 1
+    assert rb.kind == .Some(.ParseError)
+}
+
+test "trace malformed JSON, missing variable, and empty trace errors" {
+    provide { std.sys.Host } {
+        let cm = trace_compile_spec_files("benchmarks/queue/Queue.tla", "benchmarks/queue/Queue.cfg")?
+
+        // Empty trace (blank lines only)
+        let r_empty = validate_trace_ndjson(cm, "   \n\n\t\n")
+        assert !r_empty.ok
+        assert r_empty.steps_checked == 0
+        assert r_empty.error_step == 0
+        assert r_empty.kind == .Some(.EmptyTrace)
+
+        // Malformed JSON on step 2
+        let r_bad_json = validate_trace_ndjson(cm, """
+{"queue": [], "received": []}
+{"queue": ["a",
+""")
+        assert !r_bad_json.ok
+        assert r_bad_json.steps_checked == 1
+        assert r_bad_json.error_step == 2
+        assert r_bad_json.kind == .Some(.ParseError)
+
+        // Non-object JSON line
+        let r_non_obj = validate_trace_ndjson(cm, "[1, 2, 3]\n")
+        assert !r_non_obj.ok
+        assert r_non_obj.error_step == 1
+        assert r_non_obj.kind == .Some(.ParseError)
+
+        // Missing variable on step 2
+        let r_missing = validate_trace_ndjson(cm, """
+{"queue": [], "received": []}
+{"queue": ["a"]}
+""")
+        assert !r_missing.ok
+        assert r_missing.steps_checked == 1
+        assert r_missing.error_step == 2
+        assert r_missing.kind == .Some(.MissingVar("received"))
+    }
+}
+
+test "trace step 1 invariant violation, bools, negative ints, metadata fields, null/float rejection" {
+    let tla = r#"
+---- MODULE RichTypes ----
+EXTENDS Integers
+CONSTANTS Nodes
+VARIABLES count, active, label
+Init == /\ count \in {-2, 0}
+        /\ active = TRUE
+        /\ label = "n1"
+Next == /\ count < 1
+        /\ count' = count + 1
+        /\ active' = ~active
+        /\ label' = label
+Spec == Init /\ [][Next]_<<count, active, label>>
+NonNegative == count >= 0
+====
+"#
+    let cfg = """
+SPECIFICATION Spec
+CONSTANTS Nodes = {n1, n2}
+INVARIANT NonNegative
+CHECK_DEADLOCK FALSE
+"""
+    let cm = trace_compile_spec_str(tla, cfg)?
+
+    // Valid trace starting from second Init state (count=0), with extra metadata fields,
+    // explicit $str override, and stuttering on a deadlocked state (count=1).
+    let ok_ndjson = r#"
+{"ts": 1001, "action": "init", "count": 0, "active": true, "label": {"$str": "n1"}}
+{"ts": 1002, "action": "step", "count": 1, "active": false, "label": "n1"}
+{"ts": 1003, "action": "stutter", "count": 1, "active": false, "label": "n1"}
+"#
+    let r_ok = validate_trace_ndjson(cm, ok_ndjson)
+    assert r_ok.ok
+    assert r_ok.steps_checked == 3
+
+    // Non-stuttering transition from deadlocked state (count=1 -> count=2) fails InvalidTransition
+    let dead_ndjson = r#"
+{"count": 0, "active": true, "label": "n1"}
+{"count": 1, "active": false, "label": "n1"}
+{"count": 2, "active": true, "label": "n1"}
+"#
+    let r_dead = validate_trace_ndjson(cm, dead_ndjson)
+    assert !r_dead.ok
+    assert r_dead.steps_checked == 2
+    assert r_dead.error_step == 3
+    assert r_dead.kind == .Some(.InvalidTransition)
+
+    // Step 1 satisfies Init (count = -2) but violates NonNegative at step 1
+    let inv1_ndjson = """
+{"count": -2, "active": true, "label": "n1"}
+"""
+    let r_inv1 = validate_trace_ndjson(cm, inv1_ndjson)
+    assert !r_inv1.ok
+    assert r_inv1.steps_checked == 0
+    assert r_inv1.error_step == 1
+    assert r_inv1.kind == .Some(.InvariantViolated("NonNegative"))
+
+    // JSON null rejected with ParseError
+    let null_ndjson = """
+{"count": null, "active": true, "label": "n1"}
+"""
+    let r_null = validate_trace_ndjson(cm, null_ndjson)
+    assert !r_null.ok
+    assert r_null.error_step == 1
+    assert r_null.kind == .Some(.ParseError)
+
+    // Non-integer float rejected with ParseError
+    let float_ndjson = """
+{"count": 1.5, "active": true, "label": "n1"}
+"""
+    let r_float = validate_trace_ndjson(cm, float_ndjson)
+    assert !r_float.ok
+    assert r_float.error_step == 1
+    assert r_float.kind == .Some(.ParseError)
+}
+

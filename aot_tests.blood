@@ -1,0 +1,398 @@
+namespace tla_blood
+
+priv struct AotRunResult {
+    exit_code: u8
+    stdout: str
+    stderr: str
+    elapsed_ms: u64
+}
+
+priv fn resolve_blood_bin() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let candidate = "${home}/.blood/bin/blood"
+        let exists = std.sys.Fs.exists(candidate) catch {
+            std.sys.IoError { .. } => false,
+        }
+        if exists {
+            return candidate
+        }
+    }
+    "blood"
+}
+
+priv fn compile_spec_to_aot_src(
+    spec_name: str,
+    tla_src: str,
+    cfg_src: str,
+) -> Option<str> fails { ParseError, EvalError } {
+    let m = parse_module(tla_src)?
+    let c = parse_config(cfg_src)?
+    let cm = compile_module(m, c)?
+    let .Some(prog) = compile_packed(cm) else {
+        return .None
+    }
+    .Some(emit_blood_checker(prog, spec_name, cm.var_names, cm.interner))
+}
+
+priv fn run_cmd_capture(
+    program: str,
+    move args: Vec<str>,
+    cwd: str,
+) -> AotRunResult needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    cmd.args = move args
+    cmd.cwd = cwd.clone()
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => output,
+        _ => ?,
+    }
+    let code: u8 = match out.status {
+        .Code { code } => code,
+        .Signal { number } => 128 + number,
+        .Unknown => 255,
+    }
+    AotRunResult {
+        exit_code: code,
+        stdout: out.stdout,
+        stderr: out.stderr,
+        elapsed_ms: out.elapsed_ms,
+    }
+}
+
+/// Writes `aot_src` into a fresh `TempDir`, runs `blood check`, `blood lint`,
+/// `blood build tla_spec.main -o checker --release --opt 3`, and invokes the compiled
+/// binary for each arg list in `invocations`. Always removes the `TempDir`.
+priv fn build_and_run_aot(
+    prefix: str,
+    aot_src: str,
+    invocations: [Vec<str>],
+) -> Vec<AotRunResult> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let blood = resolve_blood_bin()
+    let td = std.r#test.TempDir.with_prefix(prefix)?
+    let dir = td.path()
+    let pkg_path = "${dir}/package.blood"
+    let src_path = "${dir}/spec.blood"
+    let db_path = "${dir}/blood-db"
+    let bin_path = "${dir}/checker"
+
+    let pkg_src = "Package {\n    name: \"tla_spec\"\n    version: \"0.1.0\"\n    entry: \"tla_spec.main\"\n}\n"
+    let results: Vec<AotRunResult> = []
+    let failed_msg = ""
+
+    let write_ok = try {
+        std.sys.write_text(pkg_path, pkg_src)?
+        std.sys.write_text(src_path, aot_src)?
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            failed_msg = "failed writing temp AOT files"
+            false
+        }
+    }
+
+    if write_ok {
+        let check_res = run_cmd_capture(blood, ["--db", db_path.clone(), "check"], dir) catch {
+            std.sys.IoError { .. } => {
+                failed_msg = "failed spawning blood check"
+                AotRunResult { exit_code: 255, stdout: "", stderr: "", elapsed_ms: 0 }
+            }
+        }
+        if check_res.exit_code != 0 && failed_msg.is_empty() {
+            failed_msg = "blood check failed (${check_res.exit_code}):\n${check_res.stdout}\n${check_res.stderr}"
+        }
+
+        if failed_msg.is_empty() {
+            let lint_res = run_cmd_capture(blood, ["--db", db_path.clone(), "lint"], dir) catch {
+                std.sys.IoError { .. } => {
+                    failed_msg = "failed spawning blood lint"
+                    AotRunResult { exit_code: 255, stdout: "", stderr: "", elapsed_ms: 0 }
+                }
+            }
+            if lint_res.exit_code != 0 && failed_msg.is_empty() {
+                failed_msg = "blood lint failed (${lint_res.exit_code}):\n${lint_res.stdout}\n${lint_res.stderr}"
+            }
+        }
+
+        if failed_msg.is_empty() {
+            let build_res = run_cmd_capture(
+                blood,
+                ["--db", db_path.clone(), "build", "tla_spec.main", "-o", bin_path.clone(), "--release", "--opt", "3"],
+                dir,
+            ) catch {
+                std.sys.IoError { .. } => {
+                    failed_msg = "failed spawning blood build"
+                    AotRunResult { exit_code: 255, stdout: "", stderr: "", elapsed_ms: 0 }
+                }
+            }
+            if build_res.exit_code != 0 && failed_msg.is_empty() {
+                failed_msg = "blood build failed (${build_res.exit_code}):\n${build_res.stdout}\n${build_res.stderr}"
+            }
+        }
+
+        if failed_msg.is_empty() {
+            for inv in invocations {
+                let args: Vec<str> = Vec.with_capacity(inv.len())
+                for a in inv {
+                    args.push(a.clone())
+                }
+                let run_res = run_cmd_capture(bin_path, move args, dir) catch {
+                    std.sys.IoError { .. } => {
+                        failed_msg = "failed running compiled AOT binary"
+                        AotRunResult { exit_code: 255, stdout: "", stderr: "", elapsed_ms: 0 }
+                    }
+                }
+                results.push(move run_res)
+                if !failed_msg.is_empty() {
+                    break
+                }
+            }
+        }
+    }
+
+    td.close_quiet()
+    if !failed_msg.is_empty() {
+        std.sys.Stdio.eprintln(failed_msg)
+    }
+    assert failed_msg.is_empty()
+    results
+}
+
+test "aot emit_blood_checker structure across Counter, Queue, Philosophers, Commit" {
+    provide { std.sys.Host } {
+        let queue_tla = std.sys.Fs.read_text("benchmarks/queue/Queue.tla")?
+        let queue_cfg = std.sys.Fs.read_text("benchmarks/queue/Queue.cfg")?
+        let .Some(q_src) = compile_spec_to_aot_src("Queue", queue_tla, queue_cfg)? else {
+            assert false
+            return
+        }
+        assert q_src.contains("namespace tla_spec")
+        assert q_src.contains("pub fn main() -> u8")
+        assert q_src.contains("w0: u64")
+        assert q_src.contains("w1: u64")
+        assert !q_src.contains("w2: u64")
+        assert q_src.contains("priv fn check_constraints(")
+        assert q_src.contains("priv fn check_invariants(")
+
+        let ph_tla = std.sys.Fs.read_text("benchmarks/philosophers/Philosophers.tla")?
+        let ph_cfg = std.sys.Fs.read_text("benchmarks/philosophers/Philosophers.cfg")?
+        let .Some(ph_src) = compile_spec_to_aot_src("Philosophers", ph_tla, ph_cfg)? else {
+            assert false
+            return
+        }
+        assert ph_src.contains("w2: u64")
+        assert !ph_src.contains("w3: u64")
+        assert !ph_src.contains("priv fn check_constraints(")
+        assert ph_src.contains("priv fn check_invariants(")
+        // TypeOK is AlwaysTrue in Philosophers and folded away completely!
+        assert !ph_src.contains("\"TypeOK\"")
+        assert ph_src.contains("\"NoSharedFork\"")
+
+        let cm_tla = std.sys.Fs.read_text("benchmarks/commit/Commit.tla")?
+        let cm_cfg = std.sys.Fs.read_text("benchmarks/commit/Commit.cfg")?
+        let .Some(cm_src) = compile_spec_to_aot_src("Commit", cm_tla, cm_cfg)? else {
+            assert false
+            return
+        }
+        assert cm_src.contains("w3: u64")
+        assert !cm_src.contains("w4: u64")
+        assert cm_src.contains("priv fn lut_0(")
+        assert cm_src.contains("priv fn check_invariants(")
+        // TypeOK is AlwaysTrue in Commit and folded away completely!
+        assert !cm_src.contains("\"TypeOK\"")
+        assert cm_src.contains("\"Consistent\"")
+    }
+}
+
+test "aot e2e Counter pass, invariant violation trace, and deadlock trace" {
+    provide { std.sys.Host } {
+        let tla = r#"
+---- MODULE Counter ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x < 5 /\ x' = x + 1
+Spec == Init /\ [][Next]_x
+Small == x < 3
+====
+"#
+        let cfg_ok = "SPECIFICATION Spec\nCHECK_DEADLOCK FALSE\n"
+        let .Some(src_ok) = compile_spec_to_aot_src("Counter", tla, cfg_ok)? else {
+            assert false
+            return
+        }
+        let runs_ok = build_and_run_aot("aot-counter-ok", src_ok, [[], ["-workers", "2"]])?
+        assert runs_ok[0].exit_code == 0
+        assert runs_ok[0].stdout.contains("6 states generated, 6 distinct states found, 0 states left on queue.")
+        assert runs_ok[1].exit_code == 0
+        assert runs_ok[1].stdout.contains("6 states generated, 6 distinct states found, 0 states left on queue.")
+
+        let cfg_fail = "SPECIFICATION Spec\nINVARIANT Small\nCHECK_DEADLOCK FALSE\n"
+        let .Some(src_fail) = compile_spec_to_aot_src("CounterSmall", tla, cfg_fail)? else {
+            assert false
+            return
+        }
+        let runs_fail = build_and_run_aot("aot-counter-fail", src_fail, [[]])?
+        assert runs_fail[0].exit_code == 12
+        assert runs_fail[0].stdout.contains("Error: Invariant Small is violated.")
+        assert runs_fail[0].stdout.contains("State 1: <Initial predicate>\n/\\ x = 0\n")
+        assert runs_fail[0].stdout.contains("State 4: <Action>\n/\\ x = 3\n")
+
+        let cfg_dl = "SPECIFICATION Spec\nCHECK_DEADLOCK TRUE\n"
+        let .Some(src_dl) = compile_spec_to_aot_src("CounterDL", tla, cfg_dl)? else {
+            assert false
+            return
+        }
+        let runs_dl = build_and_run_aot("aot-counter-dl", src_dl, [[]])?
+        assert runs_dl[0].exit_code == 11
+        assert runs_dl[0].stdout.contains("Error: Deadlock reached.")
+        assert runs_dl[0].stdout.contains("State 1: <Initial predicate>\n/\\ x = 0\n")
+        assert runs_dl[0].stdout.contains("State 6: <Action>\n/\\ x = 5\n")
+    }
+}
+
+test "aot e2e BadTypeOK runtime deopt exits 2 on 1w and 4w (never false-passes)" {
+    provide { std.sys.Host } {
+        let tla = r#"
+---- MODULE BadTypeOK ----
+EXTENDS Naturals
+VARIABLE x
+TypeOK == x \in 0..2
+Init == x = 0
+Next == x' = x + 1
+Spec == Init /\ [][Next]_x
+====
+"#
+        let cfg = "SPECIFICATION Spec\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n"
+        let .Some(src) = compile_spec_to_aot_src("BadTypeOK", tla, cfg)? else {
+            assert false
+            return
+        }
+        let runs = build_and_run_aot("aot-bad-typeok", src, [["-workers", "1"], ["-workers", "4"]])?
+        assert runs[0].exit_code == 2
+        assert runs[1].exit_code == 2
+    }
+}
+
+test "aot e2e Queue (44044 distinct) and Queue+ReceivedIsShort (exit 12, 7-state trace)" {
+    provide { std.sys.Host } {
+        let tla = std.sys.Fs.read_text("benchmarks/queue/Queue.tla")?
+        let cfg = std.sys.Fs.read_text("benchmarks/queue/Queue.cfg")?
+        let .Some(src) = compile_spec_to_aot_src("Queue", tla, cfg)? else {
+            assert false
+            return
+        }
+        let runs = build_and_run_aot("aot-queue", src, [["-workers", "1"], ["-workers", "4"]])?
+        assert runs[0].exit_code == 0
+        assert runs[0].stdout.contains("58201 states generated, 44044 distinct states found, 0 states left on queue.")
+        assert runs[1].exit_code == 0
+        assert runs[1].stdout.contains("58201 states generated, 44044 distinct states found, 0 states left on queue.")
+        std.sys.Stdio.eprintln("AOT Queue: 1w=${runs[0].elapsed_ms}ms | 4w=${runs[1].elapsed_ms}ms")
+
+        let cfg_short = """
+SPECIFICATION Spec
+CONSTANTS
+  Items = {a, b, c}
+  Capacity = 4
+CONSTRAINT ReceivedIsBounded
+INVARIANT ReceivedIsShort
+CHECK_DEADLOCK FALSE
+"""
+        let .Some(src_short) = compile_spec_to_aot_src("QueueShort", tla, cfg_short)? else {
+            assert false
+            return
+        }
+        let runs_s = build_and_run_aot("aot-queue-short", src_short, [["-workers", "1"], ["-workers", "4"]])?
+        assert runs_s[0].exit_code == 12
+        assert runs_s[0].stdout.contains("Error: Invariant ReceivedIsShort is violated.")
+        assert runs_s[0].stdout.contains("State 1: <Initial predicate>\n/\\ queue = <<>>\n/\\ received = <<>>\n")
+        assert runs_s[0].stdout.contains("State 7: <Action>\n")
+        assert !runs_s[0].stdout.contains("State 8:")
+        assert runs_s[1].exit_code == 12
+        assert runs_s[1].stdout.contains("Error: Invariant ReceivedIsShort is violated.")
+        assert runs_s[1].stdout.contains("State 7: <Action>\n")
+    }
+}
+
+test "aot e2e Philosophers (128889 distinct) and Commit (282251 distinct) 1w and 4w" {
+    provide { std.sys.Host } {
+        let ph_tla = std.sys.Fs.read_text("benchmarks/philosophers/Philosophers.tla")?
+        let ph_cfg = std.sys.Fs.read_text("benchmarks/philosophers/Philosophers.cfg")?
+        let .Some(ph_src) = compile_spec_to_aot_src("Philosophers", ph_tla, ph_cfg)? else {
+            assert false
+            return
+        }
+        let ph_runs = build_and_run_aot(
+            "aot-philosophers",
+            ph_src,
+            [["-workers", "1"], ["-workers", "1"], ["-workers", "4"]],
+        )?
+        assert ph_runs[0].exit_code == 0
+        assert ph_runs[0].stdout.contains("524551 states generated, 128889 distinct states found, 0 states left on queue.")
+        assert ph_runs[1].exit_code == 0
+        assert ph_runs[2].exit_code == 0
+        assert ph_runs[2].stdout.contains("524551 states generated, 128889 distinct states found, 0 states left on queue.")
+        std.sys.Stdio.eprintln("AOT Philosophers (warm): 1w=${ph_runs[1].elapsed_ms}ms | 4w=${ph_runs[2].elapsed_ms}ms")
+
+        let cm_tla = std.sys.Fs.read_text("benchmarks/commit/Commit.tla")?
+        let cm_cfg = std.sys.Fs.read_text("benchmarks/commit/Commit.cfg")?
+        let .Some(cm_src) = compile_spec_to_aot_src("Commit", cm_tla, cm_cfg)? else {
+            assert false
+            return
+        }
+        let cm_runs = build_and_run_aot(
+            "aot-commit",
+            cm_src,
+            [["-workers", "1"], ["-workers", "1"], ["-workers", "4"]],
+        )?
+        assert cm_runs[0].exit_code == 0
+        assert cm_runs[0].stdout.contains("2304538 states generated, 282251 distinct states found, 0 states left on queue.")
+        assert cm_runs[1].exit_code == 0
+        assert cm_runs[2].exit_code == 0
+        assert cm_runs[2].stdout.contains("2304538 states generated, 282251 distinct states found, 0 states left on queue.")
+        std.sys.Stdio.eprintln("AOT Commit (warm): 1w=${cm_runs[1].elapsed_ms}ms | 4w=${cm_runs[2].elapsed_ms}ms")
+    }
+}
+
+test "aot e2e edge cases: negative IntRange, floor div/mod, multi-word DenseFunc, BitSet remove" {
+    provide { std.sys.Host } {
+        // Multi-word DenseFunc (10 slots => 2 words) + negative IntRange (-3..3) + floor div/mod
+        let tla = r#"
+---- MODULE EdgeMix ----
+EXTENDS Integers
+S == 0..9
+VARIABLES f, bag
+TypeOK == /\ f \in [S -> -3..3]
+          /\ bag \subseteq {1, 2, 3}
+Init == /\ f = [i \in S |-> -2]
+        /\ bag = {1}
+Step1 == /\ f[9] = -2
+         /\ f' = [f EXCEPT ![9] = (-3 \div 2) + ((-1) % 3)]
+         /\ bag' = (bag \cup {2})
+Step2 == /\ f[9] = 0
+         /\ f' = [f EXCEPT ![9] = 3]
+         /\ bag' = bag \ {1}
+Next == Step1 \/ Step2
+Spec == Init /\ [][Next]_<<f, bag>>
+NoThree == f[9] # 3
+====
+"#
+        let cfg = "SPECIFICATION Spec\nINVARIANT NoThree\nCHECK_DEADLOCK FALSE\n"
+        let .Some(src) = compile_spec_to_aot_src("EdgeMix", tla, cfg)? else {
+            assert false
+            return
+        }
+        assert src.contains("priv fn get_word(")
+        assert src.contains("priv fn set_word(")
+        let runs = build_and_run_aot("aot-edgemix", src, [[]])?
+        assert runs[0].exit_code == 12
+        assert runs[0].stdout.contains("Error: Invariant NoThree is violated.")
+        // (-3 \div 2) == -2, ((-1) % 3) == 2 => sum is 0, then Step2 sets f[9] = 3 and bag = {2}
+        assert runs[0].stdout.contains("9 :> -2")
+        assert runs[0].stdout.contains("9 :> 0")
+        assert runs[0].stdout.contains("9 :> 3")
+        assert runs[0].stdout.contains("/\\ bag = {2}\n")
+
+        // Verify dollar sign escaping in Blood string literals
+        assert escape_blood_str("a$$b\"c\\d") == "\"a$$$$b\\\"c\\\\d\""
+    }
+}
