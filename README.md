@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/banner.png" alt="tla-blood: native TLA+ model checker in Blood with two-tier bit-packed BFS" width="100%" />
+</p>
+
 # tla-blood
 
 Native TLA+ model checker written in Blood (`v0.0.26`) with TLC-compatible CLI output and exit codes.
