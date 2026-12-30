@@ -1,0 +1,383 @@
+namespace tla_blood
+
+priv fn is_builtin_tla_module(name: str) -> bool {
+    name == "Naturals" ||
+    name == "Integers" ||
+    name == "Sequences" ||
+    name == "FiniteSets" ||
+    name == "TLC" ||
+    name == "TLAPS" ||
+    name == "Reals" ||
+    name == "Bags"
+}
+
+priv fn push_unique_str(mut dst: Vec<str>, move item: str) {
+    for existing in dst {
+        if existing == item {
+            return
+        }
+    }
+    dst.push(move item)
+}
+
+priv fn upsert_op_def(mut dst: Vec<OpDef>, move def: OpDef) {
+    for i in 0..dst.len() {
+        if dst[i].name == def.name {
+            dst[i] = move def
+            return
+        }
+    }
+    dst.push(move def)
+}
+
+priv fn expr_has_temporal(e: Expr) -> bool {
+    match e {
+        .TemporalStub | .BoxAction(_, _) => true
+        .BoolLit(_) | .IntLit(_) | .StrLit(_) | .Ident(_) | .Primed(_) | .At => false
+        .Unary(_, inner) | .UnchangedExpr(inner) | .FieldAccess(inner, _) => {
+            expr_has_temporal(inner.view())
+        }
+        .Bin(_, a, b) | .FuncSet(a, b) => {
+            expr_has_temporal(a.view()) || expr_has_temporal(b.view())
+        }
+        .Exists(bounds, body) | .Forall(bounds, body) | .FuncLit(bounds, body) |
+        .RecFunc(_, bounds, body) => {
+            for b in bounds {
+                if expr_has_temporal(b.domain.view()) {
+                    return true
+                }
+            }
+            expr_has_temporal(body.view())
+        }
+        .Choose(_, dom, body) | .SetFilter(_, dom, body) => {
+            expr_has_temporal(dom.view()) || expr_has_temporal(body.view())
+        }
+        .SetMap(body, bounds) => {
+            for b in bounds {
+                if expr_has_temporal(b.domain.view()) {
+                    return true
+                }
+            }
+            expr_has_temporal(body.view())
+        }
+        .SetEnum(items) | .Tuple(items) => {
+            for it in items {
+                if expr_has_temporal(it) {
+                    return true
+                }
+            }
+            false
+        }
+        .Record(fields) | .RecordSet(fields) => {
+            for f in fields {
+                if expr_has_temporal(f.value) {
+                    return true
+                }
+            }
+            false
+        }
+        .FuncApply(f, args) => {
+            if expr_has_temporal(f.view()) {
+                return true
+            }
+            for a in args {
+                if expr_has_temporal(a) {
+                    return true
+                }
+            }
+            false
+        }
+        .Except(base, updates) => {
+            if expr_has_temporal(base.view()) {
+                return true
+            }
+            for u in updates {
+                for seg in u.path {
+                    if seg is .Index(idxs) {
+                        for idx in idxs {
+                            if expr_has_temporal(idx) {
+                                return true
+                            }
+                        }
+                    }
+                }
+                if expr_has_temporal(u.value) {
+                    return true
+                }
+            }
+            false
+        }
+        .If(c, t, el) => {
+            expr_has_temporal(c.view()) ||
+            expr_has_temporal(t.view()) ||
+            expr_has_temporal(el.view())
+        }
+        .Case(arms, other) => {
+            for arm in arms {
+                if expr_has_temporal(arm.cond) || expr_has_temporal(arm.val) {
+                    return true
+                }
+            }
+            if other is .Some(o) {
+                return expr_has_temporal(o.view())
+            }
+            false
+        }
+        .Let(defs, body) => {
+            for d in defs {
+                if expr_has_temporal(d.body) {
+                    return true
+                }
+            }
+            expr_has_temporal(body.view())
+        }
+        .Call(_, args) => {
+            for a in args {
+                if expr_has_temporal(a) {
+                    return true
+                }
+            }
+            false
+        }
+    }
+}
+
+priv fn collect_referenced_idents(e: Expr, mut out: Set<str>) {
+    match e {
+        .BoolLit(_) | .IntLit(_) | .StrLit(_) | .At | .TemporalStub => {}
+        .Ident(name) | .Primed(name) => {
+            let _ = out.insert(name.clone())
+        }
+        .Unary(_, inner) | .UnchangedExpr(inner) | .FieldAccess(inner, _) => {
+            collect_referenced_idents(inner.view(), mut out)
+        }
+        .Bin(_, a, b) | .FuncSet(a, b) | .BoxAction(a, b) => {
+            collect_referenced_idents(a.view(), mut out)
+            collect_referenced_idents(b.view(), mut out)
+        }
+        .Exists(bounds, body) | .Forall(bounds, body) | .FuncLit(bounds, body) |
+        .RecFunc(_, bounds, body) => {
+            for b in bounds {
+                collect_referenced_idents(b.domain.view(), mut out)
+            }
+            collect_referenced_idents(body.view(), mut out)
+        }
+        .Choose(_, dom, body) | .SetFilter(_, dom, body) => {
+            collect_referenced_idents(dom.view(), mut out)
+            collect_referenced_idents(body.view(), mut out)
+        }
+        .SetMap(body, bounds) => {
+            for b in bounds {
+                collect_referenced_idents(b.domain.view(), mut out)
+            }
+            collect_referenced_idents(body.view(), mut out)
+        }
+        .SetEnum(items) | .Tuple(items) => {
+            for it in items {
+                collect_referenced_idents(it, mut out)
+            }
+        }
+        .Record(fields) | .RecordSet(fields) => {
+            for f in fields {
+                collect_referenced_idents(f.value, mut out)
+            }
+        }
+        .FuncApply(f, args) => {
+            collect_referenced_idents(f.view(), mut out)
+            for a in args {
+                collect_referenced_idents(a, mut out)
+            }
+        }
+        .Except(base, updates) => {
+            collect_referenced_idents(base.view(), mut out)
+            for u in updates {
+                for seg in u.path {
+                    if seg is .Index(idxs) {
+                        for idx in idxs {
+                            collect_referenced_idents(idx, mut out)
+                        }
+                    }
+                }
+                collect_referenced_idents(u.value, mut out)
+            }
+        }
+        .If(c, t, el) => {
+            collect_referenced_idents(c.view(), mut out)
+            collect_referenced_idents(t.view(), mut out)
+            collect_referenced_idents(el.view(), mut out)
+        }
+        .Case(arms, other) => {
+            for arm in arms {
+                collect_referenced_idents(arm.cond, mut out)
+                collect_referenced_idents(arm.val, mut out)
+            }
+            if other is .Some(o) {
+                collect_referenced_idents(o.view(), mut out)
+            }
+        }
+        .Let(defs, body) => {
+            for d in defs {
+                collect_referenced_idents(d.body, mut out)
+            }
+            collect_referenced_idents(body.view(), mut out)
+        }
+        .Call(name, args) => {
+            let _ = out.insert(name.clone())
+            for a in args {
+                collect_referenced_idents(a, mut out)
+            }
+        }
+    }
+}
+
+priv fn sibling_tla_path(base_path: str, mod_name: str) -> str {
+    if std.path.parent_view(base_path) is .Some(dir) {
+        if !dir.is_empty() && dir != "." {
+            return std.path.join(dir, "$mod_name.tla")
+        }
+    }
+    "$mod_name.tla"
+}
+
+priv fn load_module_rec(
+    path: str,
+    mut loaded: Set<str>,
+    mut out_extends: Vec<str>,
+    mut out_constants: Vec<str>,
+    mut out_variables: Vec<str>,
+    mut out_defs: Vec<OpDef>,
+    mut out_assumes: Vec<Expr>,
+    mut out_instances: Vec<InstanceDecl>,
+) -> str needs { std.sys.Fs } fails { ParseError, std.sys.IoError, std.Malformed } {
+    let src = std.sys.Fs.read_text(path)?
+    let m = parse_module(src)?
+
+    // Load non-builtin EXTENDS modules first (dependency order)
+    for ext in m.extends {
+        push_unique_str(mut out_extends, ext.clone())
+        if is_builtin_tla_module(ext) {
+            continue
+        }
+        if loaded.contains(ext) {
+            continue
+        }
+        let _ = loaded.insert(ext.clone())
+        let ext_path = sibling_tla_path(path, ext)
+        let _ = load_module_rec(
+            ext_path,
+            mut loaded,
+            mut out_extends,
+            mut out_constants,
+            mut out_variables,
+            mut out_defs,
+            mut out_assumes,
+            mut out_instances,
+        )?
+    }
+
+    for c in m.constants {
+        push_unique_str(mut out_constants, c.clone())
+    }
+    for v in m.variables {
+        push_unique_str(mut out_variables, v.clone())
+    }
+    for d in m.defs {
+        upsert_op_def(mut out_defs, d.clone())
+    }
+    for a in m.assumes {
+        out_assumes.push(a.clone())
+    }
+    for inst in m.instances {
+        out_instances.push(inst.clone())
+    }
+
+    m.name
+}
+
+pub fn load_module_file(
+    path: str,
+) -> Module needs { std.sys.Fs } fails { ParseError, std.sys.IoError, std.Malformed } {
+    let loaded: Set<str> = Set.new()
+    let extends: Vec<str> = []
+    let constants: Vec<str> = []
+    let variables: Vec<str> = []
+    let defs: Vec<OpDef> = []
+    let assumes: Vec<Expr> = []
+    let instances: Vec<InstanceDecl> = []
+
+    let mod_name = load_module_rec(
+        path,
+        mut loaded,
+        mut extends,
+        mut constants,
+        mut variables,
+        mut defs,
+        mut assumes,
+        mut instances,
+    )?
+
+    // Resolve INSTANCE declarations when the target .tla file exists alongside path.
+    // Referenced temporal/refinement operators (e.g. TD!Spec in EWD840) are bound
+    // cleanly as TemporalStub so safety checking succeeds without pulling in
+    // incompatible primed-operator obligations from abstract refinement specs.
+    if !instances.is_empty() {
+        let refs: Set<str> = Set.new()
+        for d in defs {
+            collect_referenced_idents(d.body, mut refs)
+        }
+        for inst in instances {
+            if is_builtin_tla_module(inst.module_name) {
+                continue
+            }
+            let inst_path = sibling_tla_path(path, inst.module_name)
+            if !std.sys.Fs.exists(inst_path)? {
+                continue
+            }
+            let inst_loaded: Set<str> = Set.new()
+            let inst_ext: Vec<str> = []
+            let inst_consts: Vec<str> = []
+            let inst_vars: Vec<str> = []
+            let inst_defs: Vec<OpDef> = []
+            let inst_assumes: Vec<Expr> = []
+            let inst_insts: Vec<InstanceDecl> = []
+            let _ = load_module_rec(
+                inst_path,
+                mut inst_loaded,
+                mut inst_ext,
+                mut inst_consts,
+                mut inst_vars,
+                mut inst_defs,
+                mut inst_assumes,
+                mut inst_insts,
+            )?
+
+            if inst.alias is .Some(alias) {
+                for d in inst_defs {
+                    let qname = "$alias!${d.name}"
+                    if refs.contains(qname) {
+                        let body = if expr_has_temporal(d.body) {
+                            Expr.TemporalStub
+                        } else {
+                            d.body.clone()
+                        }
+                        upsert_op_def(mut defs, OpDef {
+                            name: move qname,
+                            params: d.params.clone(),
+                            body: move body,
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    Module {
+        name: mod_name
+        extends
+        constants
+        variables
+        defs
+        assumes
+        instances
+    }
+}

@@ -338,11 +338,14 @@ priv fn check_packed_single(
     no_constraints: bool,
     t0: u64,
 ) -> Option<CheckResult> needs { std.sys.Clock } {
-    let seen = packed_fp_set_new(65536)
-    let state_fps: Vec<u64> = Vec.with_capacity(65536)
-    let state_parents: Vec<u32> = Vec.with_capacity(65536)
-    let curr_words: Vec<u64> = Vec.with_capacity(2048 * stride)
-    let curr_ids: Vec<u32> = Vec.with_capacity(2048)
+    let min_cap = ((prog.init_states.len() * 100) / 55) + 16
+    let init_cap = if min_cap > 65536 { min_cap } else { 65536 }
+    let seen = packed_fp_set_new(init_cap)
+    let state_fps: Vec<u64> = Vec.with_capacity(init_cap)
+    let state_parents: Vec<u32> = Vec.with_capacity(init_cap)
+    let front_cap = if prog.init_states.len() > 2048 { prog.init_states.len() } else { 2048 }
+    let curr_words: Vec<u64> = Vec.with_capacity(front_cap * stride)
+    let curr_ids: Vec<u32> = Vec.with_capacity(front_cap)
     let next_words: Vec<u64> = Vec.with_capacity(2048 * stride)
     let next_ids: Vec<u32> = Vec.with_capacity(2048)
 
@@ -509,11 +512,14 @@ priv fn check_packed_parallel(
     no_constraints: bool,
     t0: u64,
 ) -> Option<CheckResult> needs { std.tasks.Tasks, std.sys.Clock } {
-    let seen = atomic_fp_set_new(65536)
-    let state_fps: Vec<u64> = Vec.with_capacity(65536)
-    let state_parents: Vec<u32> = Vec.with_capacity(65536)
-    let curr_words: Vec<u64> = Vec.with_capacity(2048 * stride)
-    let curr_ids: Vec<u32> = Vec.with_capacity(2048)
+    let min_cap = ((prog.init_states.len() * 100) / 55) + 16
+    let init_cap = if min_cap > 65536 { min_cap } else { 65536 }
+    let seen = atomic_fp_set_new(init_cap)
+    let state_fps: Vec<u64> = Vec.with_capacity(init_cap)
+    let state_parents: Vec<u32> = Vec.with_capacity(init_cap)
+    let front_cap = if prog.init_states.len() > 2048 { prog.init_states.len() } else { 2048 }
+    let curr_words: Vec<u64> = Vec.with_capacity(front_cap * stride)
+    let curr_ids: Vec<u32> = Vec.with_capacity(front_cap)
     let next_words: Vec<u64> = Vec.with_capacity(2048 * stride)
     let next_ids: Vec<u32> = Vec.with_capacity(2048)
 

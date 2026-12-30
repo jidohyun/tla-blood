@@ -35,6 +35,21 @@ pub enum BuiltinOp {
 pub struct CQuantBound {
     pub slots: Vec<u32>
     pub domain: u32
+    pub is_tuple: bool = false
+}
+
+@derive(Copy, Eq)
+pub struct CCaseArm {
+    pub cond: u32
+    pub val: u32
+}
+
+pub struct CRecFunc {
+    pub name: str
+    pub bounds: Vec<CQuantBound>
+    pub body: u32
+    pub frame_size: u32
+    pub capture_count: u32
 }
 
 pub struct CRecField {
@@ -87,6 +102,9 @@ pub enum CExpr {
     CallOp(u32, Vec<u32>)
     CallBuiltin(BuiltinOp, Vec<u32>)
     SelectSeq(u32, u32)
+    Case(Vec<CCaseArm>, Option<u32>)
+    CallRecFunc(u32, Vec<u32>)
+    RecFuncVal(u32)
 }
 
 pub struct COpDef {
@@ -94,6 +112,7 @@ pub struct COpDef {
     pub param_count: u32
     pub frame_size: u32
     pub body: u32
+    pub cache_slot: i32 = -1
 }
 
 pub struct CompiledInvariant {
@@ -116,6 +135,7 @@ pub struct CompiledModule {
     pub invariants: Vec<CompiledInvariant>
     pub constraints: Vec<CompiledInvariant>
     pub check_deadlock: bool
+    pub rec_funcs: Vec<CRecFunc> = []
 }
 
 @derive(Copy, Eq)
@@ -154,21 +174,29 @@ pub struct EvalScratch {
     pub locals: Vec<Val>
     pub next_vals: Vec<NextSlot>
     pub curr_var_fps: Vec<u64>
+    pub curr_set_elem_fps: Vec<Vec<u64>>
     pub trail: Vec<u32>
     pub cont: Vec<ContItem>
     pub raw_succs: u64
     pub dup_hits: u64
+    pub op_cache: Vec<Option<Val>>
 }
 
 pub fn EvalScratch.new(num_vars: u64) -> EvalScratch {
+    let set_fps: Vec<Vec<u64>> = Vec.with_capacity(num_vars)
+    for _ in 0..num_vars {
+        set_fps.push([])
+    }
     EvalScratch {
         locals: Vec.with_capacity(32),
         next_vals: Vec.filled(num_vars, NextSlot.Unset),
         curr_var_fps: Vec.filled(num_vars, 0u64),
+        curr_set_elem_fps: move set_fps,
         trail: Vec.with_capacity(num_vars),
         cont: Vec.with_capacity(16),
         raw_succs: 0,
         dup_hits: 0,
+        op_cache: [],
     }
 }
 
@@ -181,6 +209,9 @@ priv fn EvalScratch.reset_action(mut s: EvalScratch) {
     s.locals.clear()
     s.raw_succs = 0
     s.dup_hits = 0
+    for i in 0..s.op_cache.len() {
+        s.op_cache[i] = .None
+    }
 }
 
 priv fn EvalScratch.ensure_frame(mut s: EvalScratch, end_slot: u64) {
@@ -205,16 +236,25 @@ priv struct LetMacro {
     expr: Expr
 }
 
+priv struct LetRecFunc {
+    name: str
+    rec_id: u32
+}
+
 priv struct Compiler {
     var_map: Map<str, u32>
     const_map: Map<str, Val>
     op_map: Map<str, u32>
+    override_map: Map<str, str>
     raw_defs: Vec<OpDef>
     exprs: Vec<CExpr>
     scope: Vec<str>
     max_locals: u32
     let_macros: Vec<LetMacro>
     let_ops: Vec<OpDef>
+    rec_funcs: Vec<CRecFunc>
+    let_rec_funcs: Vec<LetRecFunc>
+    module_rec_funcs: Map<str, u32>
 }
 
 priv fn Compiler.push_expr(mut c: Compiler, move e: CExpr) -> u32 {
@@ -261,6 +301,17 @@ priv fn Compiler.lookup_let_op(c: Compiler, name: str) -> Option<u64> {
         i -= 1
         if c.let_ops[i].name == name {
             return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn Compiler.lookup_let_rec_func(c: Compiler, name: str) -> Option<u32> {
+    let i = c.let_rec_funcs.len()
+    while i > 0 {
+        i -= 1
+        if c.let_rec_funcs[i].name == name {
+            return .Some(c.let_rec_funcs[i].rec_id)
         }
     }
     .None
@@ -424,6 +475,16 @@ priv fn expr_has_primes_or_lazy(e: Expr) -> bool {
         .If(cond, t, el) => {
             expr_has_primes_or_lazy(cond.view()) || expr_has_primes_or_lazy(t.view()) || expr_has_primes_or_lazy(el.view())
         },
+        .Case(arms, other) => {
+            for arm in arms {
+                if expr_has_primes_or_lazy(arm.cond) || expr_has_primes_or_lazy(arm.val) { return true }
+            }
+            if other is .Some(o) {
+                return expr_has_primes_or_lazy(o.view())
+            }
+            false
+        },
+        .RecFunc(_, _, _) | .TemporalStub => true,
         .Let(defs, body) => {
             for d in defs {
                 if expr_has_primes_or_lazy(d.body) { return true }
@@ -458,9 +519,74 @@ priv fn compile_quant_bounds(
         for name in b.names {
             slots.push(c.push_local(name))
         }
-        cbounds.push(CQuantBound { slots: move slots, domain: dom_id })
+        cbounds.push(CQuantBound { slots: move slots, domain: dom_id, is_tuple: b.is_tuple })
     }
     cbounds
+}
+
+priv fn compile_rec_func(
+    mut c: Compiler,
+    fname: str,
+    bounds: Vec<QuantBound>,
+    body: Expr,
+) -> u32 fails { EvalError } {
+    let cap_count = c.scope.len().to_u32()
+    let rec_id = c.rec_funcs.len().to_u32()
+    c.rec_funcs.push(CRecFunc {
+        name: fname.clone(),
+        bounds: [],
+        body: 0u32,
+        frame_size: cap_count,
+        capture_count: cap_count,
+    })
+    let saved_let_rec = c.let_rec_funcs.len()
+    c.let_rec_funcs.push(LetRecFunc { name: fname.clone(), rec_id })
+    let saved_max_locals = c.max_locals
+    let saved_scope_len = c.scope.len()
+    c.max_locals = cap_count
+    let cbounds_res = try compile_quant_bounds(mut c, bounds)
+    let cbounds = match cbounds_res {
+        .Ok(bs) => bs,
+        .Err(e) => {
+            c.scope.truncate(saved_scope_len)
+            c.max_locals = saved_max_locals
+            c.let_rec_funcs.truncate(saved_let_rec)
+            fail e.clone()
+        },
+    }
+    let body_res = try compile_expr(mut c, body)
+    let rf_frame_size = c.max_locals
+    c.scope.truncate(saved_scope_len)
+    c.max_locals = saved_max_locals
+    c.let_rec_funcs.truncate(saved_let_rec)
+    let body_id = body_res?
+    c.rec_funcs[rec_id.to_u64()] = CRecFunc {
+        name: fname.clone(),
+        bounds: move cbounds,
+        body: body_id,
+        frame_size: rf_frame_size,
+        capture_count: cap_count,
+    }
+    rec_id
+}
+
+priv fn resolve_ident_global(mut c: Compiler, name: str) -> u32 fails { EvalError } {
+    if c.var_map.lookup(name) is .Some(slot) {
+        return c.push_expr(.Var(slot))
+    }
+    if c.const_map.lookup(name) is .Some(v) {
+        return c.push_expr(.Lit(move v))
+    }
+    if c.module_rec_funcs.lookup(name) is .Some(rec_id) {
+        return c.push_expr(.RecFuncVal(rec_id))
+    }
+    if c.op_map.lookup(name) is .Some(op_id) {
+        return c.push_expr(.CallOp(op_id, []))
+    }
+    if match_builtin_set(name) is .Some(bs) {
+        return c.push_expr(.BuiltinSet(bs))
+    }
+    fail EvalError.new("unbound identifier: $name")
 }
 
 priv fn compile_expr(mut c: Compiler, e: Expr) -> u32 fails { EvalError } {
@@ -473,23 +599,17 @@ priv fn compile_expr(mut c: Compiler, e: Expr) -> u32 fails { EvalError } {
             if c.lookup_local(name) is .Some(slot) {
                 return c.push_expr(.Local(slot))
             }
+            if c.lookup_let_rec_func(name) is .Some(rec_id) {
+                return c.push_expr(.RecFuncVal(rec_id))
+            }
             if c.lookup_let_macro(name) is .Some(midx) {
                 let macro_expr = c.let_macros[midx].expr.clone()
                 return compile_expr(mut c, macro_expr)?
             }
-            if c.var_map.lookup(name) is .Some(slot) {
-                return c.push_expr(.Var(slot))
+            if c.override_map.lookup(name) is .Some(repl) {
+                return resolve_ident_global(mut c, repl)?
             }
-            if c.const_map.lookup(name) is .Some(v) {
-                return c.push_expr(.Lit(move v))
-            }
-            if c.op_map.lookup(name) is .Some(op_id) {
-                return c.push_expr(.CallOp(op_id, []))
-            }
-            if match_builtin_set(name) is .Some(bs) {
-                return c.push_expr(.BuiltinSet(bs))
-            }
-            fail EvalError.new("unbound identifier: $name")
+            resolve_ident_global(mut c, name)?
         },
         .Primed(name) => {
             if c.var_map.lookup(name) is .Some(slot) {
@@ -650,6 +770,24 @@ priv fn compile_expr(mut c: Compiler, e: Expr) -> u32 fails { EvalError } {
             c.push_expr(.FuncSet(dom_id, rng_id))
         },
         .FuncApply(target, args) => {
+            if target.view() is .Ident(tname) {
+                if c.lookup_local(tname).is_none() {
+                    if c.lookup_let_rec_func(tname) is .Some(rec_id) {
+                        let aids: Vec<u32> = Vec.with_capacity(args.len())
+                        for a in args {
+                            aids.push(compile_expr(mut c, a)?)
+                        }
+                        return c.push_expr(.CallRecFunc(rec_id, move aids))
+                    }
+                    if c.module_rec_funcs.lookup(tname) is .Some(rec_id) {
+                        let aids: Vec<u32> = Vec.with_capacity(args.len())
+                        for a in args {
+                            aids.push(compile_expr(mut c, a)?)
+                        }
+                        return c.push_expr(.CallRecFunc(rec_id, move aids))
+                    }
+                }
+            }
             let tid = compile_expr(mut c, target.view())?
             let aids: Vec<u32> = Vec.with_capacity(args.len())
             for a in args {
@@ -689,10 +827,34 @@ priv fn compile_expr(mut c: Compiler, e: Expr) -> u32 fails { EvalError } {
             let eid = compile_expr(mut c, else_e.view())?
             c.push_expr(.If(cid, tid, eid))
         },
+        .Case(arms, other) => {
+            let carms: Vec<CCaseArm> = Vec.with_capacity(arms.len())
+            for arm in arms {
+                let cid = compile_expr(mut c, arm.cond)?
+                let vid = compile_expr(mut c, arm.val)?
+                carms.push(CCaseArm { cond: cid, val: vid })
+            }
+            let cother: Option<u32> = match other {
+                .Some(oe) => .Some(compile_expr(mut c, oe.view())?),
+                .None => .None,
+            }
+            c.push_expr(.Case(move carms, cother))
+        },
+        .RecFunc(fname, bounds, body) => {
+            let rec_id = compile_rec_func(mut c, fname, bounds, body.view())?
+            c.push_expr(.RecFuncVal(rec_id))
+        },
+        .TemporalStub => {
+            fail EvalError.new("temporal expression cannot be evaluated in safety check")
+        },
         .Let(defs, body) => {
             compile_let(mut c, defs, 0, body.view())?
         },
-        .Call(name, args) => {
+        .Call(raw_name, args) => {
+            let name = match c.override_map.lookup(raw_name) {
+                .Some(repl) => repl,
+                .None => raw_name.clone(),
+            }
             if name == "Seq" && args.len() == 1 {
                 let inner_id = compile_expr(mut c, args[0])?
                 return c.push_expr(.SeqSet(inner_id))
@@ -779,6 +941,14 @@ priv fn compile_let(
     }
     let def = defs[idx]
     if def.params.is_empty() {
+        if def.body is .RecFunc(rf_name, rf_bounds, rf_body) {
+            let rec_id = compile_rec_func(mut c, rf_name, rf_bounds, rf_body.view())?
+            let saved_let_rec = c.let_rec_funcs.len()
+            c.let_rec_funcs.push(LetRecFunc { name: def.name.clone(), rec_id })
+            let res = try compile_let(mut c, defs, idx + 1, body)
+            c.let_rec_funcs.truncate(saved_let_rec)
+            return res?
+        }
         if expr_has_primes_or_lazy(def.body) {
             let saved_macros = c.let_macros.len()
             c.let_macros.push(LetMacro { name: def.name.clone(), expr: def.body.clone() })
@@ -802,6 +972,45 @@ priv fn compile_let(
     }
 }
 
+priv fn is_temporal_expr(
+    e: Expr,
+    op_map: Map<str, u32>,
+    raw_defs: Vec<OpDef>,
+    depth: u32,
+) -> bool {
+    if depth > 16 {
+        return false
+    }
+    match e {
+        .TemporalStub | .BoxAction(_, _) => true,
+        .Unary(_, inner) | .UnchangedExpr(inner) | .FieldAccess(inner, _) => {
+            is_temporal_expr(inner.view(), op_map, raw_defs, depth + 1)
+        },
+        .Bin(_, lhs, rhs) | .FuncSet(lhs, rhs) => {
+            is_temporal_expr(lhs.view(), op_map, raw_defs, depth + 1)
+                || is_temporal_expr(rhs.view(), op_map, raw_defs, depth + 1)
+        },
+        .Exists(_, body) | .Forall(_, body) | .FuncLit(_, body) | .RecFunc(_, _, body) => {
+            is_temporal_expr(body.view(), op_map, raw_defs, depth + 1)
+        },
+        .If(c, t, el) => {
+            is_temporal_expr(c.view(), op_map, raw_defs, depth + 1)
+                || is_temporal_expr(t.view(), op_map, raw_defs, depth + 1)
+                || is_temporal_expr(el.view(), op_map, raw_defs, depth + 1)
+        },
+        .Ident(name) => {
+            if op_map.lookup(name) is .Some(op_id) {
+                let def = raw_defs[op_id.to_u64()]
+                if def.params.is_empty() {
+                    return is_temporal_expr(def.body, op_map, raw_defs, depth + 1)
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
 priv fn extract_spec_parts(
     e: Expr,
     op_map: Map<str, u32>,
@@ -821,24 +1030,43 @@ priv fn extract_spec_parts(
                 cur_next = extract_spec_parts(rhs.view(), op_map, raw_defs, depth + 1, mut init_parts, move cur_next)?
                 return cur_next
             }
-            init_parts.push(e.clone())
+            if !is_temporal_expr(e, op_map, raw_defs, depth + 1) {
+                init_parts.push(e.clone())
+            }
             cur_next
         },
         .BoxAction(next_e, _vars_e) => {
             .Some(next_e.get())
         },
+        .TemporalStub => {
+            cur_next
+        },
+        .Forall(_, body) | .Exists(_, body) => {
+            if is_temporal_expr(body.view(), op_map, raw_defs, depth + 1) {
+                return cur_next
+            }
+            init_parts.push(e.clone())
+            cur_next
+        },
         .Ident(name) => {
             if op_map.lookup(name) is .Some(op_id) {
                 let def = raw_defs[op_id.to_u64()]
-                if def.params.is_empty() && has_box_action(def.body) {
-                    return extract_spec_parts(def.body, op_map, raw_defs, depth + 1, mut init_parts, move cur_next)?
+                if def.params.is_empty() {
+                    if has_box_action(def.body) {
+                        return extract_spec_parts(def.body, op_map, raw_defs, depth + 1, mut init_parts, move cur_next)?
+                    }
+                    if is_temporal_expr(def.body, op_map, raw_defs, depth + 1) {
+                        return cur_next
+                    }
                 }
             }
             init_parts.push(e.clone())
             cur_next
         },
         _ => {
-            init_parts.push(e.clone())
+            if !is_temporal_expr(e, op_map, raw_defs, depth + 1) {
+                init_parts.push(e.clone())
+            }
             cur_next
         },
     }
@@ -873,6 +1101,62 @@ priv fn is_lit_expr(exprs: Vec<CExpr>, id: u32) -> bool {
     exprs[id.to_u64()] is .Lit(_)
 }
 
+priv fn expr_is_pure_const(exprs: Vec<CExpr>, id: u32, bound_slots: Vec<u32>, depth: u32) -> bool {
+    if depth > 24 {
+        return false
+    }
+    match exprs[id.to_u64()] {
+        .Lit(_) => true,
+        .Local(s) => {
+            for bs in bound_slots {
+                if bs == s { return true }
+            }
+            false
+        },
+        .Unary(op, inner) => {
+            if op == .Not || op == .Neg || op == .Domain || op == .Union {
+                expr_is_pure_const(exprs, inner, bound_slots, depth + 1)
+            } else {
+                false
+            }
+        },
+        .Bin(op, a, b) => {
+            if op == .In || op == .NotIn || op == .Subseteq {
+                false
+            } else {
+                expr_is_pure_const(exprs, a, bound_slots, depth + 1)
+                    && expr_is_pure_const(exprs, b, bound_slots, depth + 1)
+            }
+        },
+        .AndList(xs) | .OrList(xs) | .SetEnum(xs) | .Tuple(xs) => {
+            for x in xs {
+                if !expr_is_pure_const(exprs, x, bound_slots, depth + 1) { return false }
+            }
+            true
+        },
+        .Record(fs) => {
+            for f in fs {
+                if !expr_is_pure_const(exprs, f.expr, bound_slots, depth + 1) { return false }
+            }
+            true
+        },
+        .If(c, t, e) => {
+            expr_is_pure_const(exprs, c, bound_slots, depth + 1)
+                && expr_is_pure_const(exprs, t, bound_slots, depth + 1)
+                && expr_is_pure_const(exprs, e, bound_slots, depth + 1)
+        },
+        .FieldAccess(inner, _) => expr_is_pure_const(exprs, inner, bound_slots, depth + 1),
+        .FuncApply(t, args) => {
+            if !expr_is_pure_const(exprs, t, bound_slots, depth + 1) { return false }
+            for a in args {
+                if !expr_is_pure_const(exprs, a, bound_slots, depth + 1) { return false }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
 priv fn try_fold_node(
     cm: CompiledModule,
     id: u32,
@@ -882,7 +1166,17 @@ priv fn try_fold_node(
     let can_fold = match cm.exprs[id.to_u64()] {
         .Lit(_) => false,
         .Unary(op, inner) => {
-            (op == .Not || op == .Neg || op == .Domain || op == .Union) && is_lit_expr(cm.exprs, inner)
+            if op == .Subset {
+                match cm.exprs[inner.to_u64()] {
+                    .Lit(sv) => {
+                        let ok_set = sv is .Set(_) || sv is .Interval(_, _)
+                        ok_set && val_set_len(sv) <= 6
+                    },
+                    _ => false,
+                }
+            } else {
+                (op == .Not || op == .Neg || op == .Domain || op == .Union) && is_lit_expr(cm.exprs, inner)
+            }
         },
         .Bin(op, lhs, rhs) => {
             let ok_op = op != .In && op != .NotIn && op != .Subseteq
@@ -901,6 +1195,21 @@ priv fn try_fold_node(
             } else {
                 true
             }
+        },
+        .SetMap(body_id, bounds) => {
+            let bound_slots: Vec<u32> = []
+            let doms_ok = for b in bounds {
+                if !is_lit_expr(cm.exprs, b.domain) { break false }
+                for s in b.slots {
+                    bound_slots.push(s)
+                }
+            } else {
+                true
+            }
+            doms_ok && expr_is_pure_const(cm.exprs, body_id, bound_slots, 0)
+        },
+        .SetFilter(slot, dom_id, pred_id) => {
+            is_lit_expr(cm.exprs, dom_id) && expr_is_pure_const(cm.exprs, pred_id, [slot], 0)
         },
         .CallOp(op_id, args) => {
             if args.is_empty() {
@@ -961,9 +1270,21 @@ priv fn expr_uses_local(exprs: Vec<CExpr>, id: u32, target_slot: u32) -> bool {
         .PrimedEq(_, b) | .PrimedIn(_, b) => {
             expr_uses_local(exprs, b, target_slot)
         },
-        .AndList(xs) | .OrList(xs) | .SetEnum(xs) | .Tuple(xs) | .CallOp(_, xs) | .CallBuiltin(_, xs) => {
+        .AndList(xs) | .OrList(xs) | .SetEnum(xs) | .Tuple(xs) | .CallOp(_, xs) | .CallBuiltin(_, xs) | .CallRecFunc(_, xs) => {
             for x in xs {
                 if expr_uses_local(exprs, x, target_slot) { return true }
+            }
+            false
+        },
+        .RecFuncVal(_) => true,
+        .Case(arms, other) => {
+            for arm in arms {
+                if expr_uses_local(exprs, arm.cond, target_slot) || expr_uses_local(exprs, arm.val, target_slot) {
+                    return true
+                }
+            }
+            if other is .Some(oid) {
+                return expr_uses_local(exprs, oid, target_slot)
             }
             false
         },
@@ -1032,7 +1353,7 @@ priv fn optimize_quantifiers(mut cm: CompiledModule) {
     let n = cm.exprs.len()
     for i in 0..n {
         if cm.exprs[i] is .Forall(bounds, body_id) {
-            if bounds.len() == 1 && bounds[0].slots.len() == 2 {
+            if bounds.len() == 1 && !bounds[0].is_tuple && bounds[0].slots.len() == 2 {
                 let s0 = bounds[0].slots[0]
                 let s1 = bounds[0].slots[1]
                 let dom = bounds[0].domain
@@ -1082,11 +1403,92 @@ priv fn optimize_quantifiers(mut cm: CompiledModule) {
     }
 }
 
+priv fn cexpr_is_pure_state_fn(cm: CompiledModule, id: u32, depth: u32) -> bool {
+    if depth > 24 { return false }
+    match cm.exprs[id.to_u64()] {
+        .Lit(_) | .Var(_) | .Local(_) | .At | .BuiltinSet(_) => true,
+        .PrimedVar(_) | .PrimedEq(_, _) | .PrimedIn(_, _) | .UnchangedSlots(_) | .UnchangedExpr(_) => false,
+        .Unary(op, inner) => op != .Unchanged && op != .Enabled && cexpr_is_pure_state_fn(cm, inner, depth + 1),
+        .Bin(_, a, b) | .FuncSet(a, b) => cexpr_is_pure_state_fn(cm, a, depth + 1) && cexpr_is_pure_state_fn(cm, b, depth + 1),
+        .SeqSet(inner) | .FieldAccess(inner, _) => cexpr_is_pure_state_fn(cm, inner, depth + 1),
+        .AndList(xs) | .OrList(xs) | .SetEnum(xs) | .Tuple(xs) => {
+            for x in xs {
+                if !cexpr_is_pure_state_fn(cm, x, depth + 1) { return false }
+            }
+            true
+        },
+        .Record(fs) | .RecordSet(fs) => {
+            for f in fs {
+                if !cexpr_is_pure_state_fn(cm, f.expr, depth + 1) { return false }
+            }
+            true
+        },
+        .FuncLit(bs, body) | .Exists(bs, body) | .Forall(bs, body) | .SetMap(body, bs) => {
+            for b in bs {
+                if !cexpr_is_pure_state_fn(cm, b.domain, depth + 1) { return false }
+            }
+            cexpr_is_pure_state_fn(cm, body, depth + 1)
+        },
+        .Choose(_, dom, pred) | .SetFilter(_, dom, pred) => {
+            cexpr_is_pure_state_fn(cm, dom, depth + 1) && cexpr_is_pure_state_fn(cm, pred, depth + 1)
+        },
+        .FuncApply(t, args) => {
+            if !cexpr_is_pure_state_fn(cm, t, depth + 1) { return false }
+            for a in args {
+                if !cexpr_is_pure_state_fn(cm, a, depth + 1) { return false }
+            }
+            true
+        },
+        .If(c, t, e) => {
+            cexpr_is_pure_state_fn(cm, c, depth + 1)
+                && cexpr_is_pure_state_fn(cm, t, depth + 1)
+                && cexpr_is_pure_state_fn(cm, e, depth + 1)
+        },
+        .Case(arms, other) => {
+            for arm in arms {
+                if !cexpr_is_pure_state_fn(cm, arm.cond, depth + 1) || !cexpr_is_pure_state_fn(cm, arm.val, depth + 1) {
+                    return false
+                }
+            }
+            if other is .Some(oid) {
+                return cexpr_is_pure_state_fn(cm, oid, depth + 1)
+            }
+            true
+        },
+        .LetBind(_, rhs, body) => cexpr_is_pure_state_fn(cm, rhs, depth + 1) && cexpr_is_pure_state_fn(cm, body, depth + 1),
+        .CallBuiltin(bop, args) => {
+            if bop == .Print || bop == .PrintT || bop == .Assert { return false }
+            for a in args {
+                if !cexpr_is_pure_state_fn(cm, a, depth + 1) { return false }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn mark_cacheable_ops(mut cm: CompiledModule) {
+    let next_slot: i32 = 0
+    for i in 0..cm.ops.len() {
+        if cm.ops[i].param_count == 0 {
+            let body_id = cm.ops[i].body
+            let is_heavy = match cm.exprs[body_id.to_u64()] {
+                .FuncLit(_, _) | .SetMap(_, _) | .SetFilter(_, _, _) => true,
+                _ => false,
+            }
+            if is_heavy && cexpr_is_pure_state_fn(cm, body_id, 0) {
+                cm.ops[i].cache_slot = next_slot
+                next_slot += 1
+            }
+        }
+    }
+}
+
 priv fn fold_constants(mut cm: CompiledModule) {
     let num_ops = cm.ops.len()
     let const_ops: Vec<Option<Val>> = Vec.filled(num_ops, Option.None)
     let scratch = EvalScratch.new(cm.num_vars)
-    for _pass in 0..6 {
+    for _pass in 0..10 {
         let changed = false
         for op_i in 0..num_ops {
             if cm.ops[op_i].param_count == 0 && const_ops[op_i].is_none() {
@@ -1117,8 +1519,12 @@ pub fn compile_module(module: Module, config: Config) -> CompiledModule fails { 
         let v = cfg_val_to_val(ca.value, mut interner)
         const_map.insert(ca.name.clone(), move v)
     }
+    let override_map: Map<str, str> = Map.new()
+    for ov in config.overrides {
+        override_map.insert(ov.target.clone(), ov.replacement.clone())
+    }
     for cname in module.constants {
-        if !const_map.contains(cname) {
+        if !const_map.contains(cname) && !override_map.contains(cname) {
             fail EvalError.new("constant $cname is declared in module but not assigned in config")
         }
     }
@@ -1133,9 +1539,22 @@ pub fn compile_module(module: Module, config: Config) -> CompiledModule fails { 
 
     let op_map: Map<str, u32> = Map.new()
     let raw_defs: Vec<OpDef> = Vec.with_capacity(module.defs.len())
+    let module_rec_funcs: Map<str, u32> = Map.new()
+    let rec_funcs: Vec<CRecFunc> = []
     for i in 0..module.defs.len() {
         let d = module.defs[i]
         op_map.insert(d.name.clone(), i.to_u32())
+        if d.params.is_empty() && d.body is .RecFunc(_, _, _) {
+            let rid = rec_funcs.len().to_u32()
+            module_rec_funcs.insert(d.name.clone(), rid)
+            rec_funcs.push(CRecFunc {
+                name: d.name.clone(),
+                bounds: [],
+                body: 0u32,
+                frame_size: 0u32,
+                capture_count: 0u32,
+            })
+        }
         raw_defs.push(d.clone())
     }
 
@@ -1143,12 +1562,16 @@ pub fn compile_module(module: Module, config: Config) -> CompiledModule fails { 
         var_map: move var_map,
         const_map: move const_map,
         op_map: move op_map,
+        override_map: move override_map,
         raw_defs: move raw_defs,
         exprs: Vec.with_capacity(128),
         scope: [],
         max_locals: 0,
         let_macros: [],
         let_ops: [],
+        rec_funcs: move rec_funcs,
+        let_rec_funcs: [],
+        module_rec_funcs: move module_rec_funcs,
     }
 
     // Resolve Init and Next raw expressions
@@ -1204,9 +1627,23 @@ pub fn compile_module(module: Module, config: Config) -> CompiledModule fails { 
         for p in def_params {
             let _ = comp.push_local(p)
         }
-        // Skip compiling Spec operator if it contains BoxAction (already extracted above)
-        let body_id = if has_box_action(def_body) {
+        // Skip compiling temporal/Spec operators (already extracted above)
+        let body_id = if has_box_action(def_body) || is_temporal_expr(def_body, comp.op_map, comp.raw_defs, 0) {
             comp.push_expr(.Lit(.Bool(true)))
+        } else if def_params.is_empty() && def_body is .RecFunc(_, rf_bounds, rf_body) {
+            let .Some(rid) = comp.module_rec_funcs.lookup(def_name) else {
+                fail EvalError.new("internal error: missing module rec func slot for $def_name")
+            }
+            let cbounds = compile_quant_bounds(mut comp, rf_bounds)?
+            let rf_body_id = compile_expr(mut comp, rf_body.view())?
+            comp.rec_funcs[rid.to_u64()] = CRecFunc {
+                name: def_name.clone(),
+                bounds: move cbounds,
+                body: rf_body_id,
+                frame_size: comp.max_locals,
+                capture_count: 0u32,
+            }
+            comp.push_expr(.RecFuncVal(rid))
         } else {
             compile_expr(mut comp, def_body)?
         }
@@ -1279,9 +1716,11 @@ pub fn compile_module(module: Module, config: Config) -> CompiledModule fails { 
         invariants: move invariants,
         constraints: move constraints,
         check_deadlock: config.check_deadlock,
+        rec_funcs: move comp.rec_funcs,
     }
     fold_constants(mut cm)
     optimize_quantifiers(mut cm)
+    mark_cacheable_ops(mut cm)
     cm
 }
 
@@ -1512,6 +1951,16 @@ pub fn in_set_expr(
                 }
                 return !in_set_expr(cm, elem, rhs_id, curr, has_next, frame_base, at_val, mut scratch)?
             }
+            if op == .Cross {
+                return match elem {
+                    .Seq(items) => {
+                        if items.len() != 2 { return false }
+                        in_set_expr(cm, items[0], lhs_id, curr, has_next, frame_base, at_val, mut scratch)?
+                            && in_set_expr(cm, items[1], rhs_id, curr, has_next, frame_base, at_val, mut scratch)?
+                    },
+                    _ => false,
+                }
+            }
             let sv = eval_expr(cm, set_expr_id, curr, has_next, frame_base, at_val, mut scratch)?
             match sv {
                 .Set(_) | .Interval(_, _) => val_set_contains(sv, elem),
@@ -1690,7 +2139,7 @@ priv fn eval_in_bin(
     at_val: Option<Val>,
     mut scratch: EvalScratch,
 ) -> bool fails { EvalError } {
-    // Zero-alloc fast path: `[f0 |-> e0, f1 |-> e1] \in var_set` (e.g. Commit's message lookup!)
+    // Zero-alloc fast path: `[f0 |-> e0, ...] \in var_set` (Commit 2-field & PaxosCommit 5-field message lookup!)
     if cm.exprs[lhs_id.to_u64()] is .Record(fields) {
         if cm.exprs[rhs_id.to_u64()] is .Var(rslot) {
             if curr[rslot.to_u64()] is .Set(elems) {
@@ -1715,6 +2164,132 @@ priv fn eval_in_bin(
                         }
                     }
                     return false
+                }
+                if fields.len() == 5 {
+                    let all_fast = for fi in 0..5 {
+                        match cm.exprs[fields[fi].expr.to_u64()] {
+                            .Lit(_) | .Local(_) | .Var(_) => {},
+                            _ => break false,
+                        }
+                    } else {
+                        true
+                    }
+                    if all_fast {
+                        let e0 = fields[0].expr.to_u64()
+                        let e1 = fields[1].expr.to_u64()
+                        let e2 = fields[2].expr.to_u64()
+                        let e3 = fields[3].expr.to_u64()
+                        let e4 = fields[4].expr.to_u64()
+                        let n0 = fields[0].name
+                        let n1 = fields[1].name
+                        let n2 = fields[2].name
+                        let n3 = fields[3].name
+                        let n4 = fields[4].name
+                        for e in elems {
+                            if e is .Func(ks, vs) {
+                                if ks.len() == 5 {
+                                    let m3 = match cm.exprs[e3] {
+                                        .Lit(rv) => eq_val(vs[3], rv),
+                                        .Local(ls) => eq_val(vs[3], scratch.locals[frame_base + ls.to_u64()]),
+                                        .Var(vs_) => eq_val(vs[3], curr[vs_.to_u64()]),
+                                        _ => false,
+                                    }
+                                    if !m3 { continue }
+                                    let m0 = match cm.exprs[e0] {
+                                        .Lit(rv) => eq_val(vs[0], rv),
+                                        .Local(ls) => eq_val(vs[0], scratch.locals[frame_base + ls.to_u64()]),
+                                        .Var(vs_) => eq_val(vs[0], curr[vs_.to_u64()]),
+                                        _ => false,
+                                    }
+                                    if !m0 { continue }
+                                    let m1 = match cm.exprs[e1] {
+                                        .Lit(rv) => eq_val(vs[1], rv),
+                                        .Local(ls) => eq_val(vs[1], scratch.locals[frame_base + ls.to_u64()]),
+                                        .Var(vs_) => eq_val(vs[1], curr[vs_.to_u64()]),
+                                        _ => false,
+                                    }
+                                    if !m1 { continue }
+                                    let m2 = match cm.exprs[e2] {
+                                        .Lit(rv) => eq_val(vs[2], rv),
+                                        .Local(ls) => eq_val(vs[2], scratch.locals[frame_base + ls.to_u64()]),
+                                        .Var(vs_) => eq_val(vs[2], curr[vs_.to_u64()]),
+                                        _ => false,
+                                    }
+                                    if !m2 { continue }
+                                    let m4 = match cm.exprs[e4] {
+                                        .Lit(rv) => eq_val(vs[4], rv),
+                                        .Local(ls) => eq_val(vs[4], scratch.locals[frame_base + ls.to_u64()]),
+                                        .Var(vs_) => eq_val(vs[4], curr[vs_.to_u64()]),
+                                        _ => false,
+                                    }
+                                    if !m4 { continue }
+                                    if ks[0] is .Str(k0) && k0 == n0
+                                        && ks[1] is .Str(k1) && k1 == n1
+                                        && ks[2] is .Str(k2) && k2 == n2
+                                        && ks[3] is .Str(k3) && k3 == n3
+                                        && ks[4] is .Str(k4) && k4 == n4
+                                    {
+                                        return true
+                                    }
+                                }
+                            }
+                        }
+                        return false
+                    }
+                    let v0 = eval_expr(cm, fields[0].expr, curr, has_next, frame_base, at_val, mut scratch)?
+                    let v1 = eval_expr(cm, fields[1].expr, curr, has_next, frame_base, at_val, mut scratch)?
+                    let v2 = eval_expr(cm, fields[2].expr, curr, has_next, frame_base, at_val, mut scratch)?
+                    let v3 = eval_expr(cm, fields[3].expr, curr, has_next, frame_base, at_val, mut scratch)?
+                    let v4 = eval_expr(cm, fields[4].expr, curr, has_next, frame_base, at_val, mut scratch)?
+                    let n0 = fields[0].name
+                    let n1 = fields[1].name
+                    let n2 = fields[2].name
+                    let n3 = fields[3].name
+                    let n4 = fields[4].name
+                    for e in elems {
+                        if e is .Func(ks, vs) {
+                            if ks.len() == 5 {
+                                if ks[0] is .Str(k0) && k0 == n0 && eq_val(vs[0], v0) {
+                                    if ks[1] is .Str(k1) && k1 == n1 && eq_val(vs[1], v1) {
+                                        if ks[2] is .Str(k2) && k2 == n2 && eq_val(vs[2], v2) {
+                                            if ks[3] is .Str(k3) && k3 == n3 && eq_val(vs[3], v3) {
+                                                if ks[4] is .Str(k4) && k4 == n4 && eq_val(vs[4], v4) {
+                                                    return true
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return false
+                }
+            }
+        }
+    }
+    // Zero-alloc fast path: `f[x] \in Lit(set)` (e.g. MCBakery `pc[i] \in {"e4", "w1", "w2", "cs"}`)
+    if cm.exprs[lhs_id.to_u64()] is .FuncApply(tid, args) {
+        if args.len() == 1 {
+            if cm.exprs[tid.to_u64()] is .Var(vslot) {
+                if cm.exprs[rhs_id.to_u64()] is .Lit(sv) {
+                    if sv is .Set(_) || sv is .Interval(_, _) {
+                        if curr[vslot.to_u64()] is .Func(ks, vs) {
+                            let idx_opt = match cm.exprs[args[0].to_u64()] {
+                                .Local(lslot) => func_lookup_idx(ks, scratch.locals[frame_base + lslot.to_u64()]),
+                                .Lit(lv) => func_lookup_idx(ks, lv),
+                                .Var(kslot) => func_lookup_idx(ks, curr[kslot.to_u64()]),
+                                _ => {
+                                    let key = eval_expr(cm, args[0], curr, has_next, frame_base, at_val, mut scratch)?
+                                    func_lookup_idx(ks, key)
+                                },
+                            }
+                            let .Some(idx) = idx_opt else {
+                                fail EvalError.new("function application key out of domain")
+                            }
+                            return val_set_contains(sv, vs[idx])
+                        }
+                    }
                 }
             }
         }
@@ -1813,6 +2388,40 @@ priv fn cmp_val_to_str(v: Val, s: str) -> Ordering {
     }
 }
 
+@inline
+priv fn func_field_idx(keys: Vec<Val>, field: str) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = keys.len()
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        match cmp_val_to_str(keys[mid], field) {
+            .Less => lo = mid + 1,
+            .Greater => hi = mid,
+            .Equal => return .Some(mid),
+        }
+    }
+    .None
+}
+
+priv fn val_set_cross(a: Val, b: Val) -> Val fails { EvalError } {
+    if !(a is .Set(_) || a is .Interval(_, _)) {
+        fail EvalError.new("LHS of \\X is not a set")
+    }
+    if !(b is .Set(_) || b is .Interval(_, _)) {
+        fail EvalError.new("RHS of \\X is not a set")
+    }
+    let ae = val_set_elems(a)
+    let be = val_set_elems(b)
+    let out: Vec<Val> = Vec.with_capacity(ae.len() * be.len())
+    for x in ae {
+        for y in be {
+            out.push(.Seq([clone_val(x), clone_val(y)]))
+        }
+    }
+    // `ae` and `be` are sorted and deduplicated, so `out` is already sorted and deduplicated!
+    .Set(move out)
+}
+
 priv fn cmp_val_to_rec2(a: Val, k0: str, v0: Val, k1: str, v1: Val) -> Ordering {
     match a {
         .Func(ak, av) => {
@@ -1909,6 +2518,22 @@ priv fn eval_eq_bin(
     at_val: Option<Val>,
     mut scratch: EvalScratch,
 ) -> bool fails { EvalError } {
+    // Zero-clone hot path: `rec.field = lit/local/var` (PaxosCommit `m.type = "phase1a"`, `m.ins = rm`, `m.bal = bal`, `m.acc = ac`!)
+    if cm.exprs[lhs_id.to_u64()] is .FieldAccess(tid, fname) {
+        if cm.exprs[tid.to_u64()] is .Local(lslot) {
+            if scratch.locals[frame_base + lslot.to_u64()] is .Func(ks, vs) {
+                let .Some(fidx) = func_field_idx(ks, fname) else {
+                    fail EvalError.new("record field not found: .$fname")
+                }
+                match cm.exprs[rhs_id.to_u64()] {
+                    .Lit(v2) => return eq_val(vs[fidx], v2),
+                    .Local(l2) => return eq_val(vs[fidx], scratch.locals[frame_base + l2.to_u64()]),
+                    .Var(v2) => return eq_val(vs[fidx], curr[v2.to_u64()]),
+                    _ => {},
+                }
+            }
+        }
+    }
     // Zero-clone hot path: `f[x] = lit` or `f[x] = local` (Commit `Consistent` & `Prepare`, Philosophers `Hunger`/`Pick`/`Eat`/`Finish`/`NoSharedFork`)
     if cm.exprs[lhs_id.to_u64()] is .FuncApply(tid, args) {
         if args.len() == 1 {
@@ -1954,6 +2579,171 @@ priv fn eval_eq_bin(
     }
 }
 
+/// Zero-clone nested lookup `var[k1][k2].field` (e.g. PaxosCommit `aState[m.ins][acc].mbal`).
+/// Returns `.Some(val_clone)` or `.None` if pattern doesn't match.
+priv fn eval_nested_func2_field(
+    cm: CompiledModule,
+    vslot: u32,
+    k1_id: u32,
+    k2_id: u32,
+    fname: str,
+    curr: [Val],
+    has_next: bool,
+    frame_base: u64,
+    at_val: Option<Val>,
+    mut scratch: EvalScratch,
+) -> Option<Val> fails { EvalError } {
+    if curr[vslot.to_u64()] is .Func(ks1, vs1) {
+        let idx1_opt: Option<u64> = match cm.exprs[k1_id.to_u64()] {
+            .Local(ls) => func_lookup_idx(ks1, scratch.locals[frame_base + ls.to_u64()]),
+            .Lit(lv) => func_lookup_idx(ks1, lv),
+            .FieldAccess(ftid, ff) => {
+                if cm.exprs[ftid.to_u64()] is .Local(fls) {
+                    if scratch.locals[frame_base + fls.to_u64()] is .Func(fks, fvs) {
+                        match func_field_idx(fks, ff) {
+                            .Some(fi) => func_lookup_idx(ks1, fvs[fi]),
+                            .None => .None,
+                        }
+                    } else {
+                        .None
+                    }
+                } else {
+                    let k1 = eval_expr(cm, k1_id, curr, has_next, frame_base, at_val, mut scratch)?
+                    func_lookup_idx(ks1, k1)
+                }
+            },
+            _ => {
+                let k1 = eval_expr(cm, k1_id, curr, has_next, frame_base, at_val, mut scratch)?
+                func_lookup_idx(ks1, k1)
+            },
+        }
+        let .Some(i1) = idx1_opt else { return .None }
+        if vs1[i1] is .Func(ks2, vs2) {
+            let idx2_opt = match cm.exprs[k2_id.to_u64()] {
+                .Local(ls) => func_lookup_idx(ks2, scratch.locals[frame_base + ls.to_u64()]),
+                .Lit(lv) => func_lookup_idx(ks2, lv),
+                _ => {
+                    let k2 = eval_expr(cm, k2_id, curr, has_next, frame_base, at_val, mut scratch)?
+                    func_lookup_idx(ks2, k2)
+                },
+            }
+            let .Some(i2) = idx2_opt else { return .None }
+            if vs2[i2] is .Func(ks3, vs3) {
+                if func_field_idx(ks3, fname) is .Some(i3) {
+                    return .Some(clone_val(vs3[i3]))
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Zero-clone pre-filter for `elem` against leading `Local(local_slot).field = Lit/Local/Var` guards.
+/// Returns `false` if `elem` DEFINITELY fails a guard (skipping `clone_val(elem)`!), `true` otherwise.
+priv fn prefilter_single_guard(
+    cm: CompiledModule,
+    guard_id: u32,
+    local_slot: u32,
+    elem: Val,
+    curr: [Val],
+    frame_base: u64,
+    scratch: EvalScratch,
+) -> Option<bool> {
+    if cm.exprs[guard_id.to_u64()] is .Bin(.Eq, lhs_id, rhs_id) {
+        if cm.exprs[lhs_id.to_u64()] is .FieldAccess(ftid, fname) {
+            if cm.exprs[ftid.to_u64()] is .Local(ls) {
+                if ls == local_slot {
+                    if elem is .Func(ks, vs) {
+                        let .Some(fi) = func_field_idx(ks, fname) else {
+                            return .None
+                        }
+                        return match cm.exprs[rhs_id.to_u64()] {
+                            .Lit(rv) => .Some(eq_val(vs[fi], rv)),
+                            .Local(rls) => {
+                                if rls == local_slot { .None } else { .Some(eq_val(vs[fi], scratch.locals[frame_base + rls.to_u64()])) }
+                            },
+                            .Var(rvs) => .Some(eq_val(vs[fi], curr[rvs.to_u64()])),
+                            _ => .None,
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if cm.exprs[guard_id.to_u64()] is .Bin(.In, lhs_id, rhs_id) {
+        if cm.exprs[lhs_id.to_u64()] is .FieldAccess(ftid, fname) {
+            if cm.exprs[ftid.to_u64()] is .Local(ls) {
+                if ls == local_slot {
+                    if elem is .Func(ks, vs) {
+                        let .Some(fi) = func_field_idx(ks, fname) else {
+                            return .None
+                        }
+                        return match cm.exprs[rhs_id.to_u64()] {
+                            .Lit(rv) => {
+                                if rv is .Set(_) || rv is .Interval(_, _) {
+                                    .Some(val_set_contains(rv, vs[fi]))
+                                } else {
+                                    .None
+                                }
+                            },
+                            .Local(rls) => {
+                                if rls == local_slot {
+                                    .None
+                                } else {
+                                    let rsv = scratch.locals[frame_base + rls.to_u64()]
+                                    if rsv is .Set(_) || rsv is .Interval(_, _) {
+                                        .Some(val_set_contains(rsv, vs[fi]))
+                                    } else {
+                                        .None
+                                    }
+                                }
+                            },
+                            .Var(rvs) => {
+                                let rsv = curr[rvs.to_u64()]
+                                if rsv is .Set(_) || rsv is .Interval(_, _) {
+                                    .Some(val_set_contains(rsv, vs[fi]))
+                                } else {
+                                    .None
+                                }
+                            },
+                            _ => .None,
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Evaluates all leading field-equality guards of `body_id` directly on borrowed `elem` without cloning.
+/// Returns `(definite_result)`: `.Some(false)` = rejected without cloning, `.Some(true)` = ALL conjuncts matched without cloning, `.None` = need full body eval!
+priv fn prefilter_local_elem(
+    cm: CompiledModule,
+    body_id: u32,
+    local_slot: u32,
+    elem: Val,
+    curr: [Val],
+    frame_base: u64,
+    scratch: EvalScratch,
+) -> Option<bool> {
+    match cm.exprs[body_id.to_u64()] {
+        .AndList(items) => {
+            let all_checked = for item_id in items {
+                match prefilter_single_guard(cm, item_id, local_slot, elem, curr, frame_base, scratch) {
+                    .Some(false) => return .Some(false),
+                    .Some(true) => {},
+                    .None => break false,
+                }
+            } else {
+                true
+            }
+            if all_checked { .Some(true) } else { .None }
+        },
+        _ => prefilter_single_guard(cm, body_id, local_slot, elem, curr, frame_base, scratch),
+    }
+}
+
 priv fn eval_i64(
     cm: CompiledModule,
     expr_id: u32,
@@ -1982,6 +2772,33 @@ priv fn eval_i64(
                     fail EvalError.new("Len expects a sequence")
                 },
             }
+        },
+        .FieldAccess(tid, fname) => {
+            match cm.exprs[tid.to_u64()] {
+                .Local(lslot) => {
+                    if scratch.locals[frame_base + lslot.to_u64()] is .Func(ks, vs) {
+                        let .Some(fidx) = func_field_idx(ks, fname) else {
+                            fail EvalError.new("record field not found: .$fname")
+                        }
+                        return expect_int(vs[fidx], "integer expression")?
+                    }
+                },
+                .FuncApply(outer_tid, outer_args) => {
+                    if outer_args.len() == 1 {
+                        if cm.exprs[outer_tid.to_u64()] is .FuncApply(inner_tid, inner_args) {
+                            if inner_args.len() == 1 {
+                                if cm.exprs[inner_tid.to_u64()] is .Var(vslot) {
+                                    if eval_nested_func2_field(cm, vslot, inner_args[0], outer_args[0], fname, curr, has_next, frame_base, at_val, mut scratch)? is .Some(v) {
+                                        return expect_int(v, "integer expression")?
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                _ => {},
+            }
+            expect_int(eval_expr(cm, expr_id, curr, has_next, frame_base, at_val, mut scratch)?, "integer expression")?
         },
         .FuncApply(tid, args) => {
             if args.len() == 1 {
@@ -2073,7 +2890,78 @@ priv fn eval_bool(
                 eval_bool(cm, else_id, curr, has_next, frame_base, at_val, mut scratch)?
             }
         },
+        .Case(arms, other) => {
+            for arm in arms {
+                if eval_bool(cm, arm.cond, curr, has_next, frame_base, at_val, mut scratch)? {
+                    return eval_bool(cm, arm.val, curr, has_next, frame_base, at_val, mut scratch)?
+                }
+            }
+            match other {
+                .Some(oid) => eval_bool(cm, oid, curr, has_next, frame_base, at_val, mut scratch)?,
+                .None => fail EvalError.new("CASE had no matching arm and no OTHER clause"),
+            }
+        },
+        .LetBind(slot, rhs_id, body_id) => {
+            let rv = eval_expr(cm, rhs_id, curr, has_next, frame_base, at_val, mut scratch)?
+            let abs_slot = frame_base + slot.to_u64()
+            scratch.ensure_frame(abs_slot + 1)
+            scratch.locals[abs_slot] = move rv
+            eval_bool(cm, body_id, curr, has_next, frame_base, at_val, mut scratch)?
+        },
+        .CallOp(op_id, args) => {
+            let op = cm.ops[op_id.to_u64()]
+            let argc = args.len()
+            if argc != op.param_count.to_u64() {
+                fail EvalError.new("arity mismatch calling ${op.name}")
+            }
+            let saved_len = scratch.locals.len()
+            let new_base = saved_len
+            if argc == 0 {
+                // Zero-arg fast path
+            } else if argc == 1 {
+                let v0 = eval_expr(cm, args[0], curr, has_next, frame_base, at_val, mut scratch)?
+                scratch.locals.push(move v0)
+            } else if argc == 2 {
+                let v0 = eval_expr(cm, args[0], curr, has_next, frame_base, at_val, mut scratch)?
+                let v1 = eval_expr(cm, args[1], curr, has_next, frame_base, at_val, mut scratch)?
+                scratch.locals.push(move v0)
+                scratch.locals.push(move v1)
+            } else {
+                let evaled: Vec<Val> = Vec.with_capacity(argc)
+                for a in args {
+                    evaled.push(eval_expr(cm, a, curr, has_next, frame_base, at_val, mut scratch)?)
+                }
+                for v in move evaled {
+                    scratch.locals.push(move v)
+                }
+            }
+            scratch.ensure_frame(new_base + op.frame_size.to_u64())
+            let res = try eval_bool(cm, op.body, curr, has_next, new_base, Option.None, mut scratch)
+            scratch.locals.truncate(saved_len)
+            res?
+        },
         _ => expect_bool(eval_expr(cm, expr_id, curr, has_next, frame_base, at_val, mut scratch)?, "boolean expression")?,
+    }
+}
+
+priv fn bind_tuple_slots(
+    elem: Val,
+    slots: Vec<u32>,
+    frame_base: u64,
+    mut scratch: EvalScratch,
+) fails { EvalError } {
+    match elem {
+        .Seq(items) => {
+            if items.len() != slots.len() {
+                fail EvalError.new("tuple pattern arity mismatch: expected ${slots.len()}, got ${items.len()}")
+            }
+            for i in 0..slots.len() {
+                let abs_s = frame_base + slots[i].to_u64()
+                scratch.ensure_frame(abs_s + 1)
+                scratch.locals[abs_s] = clone_val(items[i])
+            }
+        },
+        _ => fail EvalError.new("tuple pattern expected a tuple element"),
     }
 }
 
@@ -2094,6 +2982,31 @@ priv fn eval_quant_bool(
         return eval_bool(cm, body_id, curr, has_next, frame_base, at_val, mut scratch)?
     }
     let bound = bounds[b_idx]
+    if bound.is_tuple {
+        let next_b = b_idx + 1
+        let at_leaf = next_b >= bounds.len()
+        let dv = match cm.exprs[bound.domain.to_u64()] {
+            .Lit(v) => clone_val(v),
+            .Var(vslot) => clone_val(curr[vslot.to_u64()]),
+            _ => eval_expr(cm, bound.domain, curr, has_next, frame_base, at_val, mut scratch)?,
+        }
+        match dv {
+            .Set(elems) => {
+                for e in elems {
+                    bind_tuple_slots(e, bound.slots, frame_base, mut scratch)?
+                    let r = if at_leaf {
+                        eval_bool(cm, body_id, curr, has_next, frame_base, at_val, mut scratch)?
+                    } else {
+                        eval_quant_bool(cm, bounds, next_b, 0, body_id, is_forall, curr, has_next, frame_base, at_val, mut scratch)?
+                    }
+                    if is_forall && !r { return false }
+                    if !is_forall && r { return true }
+                }
+                return is_forall
+            },
+            _ => fail EvalError.new("tuple quantifier domain is not a finite set of tuples"),
+        }
+    }
     let slot = bound.slots[n_idx]
     let abs_slot = frame_base + slot.to_u64()
     scratch.ensure_frame(abs_slot + 1)
@@ -2153,9 +3066,16 @@ priv fn eval_quant_bool_over_val(
         },
         .Set(elems) => {
             if at_leaf {
+                let rel_slot = (abs_slot - frame_base).to_u32()
                 for e in elems {
-                    scratch.locals[abs_slot] = clone_val(e)
-                    let r = eval_bool(cm, body_id, curr, has_next, frame_base, at_val, mut scratch)?
+                    let pre = prefilter_local_elem(cm, body_id, rel_slot, e, curr, frame_base, scratch)
+                    let r = match pre {
+                        .Some(b) => b,
+                        .None => {
+                            scratch.locals[abs_slot] = clone_val(e)
+                            eval_bool(cm, body_id, curr, has_next, frame_base, at_val, mut scratch)?
+                        },
+                    }
                     if is_forall && !r { return false }
                     if !is_forall && r { return true }
                 }
@@ -2191,6 +3111,19 @@ priv fn eval_set_map_rec(
         return
     }
     let bound = bounds[b_idx]
+    if bound.is_tuple {
+        let dv = eval_expr(cm, bound.domain, curr, has_next, frame_base, at_val, mut scratch)?
+        match dv {
+            .Set(elems) => {
+                for e in elems {
+                    bind_tuple_slots(e, bound.slots, frame_base, mut scratch)?
+                    eval_set_map_rec(cm, bounds, b_idx + 1, 0, body_id, curr, has_next, frame_base, at_val, mut scratch, mut out)?
+                }
+            },
+            _ => fail EvalError.new("tuple set map domain is not a finite set of tuples"),
+        }
+        return
+    }
     let abs_slot = frame_base + bound.slots[n_idx].to_u64()
     scratch.ensure_frame(abs_slot + 1)
     let next_b = if n_idx + 1 < bound.slots.len() { b_idx } else { b_idx + 1 }
@@ -2235,6 +3168,21 @@ priv fn eval_func_lit_multi(
         return
     }
     let bound = bounds[b_idx]
+    if bound.is_tuple {
+        let dv = eval_expr(cm, bound.domain, curr, has_next, frame_base, at_val, mut scratch)?
+        match dv {
+            .Set(elems) => {
+                for e in elems {
+                    bind_tuple_slots(e, bound.slots, frame_base, mut scratch)?
+                    tuple_acc.push(clone_val(e))
+                    eval_func_lit_multi(cm, bounds, b_idx + 1, 0, body_id, curr, has_next, frame_base, at_val, mut scratch, mut tuple_acc, mut keys, mut vals)?
+                    let _ = tuple_acc.try_pop()
+                }
+            },
+            _ => fail EvalError.new("tuple function domain is not a finite set of tuples"),
+        }
+        return
+    }
     let abs_slot = frame_base + bound.slots[n_idx].to_u64()
     scratch.ensure_frame(abs_slot + 1)
     let next_b = if n_idx + 1 < bound.slots.len() { b_idx } else { b_idx + 1 }
@@ -2535,6 +3483,135 @@ priv fn eval_builtin_call(
     }
 }
 
+priv fn bind_rec_func_arg(
+    rf: CRecFunc,
+    move arg_val: Val,
+    new_base: u64,
+    mut scratch: EvalScratch,
+) fails { EvalError } {
+    if rf.bounds.len() == 1 {
+        let b0 = rf.bounds[0]
+        if b0.is_tuple {
+            bind_tuple_slots(arg_val, b0.slots, new_base, mut scratch)?
+            return
+        }
+        if b0.slots.len() == 1 {
+            scratch.locals[new_base + b0.slots[0].to_u64()] = move arg_val
+            return
+        }
+    }
+    // Multi-parameter recursive function: arg_val is a tuple matching all bound slots
+    let all_slots: Vec<u32> = []
+    for b in rf.bounds {
+        for s in b.slots {
+            all_slots.push(s)
+        }
+    }
+    bind_tuple_slots(arg_val, all_slots, new_base, mut scratch)?
+}
+
+priv fn eval_rec_func_call(
+    cm: CompiledModule,
+    rec_id: u32,
+    args: Vec<u32>,
+    curr: [Val],
+    has_next: bool,
+    frame_base: u64,
+    at_val: Option<Val>,
+    mut scratch: EvalScratch,
+) -> Val fails { EvalError } {
+    let rf = cm.rec_funcs[rec_id.to_u64()]
+    let arg_val = if args.len() == 1 {
+        eval_expr(cm, args[0], curr, has_next, frame_base, at_val, mut scratch)?
+    } else {
+        let tup: Vec<Val> = Vec.with_capacity(args.len())
+        for a in args {
+            tup.push(eval_expr(cm, a, curr, has_next, frame_base, at_val, mut scratch)?)
+        }
+        Val.Seq(move tup)
+    }
+    let saved_len = scratch.locals.len()
+    let new_base = saved_len
+    let cap = rf.capture_count.to_u64()
+    for k in 0..cap {
+        scratch.locals.push(clone_val(scratch.locals[frame_base + k]))
+    }
+    scratch.ensure_frame(new_base + rf.frame_size.to_u64())
+    let bind_res = try bind_rec_func_arg(rf, move arg_val, new_base, mut scratch)
+    if bind_res is .Err(e) {
+        scratch.locals.truncate(saved_len)
+        fail e.clone()
+    }
+    let res = try eval_expr(cm, rf.body, curr, has_next, new_base, Option.None, mut scratch)
+    scratch.locals.truncate(saved_len)
+    res?
+}
+
+priv fn eval_rec_func_materialize(
+    cm: CompiledModule,
+    rec_id: u32,
+    curr: [Val],
+    has_next: bool,
+    frame_base: u64,
+    at_val: Option<Val>,
+    mut scratch: EvalScratch,
+) -> Val fails { EvalError } {
+    let rf = cm.rec_funcs[rec_id.to_u64()]
+    let saved_len = scratch.locals.len()
+    let new_base = saved_len
+    let cap = rf.capture_count.to_u64()
+    for k in 0..cap {
+        scratch.locals.push(clone_val(scratch.locals[frame_base + k]))
+    }
+    scratch.ensure_frame(new_base + rf.frame_size.to_u64())
+    let res = try eval_rec_func_mat_inner(cm, rf, curr, has_next, new_base, at_val, mut scratch)
+    scratch.locals.truncate(saved_len)
+    res?
+}
+
+priv fn eval_rec_func_mat_inner(
+    cm: CompiledModule,
+    rf: CRecFunc,
+    curr: [Val],
+    has_next: bool,
+    new_base: u64,
+    at_val: Option<Val>,
+    mut scratch: EvalScratch,
+) -> Val fails { EvalError } {
+    if rf.bounds.len() == 1 && rf.bounds[0].is_tuple {
+        let b0 = rf.bounds[0]
+        let dv = eval_expr(cm, b0.domain, curr, has_next, new_base, at_val, mut scratch)?
+        let elems = val_set_elems(dv)
+        let ks: Vec<Val> = Vec.with_capacity(elems.len())
+        let vs: Vec<Val> = Vec.with_capacity(elems.len())
+        for e in elems {
+            bind_tuple_slots(e, b0.slots, new_base, mut scratch)?
+            ks.push(clone_val(e))
+            vs.push(eval_expr(cm, rf.body, curr, has_next, new_base, Option.None, mut scratch)?)
+        }
+        return .Func(move ks, move vs)
+    }
+    if rf.bounds.len() == 1 && rf.bounds[0].slots.len() == 1 {
+        let b0 = rf.bounds[0]
+        let abs_slot = new_base + b0.slots[0].to_u64()
+        let dv = eval_expr(cm, b0.domain, curr, has_next, new_base, at_val, mut scratch)?
+        let elems = val_set_elems(dv)
+        let ks: Vec<Val> = Vec.with_capacity(elems.len())
+        let vs: Vec<Val> = Vec.with_capacity(elems.len())
+        for e in elems {
+            scratch.locals[abs_slot] = clone_val(e)
+            ks.push(clone_val(e))
+            vs.push(eval_expr(cm, rf.body, curr, has_next, new_base, Option.None, mut scratch)?)
+        }
+        return .Func(move ks, move vs)
+    }
+    let tup: Vec<Val> = []
+    let ks: Vec<Val> = []
+    let vs: Vec<Val> = []
+    eval_func_lit_multi(cm, rf.bounds, 0, 0, rf.body, curr, has_next, new_base, Option.None, mut scratch, mut tup, mut ks, mut vs)?
+    val_func_from_pairs(move ks, move vs)
+}
+
 @inline(never)
 priv fn eval_expr_cold(
     cm: CompiledModule,
@@ -2614,9 +3691,7 @@ priv fn eval_expr_cold(
                     let sub_out: Vec<NewState> = []
                     let empty_seen = StateTable.with_capacity(16)
                     let empty_atomic: Vec<std.sync.Atomic<u64>> = []
-                    for i in 0..curr.len() {
-                        sub_scratch.curr_var_fps[i] = fp_val_raw(curr[i])
-                    }
+                    cache_curr_var_fps(curr, mut sub_scratch)
                     step_action(cm, inner_id, curr, frame_base, 0u8, empty_seen, empty_atomic.view_of(), 0u64, mut sub_scratch, mut sub_out)?
                     .Bool(!sub_out.is_empty())
                 },
@@ -2688,10 +3763,30 @@ priv fn eval_expr_cold(
             val_set_from_vec(move elems)
         },
         .SetFilter(slot, dom_id, pred_id) => {
-            let dv = eval_expr(cm, dom_id, curr, has_next, frame_base, at_val, mut scratch)?
             let abs_slot = frame_base + slot.to_u64()
             scratch.ensure_frame(abs_slot + 1)
             let out: Vec<Val> = []
+            // Zero-clone borrow fast path for `{x \in Var(vslot) : ...}` (e.g. PaxosCommit `mset`)!
+            if cm.exprs[dom_id.to_u64()] is .Var(vslot) {
+                if curr[vslot.to_u64()] is .Set(elems) {
+                    for e in elems {
+                        match prefilter_local_elem(cm, pred_id, slot, e, curr, frame_base, scratch) {
+                            .Some(false) => continue,
+                            .Some(true) => {
+                                out.push(clone_val(e))
+                                continue
+                            },
+                            .None => {},
+                        }
+                        scratch.locals[abs_slot] = clone_val(e)
+                        if eval_bool(cm, pred_id, curr, has_next, frame_base, at_val, mut scratch)? {
+                            out.push(clone_val(e))
+                        }
+                    }
+                    return .Set(move out)
+                }
+            }
+            let dv = eval_expr(cm, dom_id, curr, has_next, frame_base, at_val, mut scratch)?
             match dv {
                 .Interval(lo, hi) => {
                     let n = interval_len(lo, hi)
@@ -2706,6 +3801,14 @@ priv fn eval_expr_cold(
                 },
                 .Set(elems) => {
                     for e in elems {
+                        match prefilter_local_elem(cm, pred_id, slot, e, curr, frame_base, scratch) {
+                            .Some(false) => continue,
+                            .Some(true) => {
+                                out.push(clone_val(e))
+                                continue
+                            },
+                            .None => {},
+                        }
                         scratch.locals[abs_slot] = clone_val(e)
                         if eval_bool(cm, pred_id, curr, has_next, frame_base, at_val, mut scratch)? {
                             out.push(clone_val(e))
@@ -2751,6 +3854,27 @@ priv fn eval_expr_cold(
             val_set_from_vec(move out)
         },
         .FuncLit(bounds, body_id) => {
+            if bounds.len() == 1 && bounds[0].is_tuple {
+                let bound = bounds[0]
+                let dv = match cm.exprs[bound.domain.to_u64()] {
+                    .Lit(v) => clone_val(v),
+                    .Var(s) => clone_val(curr[s.to_u64()]),
+                    _ => eval_expr(cm, bound.domain, curr, has_next, frame_base, at_val, mut scratch)?,
+                }
+                match dv {
+                    .Set(elems) => {
+                        let ks: Vec<Val> = Vec.with_capacity(elems.len())
+                        let vs: Vec<Val> = Vec.with_capacity(elems.len())
+                        for e in elems {
+                            bind_tuple_slots(e, bound.slots, frame_base, mut scratch)?
+                            ks.push(clone_val(e))
+                            vs.push(eval_expr(cm, body_id, curr, has_next, frame_base, at_val, mut scratch)?)
+                        }
+                        return .Func(move ks, move vs)
+                    },
+                    _ => fail EvalError.new("tuple function domain is not a finite set of tuples"),
+                }
+            }
             if bounds.len() == 1 && bounds[0].slots.len() == 1 {
                 let bound = bounds[0]
                 let abs_slot = frame_base + bound.slots[0].to_u64()
@@ -2803,20 +3927,74 @@ priv fn eval_expr_cold(
             val_set_from_vec(move out)
         },
         .FieldAccess(target_id, field) => {
-            let key = Val.Str(field.clone())
-            let got = match cm.exprs[target_id.to_u64()] {
-                .Var(slot) => val_func_get(curr[slot.to_u64()], key),
-                .Local(slot) => val_func_get(scratch.locals[frame_base + slot.to_u64()], key),
-                .Lit(v) => val_func_get(v, key),
+            let got: Option<Val> = match cm.exprs[target_id.to_u64()] {
+                .Var(slot) => {
+                    match curr[slot.to_u64()] {
+                        .Func(ks, vs) => {
+                            match func_field_idx(ks, field) {
+                                .Some(idx) => .Some(clone_val(vs[idx])),
+                                .None => .None,
+                            }
+                        },
+                        _ => .None,
+                    }
+                },
+                .Local(slot) => {
+                    match scratch.locals[frame_base + slot.to_u64()] {
+                        .Func(ks, vs) => {
+                            match func_field_idx(ks, field) {
+                                .Some(idx) => .Some(clone_val(vs[idx])),
+                                .None => .None,
+                            }
+                        },
+                        _ => .None,
+                    }
+                },
+                .Lit(v) => {
+                    match v {
+                        .Func(ks, vs) => {
+                            match func_field_idx(ks, field) {
+                                .Some(idx) => .Some(clone_val(vs[idx])),
+                                .None => .None,
+                            }
+                        },
+                        _ => .None,
+                    }
+                },
                 _ => {
                     let rv = eval_expr(cm, target_id, curr, has_next, frame_base, at_val, mut scratch)?
-                    val_func_get(rv, key)
+                    match rv {
+                        .Func(ks, vs) => {
+                            match func_field_idx(ks, field) {
+                                .Some(idx) => .Some(clone_val(vs[idx])),
+                                .None => .None,
+                            }
+                        },
+                        _ => .None,
+                    }
                 },
             }
             let .Some(res) = got else {
                 fail EvalError.new("record field not found: .$field")
             }
             res
+        },
+        .Case(arms, other) => {
+            for arm in arms {
+                if eval_bool(cm, arm.cond, curr, has_next, frame_base, at_val, mut scratch)? {
+                    return eval_expr(cm, arm.val, curr, has_next, frame_base, at_val, mut scratch)?
+                }
+            }
+            match other {
+                .Some(oid) => eval_expr(cm, oid, curr, has_next, frame_base, at_val, mut scratch)?,
+                .None => fail EvalError.new("CASE had no matching arm and no OTHER clause"),
+            }
+        },
+        .CallRecFunc(rec_id, args) => {
+            eval_rec_func_call(cm, rec_id, args, curr, has_next, frame_base, at_val, mut scratch)?
+        },
+        .RecFuncVal(rec_id) => {
+            eval_rec_func_materialize(cm, rec_id, curr, has_next, frame_base, at_val, mut scratch)?
         },
         .Except(base_id, updates) => {
             if updates.len() == 1 && updates[0].path.len() == 1 {
@@ -2930,6 +4108,82 @@ pub fn eval_expr(
             }
             clone_val(v)
         },
+        .FieldAccess(target_id, field) => {
+            let got: Option<Val> = match cm.exprs[target_id.to_u64()] {
+                .Local(slot) => {
+                    match scratch.locals[frame_base + slot.to_u64()] {
+                        .Func(ks, vs) => {
+                            match func_field_idx(ks, field) {
+                                .Some(idx) => .Some(clone_val(vs[idx])),
+                                .None => .None,
+                            }
+                        },
+                        _ => .None,
+                    }
+                },
+                .Var(slot) => {
+                    match curr[slot.to_u64()] {
+                        .Func(ks, vs) => {
+                            match func_field_idx(ks, field) {
+                                .Some(idx) => .Some(clone_val(vs[idx])),
+                                .None => .None,
+                            }
+                        },
+                        _ => .None,
+                    }
+                },
+                .FuncApply(outer_tid, outer_args) => {
+                    let nested: Option<Val> = if outer_args.len() == 1 {
+                        if cm.exprs[outer_tid.to_u64()] is .FuncApply(inner_tid, inner_args) {
+                            if inner_args.len() == 1 {
+                                if cm.exprs[inner_tid.to_u64()] is .Var(vslot) {
+                                    eval_nested_func2_field(cm, vslot, inner_args[0], outer_args[0], field, curr, has_next, frame_base, at_val, mut scratch)?
+                                } else {
+                                    .None
+                                }
+                            } else {
+                                .None
+                            }
+                        } else {
+                            .None
+                        }
+                    } else {
+                        .None
+                    }
+                    match nested {
+                        .Some(v) => .Some(move v),
+                        .None => {
+                            let rv = eval_expr(cm, target_id, curr, has_next, frame_base, at_val, mut scratch)?
+                            match rv {
+                                .Func(ks, vs) => {
+                                    match func_field_idx(ks, field) {
+                                        .Some(idx) => .Some(clone_val(vs[idx])),
+                                        .None => .None,
+                                    }
+                                },
+                                _ => .None,
+                            }
+                        },
+                    }
+                },
+                _ => {
+                    let rv = eval_expr(cm, target_id, curr, has_next, frame_base, at_val, mut scratch)?
+                    match rv {
+                        .Func(ks, vs) => {
+                            match func_field_idx(ks, field) {
+                                .Some(idx) => .Some(clone_val(vs[idx])),
+                                .None => .None,
+                            }
+                        },
+                        _ => .None,
+                    }
+                },
+            }
+            let .Some(res) = got else {
+                fail EvalError.new("record field not found: .$field")
+            }
+            res
+        },
         .FuncApply(target_id, args) => {
             if args.len() == 1 {
                 let a0 = args[0]
@@ -2945,6 +4199,44 @@ pub fn eval_expr(
                     }
                     let .Some(res) = got else {
                         fail EvalError.new("function application key out of domain")
+                    }
+                    return res
+                }
+                // Zero-alloc fast path for `v'[k]` (e.g. MCBakery `~flag[nxt'[self]]`)!
+                if cm.exprs[target_id.to_u64()] is .PrimedVar(slot) {
+                    if !has_next {
+                        fail EvalError.new("primed variable evaluated outside action context")
+                    }
+                    let key = eval_expr(cm, a0, curr, has_next, frame_base, at_val, mut scratch)?
+                    let idx = slot.to_u64()
+                    let got: Option<Val> = match scratch.next_vals[idx] {
+                        .Unchanged => val_func_get(curr[idx], key),
+                        .Assigned(v) => val_func_get(v, key),
+                        .FuncExcept(kidx, new_val) => {
+                            match curr[idx] {
+                                .Func(ks, vs) => {
+                                    match func_lookup_idx(ks, key) {
+                                        .Some(ki) => {
+                                            if ki == kidx.to_u64() {
+                                                .Some(clone_val(new_val))
+                                            } else {
+                                                .Some(clone_val(vs[ki]))
+                                            }
+                                        },
+                                        .None => .None,
+                                    }
+                                },
+                                _ => .None,
+                            }
+                        },
+                        _ => {
+                            let fv = materialize_next_slot(cm, curr, slot, scratch)?
+                            val_func_get(fv, key)
+                        },
+                    }
+                    let .Some(res) = got else {
+                        let kstr = format_val(key, cm.interner)
+                        fail EvalError.new("function application key out of domain: $kstr")
                     }
                     return res
                 }
@@ -3024,6 +4316,11 @@ pub fn eval_expr(
                     let rv = eval_expr(cm, rhs_id, curr, has_next, frame_base, at_val, mut scratch)?
                     val_seq_concat(lv, rv)
                 },
+                .Cross => {
+                    let lv = eval_expr(cm, lhs_id, curr, has_next, frame_base, at_val, mut scratch)?
+                    let rv = eval_expr(cm, rhs_id, curr, has_next, frame_base, at_val, mut scratch)?
+                    val_set_cross(lv, rv)?
+                },
             }
         },
         .If(cond_id, then_id, else_id) => {
@@ -3038,6 +4335,27 @@ pub fn eval_expr(
             let argc = args.len()
             if argc != op.param_count.to_u64() {
                 fail EvalError.new("arity mismatch calling ${op.name}")
+            }
+            if has_next && argc == 0 && op.cache_slot >= 0 {
+                let cidx = op.cache_slot.to_u64()
+                let need = cidx + 1
+                if scratch.op_cache.len() < need {
+                    scratch.op_cache.reserve(need - scratch.op_cache.len())
+                    while scratch.op_cache.len() < need {
+                        scratch.op_cache.push(.None)
+                    }
+                }
+                if scratch.op_cache[cidx] is .Some(cached) {
+                    return clone_val(cached)
+                }
+                let saved_len = scratch.locals.len()
+                let new_base = saved_len
+                scratch.ensure_frame(new_base + op.frame_size.to_u64())
+                let res = try eval_expr(cm, op.body, curr, has_next, new_base, Option.None, mut scratch)
+                scratch.locals.truncate(saved_len)
+                let v = res?
+                scratch.op_cache[cidx] = .Some(clone_val(v))
+                return v
             }
             let saved_len = scratch.locals.len()
             let new_base = saved_len
@@ -3067,6 +4385,9 @@ pub fn eval_expr(
         },
         .CallBuiltin(bop, args) => {
             eval_builtin_call(cm, bop, args, curr, has_next, frame_base, at_val, mut scratch)?
+        },
+        .CallRecFunc(rec_id, args) => {
+            eval_rec_func_call(cm, rec_id, args, curr, has_next, frame_base, at_val, mut scratch)?
         },
         _ => eval_expr_cold(cm, expr_id, curr, has_next, frame_base, at_val, mut scratch)?,
     }
@@ -3199,12 +4520,14 @@ priv fn assign_init_slot(
     slot: u32,
     move val: Val,
     mut scratch: EvalScratch,
+    mut init_curr: Vec<Val>,
 ) -> bool {
     let idx = slot.to_u64()
     match scratch.next_vals[idx] {
-        .Assigned(existing) => eq_val(existing, val),
+        .Unchanged => eq_val(init_curr[idx], val),
         .Unset => {
-            scratch.next_vals[idx] = .Assigned(move val)
+            init_curr[idx] = move val
+            scratch.next_vals[idx] = .Unchanged
             scratch.trail.push(slot)
             true
         },
@@ -3227,6 +4550,14 @@ priv fn try_assign_primed_lazy(
         return .None
     }
     match cm.exprs[rhs_id.to_u64()] {
+        .Var(bslot) => {
+            if bslot == slot {
+                scratch.next_vals[idx] = .Unchanged
+                scratch.trail.push(slot)
+                return .Some(true)
+            }
+            .None
+        },
         .Except(base_id, updates) => {
             if updates.len() == 1 && updates[0].path.len() == 1 {
                 if cm.exprs[base_id.to_u64()] is .Var(bslot) {
@@ -3300,16 +4631,41 @@ priv fn try_assign_primed_lazy(
                                         return .Some(true)
                                     }
                                 }
-                                // Case 1b: general `var \cup {e0}`
-                                let elem = eval_expr(cm, e0, curr, true, frame_base, Option.None, mut scratch)?
-                                let (found, pos) = set_search_pos(elems, elem)
-                                if found {
-                                    scratch.next_vals[idx] = .Unchanged
-                                } else {
-                                    scratch.next_vals[idx] = .SetInsert(pos.to_u32(), move elem)
+                                // Case 1b: general `var \cup {e0}` (zero-clone check when `e0` is `Local` or `Lit`)
+                                match cm.exprs[e0.to_u64()] {
+                                    .Local(lslot) => {
+                                        let lv = scratch.locals[frame_base + lslot.to_u64()]
+                                        let (found, pos) = set_search_pos(elems, lv)
+                                        if found {
+                                            scratch.next_vals[idx] = .Unchanged
+                                        } else {
+                                            scratch.next_vals[idx] = .SetInsert(pos.to_u32(), clone_val(lv))
+                                        }
+                                        scratch.trail.push(slot)
+                                        return .Some(true)
+                                    },
+                                    .Lit(lv) => {
+                                        let (found, pos) = set_search_pos(elems, lv)
+                                        if found {
+                                            scratch.next_vals[idx] = .Unchanged
+                                        } else {
+                                            scratch.next_vals[idx] = .SetInsert(pos.to_u32(), clone_val(lv))
+                                        }
+                                        scratch.trail.push(slot)
+                                        return .Some(true)
+                                    },
+                                    _ => {
+                                        let elem = eval_expr(cm, e0, curr, true, frame_base, Option.None, mut scratch)?
+                                        let (found, pos) = set_search_pos(elems, elem)
+                                        if found {
+                                            scratch.next_vals[idx] = .Unchanged
+                                        } else {
+                                            scratch.next_vals[idx] = .SetInsert(pos.to_u32(), move elem)
+                                        }
+                                        scratch.trail.push(slot)
+                                        return .Some(true)
+                                    },
                                 }
-                                scratch.trail.push(slot)
-                                return .Some(true)
                             }
                         }
                         // Case 2: constant-folded `var \cup Lit(Set([elem]))` (e.g. `{[kind |-> "commit"]}`)
@@ -3334,11 +4690,39 @@ priv fn try_assign_primed_lazy(
     }
 }
 
-/// Computes the exact same non-zero 64-bit fingerprint as `fp_state`, directly over
-/// `(curr, curr_var_fps, next_vals)` with ZERO allocations for `Unchanged`, `FuncExcept`,
-/// `SetInsert`, and `SetInsertRec2`!
 @overflow(wrap)
-priv fn fp_next_slots(curr: [Val], curr_var_fps: Vec<u64>, next_vals: Vec<NextSlot>) -> u64 {
+priv fn cache_curr_var_fps(curr: [Val], mut scratch: EvalScratch) {
+    for i in 0..curr.len() {
+        match curr[i] {
+            .Set(elems) => {
+                let m = elems.len()
+                let efps: Vec<u64> = Vec.with_capacity(m)
+                let sh = mix64(TAG_SET ^ m)
+                for j in 0..m {
+                    let eh = fp_val_raw(elems[j])
+                    efps.push(eh)
+                    sh = combine_hash(sh, eh)
+                }
+                scratch.curr_set_elem_fps[i] = move efps
+                scratch.curr_var_fps[i] = sh
+            },
+            _ => {
+                scratch.curr_var_fps[i] = fp_val_raw(curr[i])
+            },
+        }
+    }
+}
+
+/// Computes the exact same non-zero 64-bit fingerprint as `fp_state`, directly over
+/// `(curr, curr_var_fps, curr_set_elem_fps, next_vals)` with ZERO allocations for `Unchanged`,
+/// `FuncExcept`, `SetInsert`, and `SetInsertRec2`!
+@overflow(wrap)
+priv fn fp_next_slots(
+    curr: [Val],
+    curr_var_fps: Vec<u64>,
+    curr_set_elem_fps: Vec<Vec<u64>>,
+    next_vals: Vec<NextSlot>,
+) -> u64 {
     let n = curr_var_fps.len()
     let h = mix64(TAG_STATE ^ n)
     for i in 0..n {
@@ -3369,13 +4753,14 @@ priv fn fp_next_slots(curr: [Val], curr_var_fps: Vec<u64>, next_vals: Vec<NextSl
                     .Set(elems) => {
                         let m = elems.len()
                         let p = pos.to_u64()
+                        let efps = curr_set_elem_fps[i]
                         let sh = mix64(TAG_SET ^ (m + 1))
                         for j in 0..p {
-                            sh = combine_hash(sh, fp_val_raw(elems[j]))
+                            sh = combine_hash(sh, efps[j])
                         }
                         sh = combine_hash(sh, fp_val_raw(elem))
                         for j in p..m {
-                            sh = combine_hash(sh, fp_val_raw(elems[j]))
+                            sh = combine_hash(sh, efps[j])
                         }
                         sh
                     },
@@ -3392,13 +4777,14 @@ priv fn fp_next_slots(curr: [Val], curr_var_fps: Vec<u64>, next_vals: Vec<NextSl
                         rh = combine_hash(rh, fp_val_raw(v1))
                         let m = elems.len()
                         let p = pos.to_u64()
+                        let efps = curr_set_elem_fps[i]
                         let sh = mix64(TAG_SET ^ (m + 1))
                         for j in 0..p {
-                            sh = combine_hash(sh, fp_val_raw(elems[j]))
+                            sh = combine_hash(sh, efps[j])
                         }
                         sh = combine_hash(sh, rh)
                         for j in p..m {
-                            sh = combine_hash(sh, fp_val_raw(elems[j]))
+                            sh = combine_hash(sh, efps[j])
                         }
                         sh
                     },
@@ -3456,7 +4842,7 @@ priv fn emit_action_state(
         }
     }
     scratch.raw_succs += 1
-    let fp = fp_next_slots(curr, scratch.curr_var_fps, scratch.next_vals)
+    let fp = fp_next_slots(curr, scratch.curr_var_fps, scratch.curr_set_elem_fps, scratch.next_vals)
     if filter_mode >= 1u8 && seen.contains(fp) {
         scratch.dup_hits += 1
         return
@@ -3475,20 +4861,17 @@ priv fn emit_action_state(
 priv fn emit_init_state(
     cm: CompiledModule,
     scratch: EvalScratch,
+    init_curr: Vec<Val>,
     mut out: Vec<Vec<Val>>,
 ) fails { EvalError } {
     let n = cm.num_vars
-    let st: Vec<Val> = Vec.with_capacity(n)
     for i in 0..n {
-        match scratch.next_vals[i] {
-            .Assigned(v) => st.push(clone_val(v)),
-            _ => {
-                let vname = cm.var_names[i]
-                fail EvalError.new("state variable '$vname' was not assigned by Init")
-            },
+        if scratch.next_vals[i] is .Unset {
+            let vname = cm.var_names[i]
+            fail EvalError.new("state variable '$vname' was not assigned by Init")
         }
     }
-    out.push(move st)
+    out.push(init_curr.clone())
 }
 
 priv fn continue_action(
@@ -3695,6 +5078,29 @@ priv fn step_action_exists(
         return
     }
     let bound = bounds[b_idx]
+    if bound.is_tuple {
+        let next_b = b_idx + 1
+        let at_leaf = next_b >= bounds.len()
+        let dv = match cm.exprs[bound.domain.to_u64()] {
+            .Lit(v) => clone_val(v),
+            .Var(vslot) => clone_val(curr[vslot.to_u64()]),
+            _ => eval_expr(cm, bound.domain, curr, true, frame_base, Option.None, mut scratch)?,
+        }
+        match dv {
+            .Set(elems) => {
+                for e in elems {
+                    bind_tuple_slots(e, bound.slots, frame_base, mut scratch)?
+                    if at_leaf {
+                        step_action(cm, body_id, curr, frame_base, filter_mode, seen, atomic_slots, atomic_mask, mut scratch, mut out)?
+                    } else {
+                        step_action_exists(cm, bounds, next_b, 0, body_id, curr, frame_base, filter_mode, seen, atomic_slots, atomic_mask, mut scratch, mut out)?
+                    }
+                }
+            },
+            _ => fail EvalError.new("\\E tuple domain in action is not a finite set"),
+        }
+        return
+    }
     let abs_slot = frame_base + bound.slots[n_idx].to_u64()
     scratch.ensure_frame(abs_slot + 1)
     let next_b = if n_idx + 1 < bound.slots.len() { b_idx } else { b_idx + 1 }
@@ -3785,7 +5191,11 @@ priv fn step_action_exists_over(
         },
         .Set(elems) => {
             if at_leaf {
+                let rel_slot = (abs_slot - frame_base).to_u32()
                 for e in elems {
+                    if prefilter_local_elem(cm, body_id, rel_slot, e, curr, frame_base, scratch) is .Some(false) {
+                        continue
+                    }
                     scratch.locals[abs_slot] = clone_val(e)
                     step_action(cm, body_id, curr, frame_base, filter_mode, seen, atomic_slots, atomic_mask, mut scratch, mut out)?
                 }
@@ -3947,42 +5357,99 @@ priv fn step_action(
 
 // ---- Init evaluation (assigns unprimed state variables) ----
 
-priv fn eval_expr_in_init(
-    cm: CompiledModule,
-    expr_id: u32,
-    frame_base: u64,
-    mut scratch: EvalScratch,
-) -> Val fails { EvalError } {
-    let n = cm.num_vars
-    let partial: Vec<Val> = Vec.with_capacity(n)
-    for i in 0..n {
-        if scratch.next_vals[i] is .Assigned(v) {
-            partial.push(clone_val(v))
-        } else {
-            partial.push(.Bool(false))
-        }
+priv fn expr_has_var_or_local(cm: CompiledModule, expr_id: u32, depth: u32) -> bool {
+    if depth > 16 {
+        return true
     }
-    eval_expr(cm, expr_id, partial, false, frame_base, Option.None, mut scratch)?
+    match cm.exprs[expr_id.to_u64()] {
+        .Lit(_) | .BuiltinSet(_) => false,
+        .Var(_) | .PrimedVar(_) | .Local(_) | .At => true,
+        .Unary(_, inner) | .SeqSet(inner) | .UnchangedExpr(inner) | .FieldAccess(inner, _) => {
+            expr_has_var_or_local(cm, inner, depth + 1)
+        },
+        .Bin(_, a, b) | .FuncSet(a, b) => {
+            expr_has_var_or_local(cm, a, depth + 1) || expr_has_var_or_local(cm, b, depth + 1)
+        },
+        .SetEnum(xs) | .Tuple(xs) | .AndList(xs) | .OrList(xs) | .CallBuiltin(_, xs) => {
+            for x in xs {
+                if expr_has_var_or_local(cm, x, depth + 1) { return true }
+            }
+            false
+        },
+        .CallOp(op_id, args) => {
+            for a in args {
+                if expr_has_var_or_local(cm, a, depth + 1) { return true }
+            }
+            let op = cm.ops[op_id.to_u64()]
+            op.param_count > 0 || expr_has_var_or_local(cm, op.body, depth + 1)
+        },
+        _ => true,
+    }
+}
+
+priv fn func_set_size_capped(dom_len: u64, rng_len: u64, cap: u64) -> u64 {
+    if dom_len == 0 { return 1 }
+    if rng_len == 0 { return 0 }
+    let acc: u64 = 1
+    for _ in 0..dom_len {
+        if acc > cap / rng_len {
+            return cap + 1
+        }
+        acc = acc * rng_len
+    }
+    acc
+}
+
+priv fn step_init_func_set(
+    cm: CompiledModule,
+    slot: u32,
+    dom_elems: Vec<Val>,
+    rng_elems: Vec<Val>,
+    idx: u64,
+    mut cur_vals: Vec<Val>,
+    mut scratch: EvalScratch,
+    mut init_curr: Vec<Val>,
+    mut init_cache: Map<u32, Val>,
+    mut out: Vec<Vec<Val>>,
+) fails { EvalError } {
+    if idx >= dom_elems.len() {
+        let trail_mark = scratch.trail.len()
+        init_curr[slot.to_u64()] = .Func(dom_elems.clone(), cur_vals.clone())
+        scratch.next_vals[slot.to_u64()] = .Unchanged
+        scratch.trail.push(slot)
+        let r = try continue_init(cm, mut scratch, mut init_curr, mut init_cache, mut out)
+        scratch.rollback_trail(trail_mark)
+        r?
+        return
+    }
+    for rv in rng_elems {
+        cur_vals.push(clone_val(rv))
+        let r = try step_init_func_set(cm, slot, dom_elems, rng_elems, idx + 1, mut cur_vals, mut scratch, mut init_curr, mut init_cache, mut out)
+        let _ = cur_vals.try_pop()
+        r?
+    }
 }
 
 priv fn continue_init(
     cm: CompiledModule,
     mut scratch: EvalScratch,
+    mut init_curr: Vec<Val>,
+    mut init_cache: Map<u32, Val>,
     mut out: Vec<Vec<Val>>,
 ) fails { EvalError } {
     if scratch.cont.is_empty() {
-        emit_init_state(cm, scratch, mut out)?
+        emit_init_state(cm, scratch, init_curr, mut out)?
         return
     }
     let item = scratch.cont.try_pop() ?? ContItem { kind: .Single(0), frame_base: 0 }
     match item.kind {
         .Single(eid) => {
-            let r = try step_init(cm, eid, item.frame_base.to_u64(), mut scratch, mut out)
+            let r = try step_init(cm, eid, item.frame_base.to_u64(), mut scratch, mut init_curr, mut init_cache, mut out)
             scratch.cont.push(item)
             r?
         },
         .AndTail(list_expr_id, start_idx) => {
-            let r = try step_init_and_list(cm, list_expr_id, start_idx.to_u64(), item.frame_base.to_u64(), mut scratch, mut out)
+            let r = try step_init_and_list(cm, list_expr_id, start_idx.to_u64(), item.frame_base.to_u64(), mut scratch, mut init_curr, mut init_cache, mut out)
             scratch.cont.push(item)
             r?
         },
@@ -3995,6 +5462,8 @@ priv fn step_init_and_list(
     start_idx: u64,
     frame_base: u64,
     mut scratch: EvalScratch,
+    mut init_curr: Vec<Val>,
+    mut init_cache: Map<u32, Val>,
     mut out: Vec<Vec<Val>>,
 ) fails { EvalError } {
     let .AndList(items) = cm.exprs[list_expr_id.to_u64()] else {
@@ -4002,7 +5471,7 @@ priv fn step_init_and_list(
     }
     let n = items.len()
     if start_idx >= n {
-        continue_init(cm, mut scratch, mut out)?
+        continue_init(cm, mut scratch, mut init_curr, mut init_cache, mut out)?
         return
     }
     let eid = items[start_idx]
@@ -4011,11 +5480,11 @@ priv fn step_init_and_list(
             kind: .AndTail(list_expr_id, (start_idx + 1).to_u32()),
             frame_base: frame_base.to_u32(),
         })
-        let r = try step_init(cm, eid, frame_base, mut scratch, mut out)
+        let r = try step_init(cm, eid, frame_base, mut scratch, mut init_curr, mut init_cache, mut out)
         let _ = scratch.cont.try_pop()
         r?
     } else {
-        step_init(cm, eid, frame_base, mut scratch, mut out)?
+        step_init(cm, eid, frame_base, mut scratch, mut init_curr, mut init_cache, mut out)?
     }
 }
 
@@ -4027,33 +5496,84 @@ priv fn step_init_exists(
     body_id: u32,
     frame_base: u64,
     mut scratch: EvalScratch,
+    mut init_curr: Vec<Val>,
+    mut init_cache: Map<u32, Val>,
     mut out: Vec<Vec<Val>>,
 ) fails { EvalError } {
     if b_idx >= bounds.len() {
-        step_init(cm, body_id, frame_base, mut scratch, mut out)?
+        step_init(cm, body_id, frame_base, mut scratch, mut init_curr, mut init_cache, mut out)?
         return
     }
     let bound = bounds[b_idx]
+    if bound.is_tuple {
+        let dv = eval_expr(cm, bound.domain, init_curr, false, frame_base, Option.None, mut scratch)?
+        match dv {
+            .Set(elems) => {
+                for e in elems {
+                    bind_tuple_slots(e, bound.slots, frame_base, mut scratch)?
+                    step_init_exists(cm, bounds, b_idx + 1, 0, body_id, frame_base, mut scratch, mut init_curr, mut init_cache, mut out)?
+                }
+            },
+            _ => fail EvalError.new("\\E tuple domain in Init is not a finite set"),
+        }
+        return
+    }
     let abs_slot = frame_base + bound.slots[n_idx].to_u64()
     scratch.ensure_frame(abs_slot + 1)
     let next_b = if n_idx + 1 < bound.slots.len() { b_idx } else { b_idx + 1 }
     let next_n = if n_idx + 1 < bound.slots.len() { n_idx + 1 } else { 0 }
-    let dv = eval_expr_in_init(cm, bound.domain, frame_base, mut scratch)?
+    let dv = eval_expr(cm, bound.domain, init_curr, false, frame_base, Option.None, mut scratch)?
     match dv {
         .Interval(lo, hi) => {
             let n = interval_len(lo, hi)
             for k in 0..n {
                 scratch.locals[abs_slot] = .Int(interval_elem(lo, k))
-                step_init_exists(cm, bounds, next_b, next_n, body_id, frame_base, mut scratch, mut out)?
+                step_init_exists(cm, bounds, next_b, next_n, body_id, frame_base, mut scratch, mut init_curr, mut init_cache, mut out)?
             }
         },
         .Set(elems) => {
             for e in elems {
                 scratch.locals[abs_slot] = clone_val(e)
-                step_init_exists(cm, bounds, next_b, next_n, body_id, frame_base, mut scratch, mut out)?
+                step_init_exists(cm, bounds, next_b, next_n, body_id, frame_base, mut scratch, mut init_curr, mut init_cache, mut out)?
             }
         },
         _ => fail EvalError.new("\\E domain in Init is not a finite set"),
+    }
+}
+
+priv fn step_init_in_set(
+    cm: CompiledModule,
+    slot: u32,
+    dv: Val,
+    mut scratch: EvalScratch,
+    mut init_curr: Vec<Val>,
+    mut init_cache: Map<u32, Val>,
+    mut out: Vec<Vec<Val>>,
+) fails { EvalError } {
+    let trail_mark = scratch.trail.len()
+    match dv {
+        .Interval(lo, hi) => {
+            let n = interval_len(lo, hi)
+            for k in 0..n {
+                init_curr[slot.to_u64()] = .Int(interval_elem(lo, k))
+                scratch.next_vals[slot.to_u64()] = .Unchanged
+                scratch.trail.push(slot)
+                let r = try continue_init(cm, mut scratch, mut init_curr, mut init_cache, mut out)
+                scratch.rollback_trail(trail_mark)
+                r?
+            }
+        },
+        .Set(elems) => {
+            for e in elems {
+                init_curr[slot.to_u64()] = clone_val(e)
+                scratch.next_vals[slot.to_u64()] = .Unchanged
+                scratch.trail.push(slot)
+                let r = try continue_init(cm, mut scratch, mut init_curr, mut init_cache, mut out)
+                scratch.rollback_trail(trail_mark)
+                r?
+            }
+        },
+        _ => fail EvalError.new("v \\in S in Init expects a finite set"),
     }
 }
 
@@ -4062,28 +5582,30 @@ priv fn step_init(
     expr_id: u32,
     frame_base: u64,
     mut scratch: EvalScratch,
+    mut init_curr: Vec<Val>,
+    mut init_cache: Map<u32, Val>,
     mut out: Vec<Vec<Val>>,
 ) fails { EvalError } {
     match cm.exprs[expr_id.to_u64()] {
         .AndList(_) => {
-            step_init_and_list(cm, expr_id, 0, frame_base, mut scratch, mut out)?
+            step_init_and_list(cm, expr_id, 0, frame_base, mut scratch, mut init_curr, mut init_cache, mut out)?
         },
         .OrList(items) => {
             for id in items {
-                step_init(cm, id, frame_base, mut scratch, mut out)?
+                step_init(cm, id, frame_base, mut scratch, mut init_curr, mut init_cache, mut out)?
             }
         },
         .Exists(bounds, body_id) => {
-            step_init_exists(cm, bounds, 0, 0, body_id, frame_base, mut scratch, mut out)?
+            step_init_exists(cm, bounds, 0, 0, body_id, frame_base, mut scratch, mut init_curr, mut init_cache, mut out)?
         },
         .Bin(op, lhs_id, rhs_id) => {
             if op == .Eq {
                 if cm.exprs[lhs_id.to_u64()] is .Var(slot) {
                     if scratch.next_vals[slot.to_u64()] is .Unset {
                         let trail_mark = scratch.trail.len()
-                        let rv = eval_expr_in_init(cm, rhs_id, frame_base, mut scratch)?
-                        if assign_init_slot(slot, move rv, mut scratch) {
-                            let r = try continue_init(cm, mut scratch, mut out)
+                        let rv = eval_expr(cm, rhs_id, init_curr, false, frame_base, Option.None, mut scratch)?
+                        if assign_init_slot(slot, move rv, mut scratch, mut init_curr) {
+                            let r = try continue_init(cm, mut scratch, mut init_curr, mut init_cache, mut out)
                             scratch.rollback_trail(trail_mark)
                             r?
                             return
@@ -4095,9 +5617,9 @@ priv fn step_init(
                 if cm.exprs[rhs_id.to_u64()] is .Var(slot) {
                     if scratch.next_vals[slot.to_u64()] is .Unset {
                         let trail_mark = scratch.trail.len()
-                        let lv = eval_expr_in_init(cm, lhs_id, frame_base, mut scratch)?
-                        if assign_init_slot(slot, move lv, mut scratch) {
-                            let r = try continue_init(cm, mut scratch, mut out)
+                        let lv = eval_expr(cm, lhs_id, init_curr, false, frame_base, Option.None, mut scratch)?
+                        if assign_init_slot(slot, move lv, mut scratch, mut init_curr) {
+                            let r = try continue_init(cm, mut scratch, mut init_curr, mut init_cache, mut out)
                             scratch.rollback_trail(trail_mark)
                             r?
                             return
@@ -4110,53 +5632,56 @@ priv fn step_init(
             if op == .In {
                 if cm.exprs[lhs_id.to_u64()] is .Var(slot) {
                     if scratch.next_vals[slot.to_u64()] is .Unset {
-                        let dv = eval_expr_in_init(cm, rhs_id, frame_base, mut scratch)?
-                        let trail_mark = scratch.trail.len()
-                        match dv {
-                            .Interval(lo, hi) => {
-                                let n = interval_len(lo, hi)
-                                for k in 0..n {
-                                    scratch.next_vals[slot.to_u64()] = .Assigned(.Int(interval_elem(lo, k)))
-                                    scratch.trail.push(slot)
-                                    let r = try continue_init(cm, mut scratch, mut out)
-                                    scratch.rollback_trail(trail_mark)
-                                    r?
-                                }
-                            },
-                            .Set(elems) => {
-                                for e in elems {
-                                    scratch.next_vals[slot.to_u64()] = .Assigned(clone_val(e))
-                                    scratch.trail.push(slot)
-                                    let r = try continue_init(cm, mut scratch, mut out)
-                                    scratch.rollback_trail(trail_mark)
-                                    r?
-                                }
-                            },
-                            _ => fail EvalError.new("v \\in S in Init expects a finite set"),
+                        if cm.exprs[rhs_id.to_u64()] is .Lit(dv) {
+                            step_init_in_set(cm, slot, dv, mut scratch, mut init_curr, mut init_cache, mut out)?
+                            return
                         }
+                        if init_cache.lookup(rhs_id) is .Some(cached_dv) {
+                            step_init_in_set(cm, slot, cached_dv, mut scratch, mut init_curr, mut init_cache, mut out)?
+                            return
+                        }
+                        if cm.exprs[rhs_id.to_u64()] is .FuncSet(dom_id, rng_id) {
+                            let dv = eval_expr(cm, dom_id, init_curr, false, frame_base, Option.None, mut scratch)?
+                            let rv = eval_expr(cm, rng_id, init_curr, false, frame_base, Option.None, mut scratch)?
+                            let dom_elems = val_set_elems(dv)
+                            let rng_elems = val_set_elems(rv)
+                            let sz = func_set_size_capped(dom_elems.len(), rng_elems.len(), 256)
+                            if sz <= 256 && !expr_has_var_or_local(cm, rhs_id, 0) {
+                                let cur_vals: Vec<Val> = Vec.with_capacity(dom_elems.len())
+                                let mat_out: Vec<Val> = Vec.with_capacity(sz)
+                                materialize_func_set(dom_elems, rng_elems, 0, mut cur_vals, mut mat_out)
+                                let fset = Val.Set(move mat_out)
+                                init_cache.insert(rhs_id, clone_val(fset))
+                                step_init_in_set(cm, slot, fset, mut scratch, mut init_curr, mut init_cache, mut out)?
+                                return
+                            }
+                            let cur_vals: Vec<Val> = Vec.with_capacity(dom_elems.len())
+                            step_init_func_set(cm, slot, dom_elems, rng_elems, 0, mut cur_vals, mut scratch, mut init_curr, mut init_cache, mut out)?
+                            return
+                        }
+                        let dv = eval_expr(cm, rhs_id, init_curr, false, frame_base, Option.None, mut scratch)?
+                        step_init_in_set(cm, slot, dv, mut scratch, mut init_curr, mut init_cache, mut out)?
                         return
                     }
                 }
             }
-            let bv = expect_bool(eval_expr_in_init(cm, expr_id, frame_base, mut scratch)?, "Init predicate")?
-            if bv {
-                continue_init(cm, mut scratch, mut out)?
+            if eval_bool(cm, expr_id, init_curr, false, frame_base, Option.None, mut scratch)? {
+                continue_init(cm, mut scratch, mut init_curr, mut init_cache, mut out)?
             }
         },
         .If(cond_id, then_id, else_id) => {
-            let bv = expect_bool(eval_expr_in_init(cm, cond_id, frame_base, mut scratch)?, "Init IF")?
-            if bv {
-                step_init(cm, then_id, frame_base, mut scratch, mut out)?
+            if eval_bool(cm, cond_id, init_curr, false, frame_base, Option.None, mut scratch)? {
+                step_init(cm, then_id, frame_base, mut scratch, mut init_curr, mut init_cache, mut out)?
             } else {
-                step_init(cm, else_id, frame_base, mut scratch, mut out)?
+                step_init(cm, else_id, frame_base, mut scratch, mut init_curr, mut init_cache, mut out)?
             }
         },
         .LetBind(slot, rhs_id, body_id) => {
-            let rv = eval_expr_in_init(cm, rhs_id, frame_base, mut scratch)?
+            let rv = eval_expr(cm, rhs_id, init_curr, false, frame_base, Option.None, mut scratch)?
             let abs_slot = frame_base + slot.to_u64()
             scratch.ensure_frame(abs_slot + 1)
             scratch.locals[abs_slot] = move rv
-            step_init(cm, body_id, frame_base, mut scratch, mut out)?
+            step_init(cm, body_id, frame_base, mut scratch, mut init_curr, mut init_cache, mut out)?
         },
         .CallOp(op_id, args) => {
             let op = cm.ops[op_id.to_u64()]
@@ -4165,7 +5690,7 @@ priv fn step_init(
             }
             let evaled: Vec<Val> = Vec.with_capacity(args.len())
             for a in args {
-                evaled.push(eval_expr_in_init(cm, a, frame_base, mut scratch)?)
+                evaled.push(eval_expr(cm, a, init_curr, false, frame_base, Option.None, mut scratch)?)
             }
             let saved_len = scratch.locals.len()
             let new_base = saved_len
@@ -4173,14 +5698,13 @@ priv fn step_init(
                 scratch.locals.push(move v)
             }
             scratch.ensure_frame(new_base + op.frame_size.to_u64())
-            let r = try step_init(cm, op.body, new_base, mut scratch, mut out)
+            let r = try step_init(cm, op.body, new_base, mut scratch, mut init_curr, mut init_cache, mut out)
             scratch.locals.truncate(saved_len)
             r?
         },
         _ => {
-            let bv = expect_bool(eval_expr_in_init(cm, expr_id, frame_base, mut scratch)?, "Init predicate")?
-            if bv {
-                continue_init(cm, mut scratch, mut out)?
+            if eval_bool(cm, expr_id, init_curr, false, frame_base, Option.None, mut scratch)? {
+                continue_init(cm, mut scratch, mut init_curr, mut init_cache, mut out)?
             }
         },
     }
@@ -4197,7 +5721,9 @@ pub fn eval_init(
 ) fails { EvalError } {
     scratch.reset_action()
     scratch.ensure_frame(cm.init_frame_size.to_u64())
-    step_init(cm, cm.init_expr, 0, mut scratch, mut out)?
+    let init_curr: Vec<Val> = Vec.filled(cm.num_vars, Val.Bool(false))
+    let init_cache: Map<u32, Val> = Map.new()
+    step_init(cm, cm.init_expr, 0, mut scratch, mut init_curr, mut init_cache, mut out)?
 }
 
 pub fn eval_next(
@@ -4208,9 +5734,7 @@ pub fn eval_next(
 ) fails { EvalError } {
     scratch.reset_action()
     scratch.ensure_frame(cm.next_frame_size.to_u64())
-    for i in 0..curr.len() {
-        scratch.curr_var_fps[i] = fp_val_raw(curr[i])
-    }
+    cache_curr_var_fps(curr, mut scratch)
     let tmp: Vec<NewState> = Vec.with_capacity(16)
     let empty_seen = StateTable.with_capacity(16)
     let empty_atomic: Vec<std.sync.Atomic<u64>> = []
@@ -4232,9 +5756,7 @@ pub fn eval_next_filtered(
 ) -> StepStats fails { EvalError } {
     scratch.reset_action()
     scratch.ensure_frame(cm.next_frame_size.to_u64())
-    for i in 0..curr.len() {
-        scratch.curr_var_fps[i] = fp_val_raw(curr[i])
-    }
+    cache_curr_var_fps(curr, mut scratch)
     let empty_atomic: Vec<std.sync.Atomic<u64>> = []
     step_action(cm, cm.next_expr, curr, 0, 1u8, seen, empty_atomic.view_of(), 0u64, mut scratch, mut out)?
     StepStats {
@@ -4256,9 +5778,7 @@ pub fn eval_next_filtered_atomic(
 ) -> StepStats fails { EvalError } {
     scratch.reset_action()
     scratch.ensure_frame(cm.next_frame_size.to_u64())
-    for i in 0..curr.len() {
-        scratch.curr_var_fps[i] = fp_val_raw(curr[i])
-    }
+    cache_curr_var_fps(curr, mut scratch)
     step_action(cm, cm.next_expr, curr, 0, 2u8, seen, atomic_slots, atomic_mask, mut scratch, mut out)?
     StepStats {
         raw_succs: scratch.raw_succs,

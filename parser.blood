@@ -63,6 +63,16 @@ priv fn p_expect_ident(mut p: Parser) -> str fails { ParseError } {
 }
 
 priv fn p_is_quant_bound_start(p: Parser) -> bool {
+    if p_peek_at_kind(p, 0) == .LAngle {
+        if p_peek_at_kind(p, 1) != .Ident {
+            return false
+        }
+        let off: u64 = 2
+        while p_peek_at_kind(p, off) == .Comma && p_peek_at_kind(p, off + 1) == .Ident {
+            off += 2
+        }
+        return p_peek_at_kind(p, off) == .RAngle && p_peek_at_kind(p, off + 1) == .In
+    }
     if p_peek_at_kind(p, 0) != .Ident {
         return false
     }
@@ -77,14 +87,26 @@ priv fn p_parse_quant_bounds(mut p: Parser) -> Vec<QuantBound> fails { ParseErro
     let bounds: Vec<QuantBound> = []
     loop {
         let names: Vec<str> = []
-        names.push(p_expect_ident(mut p)?)
-        while p_peek_kind(p) == .Comma {
+        let is_tuple = false
+        if p_peek_kind(p) == .LAngle {
+            is_tuple = true
             p_advance(mut p)
             names.push(p_expect_ident(mut p)?)
+            while p_peek_kind(p) == .Comma {
+                p_advance(mut p)
+                names.push(p_expect_ident(mut p)?)
+            }
+            p_expect(mut p, .RAngle, "'>>'")?
+        } else {
+            names.push(p_expect_ident(mut p)?)
+            while p_peek_kind(p) == .Comma {
+                p_advance(mut p)
+                names.push(p_expect_ident(mut p)?)
+            }
         }
         p_expect(mut p, .In, "'\\in'")?
         let dom = p_parse_expr_bp(mut p, 0, 0)?
-        bounds.push(QuantBound { names, domain: Box.new(dom) })
+        bounds.push(QuantBound { names, domain: Box.new(dom), is_tuple })
         if p_peek_kind(p) == .Comma {
             p_advance(mut p)
             continue
@@ -112,6 +134,7 @@ priv fn infix_bp(kind: TokKind) -> Option<(u64, u64, BinOp)> {
         .Cup => .Some((40, 41, .Cup))
         .Cap => .Some((40, 41, .Cap))
         .SetMinus => .Some((40, 41, .SetMinus))
+        .Cross => .Some((45, 46, .Cross))
         .Concat => .Some((45, 46, .Concat))
         .DotDot => .Some((50, 51, .DotDot))
         .Plus => .Some((60, 61, .Add))
@@ -281,8 +304,196 @@ priv fn p_parse_tuple(mut p: Parser) -> Expr fails { ParseError } {
     .Tuple(elems)
 }
 
+priv fn bounds_bind_name(bounds: Vec<QuantBound>, target: str) -> bool {
+    for b in bounds {
+        for n in b.names {
+            if n == target {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn expr_refs_ident(e: Expr, target: str) -> bool {
+    match e {
+        .BoolLit(_) | .IntLit(_) | .StrLit(_) | .At | .TemporalStub => false
+        .Ident(name) | .Primed(name) => name == target
+        .Unary(_, inner) | .UnchangedExpr(inner) => expr_refs_ident(inner.view(), target)
+        .Bin(_, a, b) | .FuncSet(a, b) | .BoxAction(a, b) => {
+            expr_refs_ident(a.view(), target) || expr_refs_ident(b.view(), target)
+        }
+        .Exists(bounds, body) | .Forall(bounds, body) | .FuncLit(bounds, body) => {
+            for b in bounds {
+                if expr_refs_ident(b.domain.view(), target) {
+                    return true
+                }
+            }
+            if bounds_bind_name(bounds, target) {
+                return false
+            }
+            expr_refs_ident(body.view(), target)
+        }
+        .RecFunc(fname, bounds, body) => {
+            for b in bounds {
+                if expr_refs_ident(b.domain.view(), target) {
+                    return true
+                }
+            }
+            if fname == target || bounds_bind_name(bounds, target) {
+                return false
+            }
+            expr_refs_ident(body.view(), target)
+        }
+        .Choose(name, dom, body) | .SetFilter(name, dom, body) => {
+            if expr_refs_ident(dom.view(), target) {
+                return true
+            }
+            if name == target {
+                return false
+            }
+            expr_refs_ident(body.view(), target)
+        }
+        .SetMap(body, bounds) => {
+            for b in bounds {
+                if expr_refs_ident(b.domain.view(), target) {
+                    return true
+                }
+            }
+            if bounds_bind_name(bounds, target) {
+                return false
+            }
+            expr_refs_ident(body.view(), target)
+        }
+        .SetEnum(items) | .Tuple(items) => {
+            for it in items {
+                if expr_refs_ident(it, target) {
+                    return true
+                }
+            }
+            false
+        }
+        .Record(fields) | .RecordSet(fields) => {
+            for f in fields {
+                if expr_refs_ident(f.value, target) {
+                    return true
+                }
+            }
+            false
+        }
+        .FuncApply(f, args) => {
+            if expr_refs_ident(f.view(), target) {
+                return true
+            }
+            for a in args {
+                if expr_refs_ident(a, target) {
+                    return true
+                }
+            }
+            false
+        }
+        .FieldAccess(r, _) => expr_refs_ident(r.view(), target)
+        .Except(base, updates) => {
+            if expr_refs_ident(base.view(), target) {
+                return true
+            }
+            for u in updates {
+                for seg in u.path {
+                    if seg is .Index(idxs) {
+                        for idx in idxs {
+                            if expr_refs_ident(idx, target) {
+                                return true
+                            }
+                        }
+                    }
+                }
+                if expr_refs_ident(u.value, target) {
+                    return true
+                }
+            }
+            false
+        }
+        .If(c, t, el) => {
+            expr_refs_ident(c.view(), target) ||
+            expr_refs_ident(t.view(), target) ||
+            expr_refs_ident(el.view(), target)
+        }
+        .Case(arms, other) => {
+            for arm in arms {
+                if expr_refs_ident(arm.cond, target) || expr_refs_ident(arm.val, target) {
+                    return true
+                }
+            }
+            if other is .Some(o) {
+                return expr_refs_ident(o.view(), target)
+            }
+            false
+        }
+        .Let(defs, body) => {
+            let shadowed = false
+            for d in defs {
+                let param_shadow = false
+                for p in d.params {
+                    if p == target {
+                        param_shadow = true
+                    }
+                }
+                if !shadowed && !param_shadow && expr_refs_ident(d.body, target) {
+                    return true
+                }
+                if d.name == target {
+                    shadowed = true
+                }
+            }
+            if shadowed {
+                return false
+            }
+            expr_refs_ident(body.view(), target)
+        }
+        .Call(name, args) => {
+            if name == target {
+                return true
+            }
+            for a in args {
+                if expr_refs_ident(a, target) {
+                    return true
+                }
+            }
+            false
+        }
+    }
+}
+
 priv fn p_parse_op_def(mut p: Parser) -> OpDef fails { ParseError } {
+    // User-defined infix operator: a \prec b == body
+    if p_peek_at_kind(p, 0) == .Ident && p_peek_at_kind(p, 1) == .UserInfix &&
+       p_peek_at_kind(p, 2) == .Ident && p_peek_at_kind(p, 3) == .DefEq {
+        let lhs_param = p_expect_ident(mut p)?
+        let op_name = p_peek_text(p)
+        p_advance(mut p)
+        let rhs_param = p_expect_ident(mut p)?
+        p_expect(mut p, .DefEq, "'=='")?
+        let body = p_parse_expr_bp(mut p, 0, 0)?
+        return OpDef { name: op_name, params: [lhs_param, rhs_param], body }
+    }
+
     let name = p_expect_ident(mut p)?
+
+    // Function definition: f[x \in D] == body or sc[<<x, y>> \in D] == body
+    if p_peek_kind(p) == .LBracket {
+        p_advance(mut p)
+        let bounds = p_parse_quant_bounds(mut p)?
+        p_expect(mut p, .RBracket, "']'")?
+        p_expect(mut p, .DefEq, "'=='")?
+        let body = p_parse_expr_bp(mut p, 0, 0)?
+        let fn_expr = if expr_refs_ident(body, name) {
+            Expr.RecFunc(name.clone(), bounds, Box.new(body))
+        } else {
+            Expr.FuncLit(bounds, Box.new(body))
+        }
+        return OpDef { name, params: [], body: fn_expr }
+    }
+
     let params: Vec<str> = []
     if p_peek_kind(p) == .LParen {
         p_advance(mut p)
@@ -341,10 +552,35 @@ priv fn p_parse_prefix(mut p: Parser, min_col: u64) -> Expr fails { ParseError }
         return .At
     }
 
-    // Identifier or Call
+    // Identifier, Subexpression Label (P0:: e), Instance Reference (TD!Spec), or Call
     if kind == .Ident {
         let name = p_peek_text(p)
         p_advance(mut p)
+        // Subexpression label: Label:: expr (transparent in TLA+ semantics)
+        if p_peek_kind(p) == .DoubleColon {
+            p_advance(mut p)
+            return p_parse_expr_bp(mut p, 0, min_col)?
+        }
+        // Module instance qualification: Mod!Op or Mod!Op(args)
+        if p_peek_kind(p) == .Bang && p_peek_at_kind(p, 1) == .Ident {
+            p_advance(mut p)
+            let op_name = p_expect_ident(mut p)?
+            let full_name = "$name!$op_name"
+            if p_peek_kind(p) == .LParen && p_peek_col(p) > min_col {
+                p_advance(mut p)
+                let args: Vec<Expr> = []
+                if p_peek_kind(p) != .RParen {
+                    args.push(p_parse_expr_bp(mut p, 0, 0)?)
+                    while p_peek_kind(p) == .Comma {
+                        p_advance(mut p)
+                        args.push(p_parse_expr_bp(mut p, 0, 0)?)
+                    }
+                }
+                p_expect(mut p, .RParen, "')'")?
+                return .Call(full_name, args)
+            }
+            return .Ident(full_name)
+        }
         if p_peek_kind(p) == .LParen && p_peek_col(p) > min_col {
             p_advance(mut p)
             let args: Vec<Expr> = []
@@ -384,15 +620,47 @@ priv fn p_parse_prefix(mut p: Parser, min_col: u64) -> Expr fails { ParseError }
         return p_parse_bracket(mut p)?
     }
 
-    // Temporal box action: [][Next]_vars
+    // Temporal box action [][Next]_vars or always []P
     if kind == .Box {
         p_advance(mut p)
-        p_expect(mut p, .LBracket, "'[' after '[]'")?
-        let action = p_parse_expr_bp(mut p, 0, 0)?
-        p_expect(mut p, .RBracket, "']'")?
-        p_expect(mut p, .Underscore, "'_' after '[Action]'")?
-        let vars = p_parse_prefix(mut p, min_col)?
-        return .BoxAction(Box.new(action), Box.new(vars))
+        if p_peek_kind(p) == .LBracket {
+            p_advance(mut p)
+            let action = p_parse_expr_bp(mut p, 0, 0)?
+            p_expect(mut p, .RBracket, "']'")?
+            p_expect(mut p, .Underscore, "'_' after '[Action]'")?
+            let vars = p_parse_prefix(mut p, min_col)?
+            return .BoxAction(Box.new(action), Box.new(vars))
+        }
+        let _ = p_parse_expr_bp(mut p, 25, min_col)?
+        return .TemporalStub
+    }
+
+    // Temporal eventually <>P
+    if kind == .Diamond {
+        p_advance(mut p)
+        let _ = p_parse_expr_bp(mut p, 25, min_col)?
+        return .TemporalStub
+    }
+
+    // Fairness WF_vars(Action) / SF_vars(Action)
+    if kind == .KwWf || kind == .KwSf {
+        p_advance(mut p)
+        if p_peek_kind(p) == .Ident {
+            p_advance(mut p)
+        } else if p_peek_kind(p) == .LAngle {
+            let _ = p_parse_tuple(mut p)?
+        } else if p_peek_kind(p) == .LParen {
+            p_advance(mut p)
+            let _ = p_parse_expr_bp(mut p, 0, 0)?
+            p_expect(mut p, .RParen, "')'")?
+        } else {
+            let got = p_peek_text(p)
+            fail p_err(p, "expected subscript after WF_/SF_, got '$got'")
+        }
+        p_expect(mut p, .LParen, "'(' after WF_/SF_ subscript")?
+        let _ = p_parse_expr_bp(mut p, 0, 0)?
+        p_expect(mut p, .RParen, "')'")?
+        return .TemporalStub
     }
 
     // Unary prefix operators
@@ -476,6 +744,11 @@ priv fn p_parse_prefix(mut p: Parser, min_col: u64) -> Expr fails { ParseError }
             if p_peek_kind(p) == .KwLocal {
                 p_advance(mut p)
             }
+            if p_peek_kind(p) == .KwRecursive {
+                p_advance(mut p)
+                let _ = p_parse_ident_list(mut p)?
+                continue
+            }
             defs.push(p_parse_op_def(mut p)?)
         }
         p_expect(mut p, .KwIn, "'IN'")?
@@ -483,46 +756,32 @@ priv fn p_parse_prefix(mut p: Parser, min_col: u64) -> Expr fails { ParseError }
         return .Let(defs, Box.new(body))
     }
 
-    // CASE p1 -> e1 [] p2 -> e2 [] OTHER -> e3 (desugared to nested IF)
+    // CASE p1 -> e1 [] p2 -> e2 [] OTHER -> e3
     if kind == .KwCase {
         p_advance(mut p)
-        let conds: Vec<Expr> = []
-        let vals: Vec<Expr> = []
-        let other_val: Option<Expr> = .None
+        let arms: Vec<CaseArm> = []
+        let other_val: Option<Box<Expr>> = .None
         loop {
             if p_peek_kind(p) == .KwOther {
                 p_advance(mut p)
                 p_expect(mut p, .Arrow, "'->'")?
-                other_val = .Some(p_parse_expr_bp(mut p, 0, min_col)?)
+                other_val = .Some(Box.new(p_parse_expr_bp(mut p, 0, min_col)?))
                 break
             }
             let c = p_parse_expr_bp(mut p, 0, min_col)?
             p_expect(mut p, .Arrow, "'->'")?
             let v = p_parse_expr_bp(mut p, 0, min_col)?
-            conds.push(c)
-            vals.push(v)
+            arms.push(CaseArm { cond: c, val: v })
             if p_peek_kind(p) == .Box && p_peek_col(p) > min_col {
                 p_advance(mut p)
                 continue
             }
             break
         }
-        if conds.is_empty() {
+        if arms.is_empty() {
             fail p_err(p, "empty CASE expression")
         }
-        let acc = match move other_val {
-            .Some(ov) => ov
-            .None => {
-                let last = vals.len() - 1
-                vals[last].clone()
-            }
-        }
-        let idx = conds.len()
-        while idx > 0 {
-            idx -= 1
-            acc = .If(Box.new(conds[idx].clone()), Box.new(vals[idx].clone()), Box.new(acc))
-        }
-        return acc
+        return .Case(arms, move other_val)
     }
 
     let got = p_peek_text(p)
@@ -580,6 +839,29 @@ priv fn p_parse_expr_bp(mut p: Parser, min_bp: u64, min_col: u64) -> Expr fails 
             continue
         }
 
+        // Temporal leads-to: a ~> b
+        if kind == .LeadsTo {
+            if 10 < min_bp {
+                break
+            }
+            p_advance(mut p)
+            let _ = p_parse_expr_bp(mut p, 11, min_col)?
+            lhs = .TemporalStub
+            continue
+        }
+
+        // User-defined infix operator: a \prec b -> Call("\\prec", [a, b])
+        if kind == .UserInfix {
+            if 30 < min_bp {
+                break
+            }
+            let op_name = p_peek_text(p)
+            p_advance(mut p)
+            let rhs = p_parse_expr_bp(mut p, 31, min_col)?
+            lhs = .Call(op_name, [lhs, rhs])
+            continue
+        }
+
         // Infix binary operators
         let .Some((l_bp, r_bp, bin_op)) = infix_bp(kind) else { break }
         if l_bp < min_bp {
@@ -591,6 +873,113 @@ priv fn p_parse_expr_bp(mut p: Parser, min_bp: u64, min_col: u64) -> Expr fails 
     }
 
     lhs
+}
+
+priv fn p_parse_instance_rhs(mut p: Parser) -> str fails { ParseError } {
+    p_expect(mut p, .KwInstance, "'INSTANCE'")?
+    let mod_name = p_expect_ident(mut p)?
+    if p_peek_kind(p) == .KwWith {
+        p_advance(mut p)
+        loop {
+            let _ = p_expect_ident(mut p)?
+            p_expect(mut p, .LeftArrow, "'<-'")?
+            let _ = p_parse_expr_bp(mut p, 0, 0)?
+            if p_peek_kind(p) == .Comma {
+                p_advance(mut p)
+                continue
+            }
+            break
+        }
+    }
+    mod_name
+}
+
+priv fn p_is_top_level_def_start(p: Parser) -> bool {
+    if p_peek_at_kind(p, 0) != .Ident {
+        return false
+    }
+    let k1 = p_peek_at_kind(p, 1)
+    if k1 == .DefEq {
+        return true
+    }
+    if k1 == .UserInfix && p_peek_at_kind(p, 2) == .Ident && p_peek_at_kind(p, 3) == .DefEq {
+        return true
+    }
+    if k1 == .LParen {
+        let off: u64 = 2
+        while off < 256 {
+            let k = p_peek_at_kind(p, off)
+            if k == .RParen {
+                return p_peek_at_kind(p, off + 1) == .DefEq
+            }
+            if k != .Ident && k != .Comma {
+                return false
+            }
+            off += 1
+        }
+        return false
+    }
+    if k1 == .LBracket {
+        let off: u64 = 2
+        let depth: u64 = 1
+        while off < 256 && depth > 0 {
+            let k = p_peek_at_kind(p, off)
+            if k == .Eof || k == .Eq4 || k == .Dash4 {
+                return false
+            }
+            if k == .LBracket { depth += 1 }
+            else if k == .RBracket { depth -= 1 }
+            off += 1
+        }
+        return depth == 0 && p_peek_at_kind(p, off) == .DefEq
+    }
+    false
+}
+
+priv fn p_skip_theorem_and_proof(mut p: Parser) {
+    // Consume THEOREM / LEMMA / COROLLARY / PROPOSITION
+    p_advance(mut p)
+    // Optional theorem name: THEOREM Name == ...
+    if p_peek_at_kind(p, 0) == .Ident && p_peek_at_kind(p, 1) == .DefEq {
+        p_advance(mut p)
+        p_advance(mut p)
+    }
+    let paren_depth: u64 = 0
+    let in_let: u64 = 0
+    let in_define = false
+    while p_peek_kind(p) != .Eq4 && p_peek_kind(p) != .Eof {
+        let k = p_peek_kind(p)
+        if paren_depth == 0 && in_let == 0 {
+            if k == .Dash4 || k == .KwExtends || k == .KwConstant || k == .KwVariable ||
+               k == .KwRecursive || k == .KwTheorem || k == .KwLocal || k == .KwInstance {
+                break
+            }
+            if k == .KwAssume && p_peek_col(p) == 1 {
+                break
+            }
+            if !in_define && p_is_top_level_def_start(p) {
+                break
+            }
+        }
+        // Reset DEFINE state at next proof step (<n>) or proof terminator
+        if k == .Lt && p_peek_at_kind(p, 1) == .Int && p_peek_at_kind(p, 2) == .Gt {
+            in_define = false
+        }
+        if k == .KwDefine {
+            in_define = true
+        } else if k == .KwBy || k == .KwObvious || k == .KwOmitted || k == .KwQed || k == .KwProof {
+            in_define = false
+        } else if k == .KwLet {
+            in_let += 1
+        } else if k == .KwIn && in_let > 0 {
+            in_let -= 1
+        } else if k == .LParen || k == .LBracket || k == .LBrace {
+            paren_depth += 1
+        } else if (k == .RParen || k == .RBracket || k == .RBrace) && paren_depth > 0 {
+            paren_depth -= 1
+        }
+        p_advance(mut p)
+    }
 }
 
 priv fn p_parse_ident_list(mut p: Parser) -> Vec<str> fails { ParseError } {
@@ -642,6 +1031,8 @@ pub fn parse_module(src: str) -> Module fails { ParseError } {
     let constants: Vec<str> = []
     let variables: Vec<str> = []
     let defs: Vec<OpDef> = []
+    let assumes: Vec<Expr> = []
+    let instances: Vec<InstanceDecl> = []
 
     while p_peek_kind(p) != .Eq4 && p_peek_kind(p) != .Eof {
         let kind = p_peek_kind(p)
@@ -684,19 +1075,54 @@ pub fn parse_module(src: str) -> Module fails { ParseError } {
             continue
         }
 
-        if kind == .KwAssume || kind == .KwTheorem {
+        if kind == .KwAssume {
             p_advance(mut p)
-            let _ = p_parse_expr_bp(mut p, 0, 0)?
+            if p_peek_at_kind(p, 0) == .Ident && p_peek_at_kind(p, 1) == .DefEq {
+                p_advance(mut p)
+                p_advance(mut p)
+            }
+            let assume_expr = p_parse_expr_bp(mut p, 0, 0)?
+            assumes.push(move assume_expr)
+            continue
+        }
+
+        if kind == .KwTheorem {
+            p_skip_theorem_and_proof(mut p)
+            continue
+        }
+
+        if kind == .KwInstance {
+            let imod = p_parse_instance_rhs(mut p)?
+            instances.push(InstanceDecl { alias: .None, module_name: imod })
             continue
         }
 
         if kind == .KwLocal {
             p_advance(mut p)
+            if p_peek_kind(p) == .KwInstance {
+                let imod = p_parse_instance_rhs(mut p)?
+                instances.push(InstanceDecl { alias: .None, module_name: imod })
+                continue
+            }
+            if p_peek_at_kind(p, 0) == .Ident && p_peek_at_kind(p, 1) == .DefEq && p_peek_at_kind(p, 2) == .KwInstance {
+                let alias = p_expect_ident(mut p)?
+                p_advance(mut p)
+                let imod = p_parse_instance_rhs(mut p)?
+                instances.push(InstanceDecl { alias: .Some(alias), module_name: imod })
+                continue
+            }
             defs.push(p_parse_op_def(mut p)?)
             continue
         }
 
         if kind == .Ident {
+            if p_peek_at_kind(p, 1) == .DefEq && p_peek_at_kind(p, 2) == .KwInstance {
+                let alias = p_expect_ident(mut p)?
+                p_advance(mut p)
+                let imod = p_parse_instance_rhs(mut p)?
+                instances.push(InstanceDecl { alias: .Some(alias), module_name: imod })
+                continue
+            }
             defs.push(p_parse_op_def(mut p)?)
             continue
         }
@@ -715,5 +1141,7 @@ pub fn parse_module(src: str) -> Module fails { ParseError } {
         constants
         variables
         defs
+        assumes
+        instances
     }
 }

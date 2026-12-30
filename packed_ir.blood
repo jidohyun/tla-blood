@@ -29,6 +29,7 @@ pub enum PBin {
     BitOr
     BitAnd
     BitAndNot
+    BitShl
 }
 
 /// Flat zero-boxing expression IR.
@@ -46,12 +47,15 @@ pub enum PExpr {
     Const(i64)
     Local(u32)
     VarScalar(u32)
+    NextScalar(u32)
     VarBitSet(u32)
     VarFuncAt(u32, u32)
+    NextFuncAt(u32, u32)
     VarSeqLen(u32)
     VarSeqHead(u32)
     VarSeqAt(u32, u32)
     BitSetHas(u32, u32)
+    BitMaskHas(u32, u32)
     BitSetEqConst(u32, u64)
     LookupTable(u32, u32)
     Unary(PUnary, u32)
@@ -60,6 +64,8 @@ pub enum PExpr {
     LetBind(u32, u32, u32)
     ForallRange(u32, i64, i64, u32)
     ExistsRange(u32, i64, i64, u32)
+    ForallDynRange(u32, u32, u32, u32)
+    ExistsDynRange(u32, u32, u32, u32)
 }
 
 /// Flat action IR executed directly on stack `curr`/`next: PackedState` and `locals: [i64; 16]`.
@@ -80,18 +86,47 @@ pub enum PAction {
     Seq(Vec<u32>)
     Choice(Vec<u32>)
     ExistsRange(u32, i64, i64, u32)
+    ExistsDynRange(u32, u32, u32, u32)
     ExistsTwo(u32, u32, u32, u32)
     If(u32, u32, u32)
     LetBind(u32, u32, u32)
     AssignScalar(u32, u32)
     AssignFuncExcept(u32, u32, u32)
     AssignFuncMap(u32, u32, u32)
+    AssignFuncUnrolled(u32, Vec<u32>)
     AssignBitSetInsert(u32, u32)
     AssignBitSetRemove(u32, u32)
     AssignBitSetExpr(u32, u32)
     AssignSeqAppend(u32, u32)
     AssignSeqTail(u32)
     AssignSeqEmpty(u32)
+}
+
+pub enum VarInitSpec {
+    ConstWords {
+        word_idx: u64
+        words: Vec<u64>
+    }
+    ScalarRange {
+        word_idx: u64
+        lo: i64
+        hi: i64
+    }
+    FullBitSet {
+        word_idx: u64
+        len: u64
+    }
+    FullDenseFunc {
+        word_idx: u64
+        num_words: u64
+        len: u64
+        radix: u64
+    }
+}
+
+pub struct PackedInitPlan {
+    pub vars: Vec<VarInitSpec>
+    pub filter: Option<u32>
 }
 
 pub struct PackedInvariant {
@@ -105,8 +140,10 @@ pub struct PackedProgram {
     pub actions: Vec<PAction>
     pub tables: Vec<Vec<i64>>
     pub init_states: Vec<PackedState>
+    pub init_plan: Option<PackedInitPlan>
     pub next_action: u32
     pub constraints: Vec<u32>
     pub invariants: Vec<PackedInvariant>
     pub check_deadlock: bool
+    pub has_next_reads: bool
 }

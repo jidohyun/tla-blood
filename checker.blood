@@ -140,10 +140,6 @@ pub fn check_model(
     }
     let t0 = std.sys.Clock.now()
     let do_deadlock = options.check_deadlock && cm.check_deadlock
-    let seen = StateTable.with_capacity(65536)
-    let state_fps: Vec<u64> = Vec.with_capacity(65536)
-    let state_parents: Vec<u32> = Vec.with_capacity(65536)
-    let frontier: Vec<FrontierEntry> = Vec.with_capacity(1024)
     let generated: u64 = 0
     let depth: u64 = 0
 
@@ -163,42 +159,152 @@ pub fn check_model(
         },
     }
 
-    for st in move init_states {
-        let con_ok = match try check_constraints(cm, st, mut scratch) {
-            .Ok(b) => b,
-            .Err(e) => {
+    let init_cap = if init_states.len() > 45000 { init_states.len() * 2 } else { 65536 }
+    let seen = StateTable.with_capacity(init_cap)
+    let state_fps: Vec<u64> = Vec.with_capacity(init_cap)
+    let state_parents: Vec<u32> = Vec.with_capacity(init_cap)
+    let frontier: Vec<FrontierEntry> = Vec.with_capacity(if init_states.len() > 1024 { init_states.len() } else { 1024 })
+
+    if options.workers > 1 && init_states.len() >= 1024 {
+        let ilen = init_states.len()
+        let chunk_size: u64 = if ilen >= 16384 { 1024 } else { 256 }
+        let num_chunks = (ilen + chunk_size - 1) / chunk_size
+        let actual_workers = if options.workers < num_chunks { options.workers } else { num_chunks }
+        let next_chunk = std.sync.Atomic.new(0u64)
+        let stop_flag = std.sync.Atomic.new(false)
+
+        let init_cap_atomic: u64 = 2048
+        let target_init_cap = ilen * 4
+        while init_cap_atomic < target_init_cap {
+            init_cap_atomic = init_cap_atomic << 1
+        }
+        let init_mask = init_cap_atomic - 1
+        let init_atomic = Vec.zeroed_atomic_u64(init_cap_atomic)
+        let init_view = init_atomic.view_of()
+
+        let batches = std.tasks.run_workers(actual_workers) { _wid =>
+            let w_scratch = EvalScratch.new(cm.num_vars)
+            let candidates: Vec<CandidateState> = Vec.with_capacity(512)
+            let local_gen: u64 = 0
+            let w_viol: Option<WorkerViolation> = .None
+
+            while !stop_flag.load(.Relaxed) {
+                let cidx = next_chunk.fetch_add(1u64, .Relaxed)
+                if cidx >= num_chunks {
+                    break
+                }
+                let lo = cidx * chunk_size
+                let rem = ilen - lo
+                let hi = if rem < chunk_size { ilen } else { lo + chunk_size }
+                for i in lo..hi {
+                    if stop_flag.load(.Relaxed) {
+                        break
+                    }
+                    let st = init_states[i]
+                    let con_ok = match try check_constraints(cm, st, mut w_scratch) {
+                        .Ok(b) => b,
+                        .Err(e) => {
+                            stop_flag.store(true, .Relaxed)
+                            w_viol = .Some(WorkerViolation {
+                                kind: .EvalError(e.msg),
+                                parent_id: NO_PARENT,
+                                final_state: .Some(st.clone()),
+                            })
+                            break
+                        },
+                    }
+                    if !con_ok {
+                        continue
+                    }
+                    local_gen += 1
+                    let fp = fp_state(st)
+                    if !atomic_try_insert(init_view, init_mask, fp) {
+                        continue
+                    }
+                    match try check_invariants(cm, st, mut w_scratch) {
+                        .Ok(.Some(inv_name)) => {
+                            stop_flag.store(true, .Relaxed)
+                            w_viol = .Some(WorkerViolation {
+                                kind: .Invariant(move inv_name),
+                                parent_id: NO_PARENT,
+                                final_state: .Some(st.clone()),
+                            })
+                            break
+                        },
+                        .Ok(.None) => {},
+                        .Err(e) => {
+                            stop_flag.store(true, .Relaxed)
+                            w_viol = .Some(WorkerViolation {
+                                kind: .EvalError(e.msg),
+                                parent_id: NO_PARENT,
+                                final_state: .Some(st.clone()),
+                            })
+                            break
+                        },
+                    }
+                    candidates.push(CandidateState {
+                        fp,
+                        parent_id: NO_PARENT,
+                        state: st.clone(),
+                    })
+                }
+                if w_viol.is_some() {
+                    break
+                }
+            }
+            WorkerBatch {
+                generated: local_gen,
+                candidates: move candidates,
+                violation: move w_viol,
+            }
+        }
+
+        for b in batches {
+            generated += b.generated
+        }
+        for b in batches {
+            if b.violation is .Some(v) {
+                let tr: Vec<Vec<Val>> = match v.final_state {
+                    .Some(fs) => [fs.clone()],
+                    .None => [],
+                }
                 return CheckResult {
                     ok: false,
                     generated,
                     distinct: seen.len(),
                     depth: 1,
                     elapsed_ns: std.sys.Clock.now() - t0,
-                    violation: .Some(Violation { kind: .EvalError(e.msg), trace: [move st] }),
+                    violation: .Some(Violation {
+                        kind: v.kind.clone(),
+                        trace: move tr,
+                    }),
                 }
-            },
+            }
         }
-        if !con_ok {
-            continue
-        }
-        generated += 1
-        let fp = fp_state(st)
-        let next_id = state_fps.len().to_u32()
-        if seen.insert(fp, next_id) {
-            match try check_invariants(cm, st, mut scratch) {
-                .Ok(.Some(inv_name)) => {
-                    return CheckResult {
-                        ok: false,
-                        generated,
-                        distinct: seen.len(),
-                        depth: 1,
-                        elapsed_ns: std.sys.Clock.now() - t0,
-                        violation: .Some(Violation {
-                            kind: .Invariant(move inv_name),
-                            trace: [move st],
-                        }),
+        for b in move batches {
+            for cand in move b.candidates {
+                let next_id = state_fps.len().to_u32()
+                if seen.insert(cand.fp, next_id) {
+                    state_fps.push(cand.fp)
+                    state_parents.push(NO_PARENT)
+                    frontier.push(FrontierEntry { state: move cand.state, id: next_id })
+                    if options.max_states > 0 && seen.len() >= options.max_states {
+                        return CheckResult {
+                            ok: true,
+                            generated,
+                            distinct: seen.len(),
+                            depth: 1,
+                            elapsed_ns: std.sys.Clock.now() - t0,
+                            violation: .None,
+                        }
                     }
-                },
-                .Ok(.None) => {},
+                }
+            }
+        }
+    } else {
+        for st in move init_states {
+            let con_ok = match try check_constraints(cm, st, mut scratch) {
+                .Ok(b) => b,
                 .Err(e) => {
                     return CheckResult {
                         ok: false,
@@ -206,24 +312,58 @@ pub fn check_model(
                         distinct: seen.len(),
                         depth: 1,
                         elapsed_ns: std.sys.Clock.now() - t0,
-                        violation: .Some(Violation {
-                            kind: .EvalError(e.msg),
-                            trace: [move st],
-                        }),
+                        violation: .Some(Violation { kind: .EvalError(e.msg), trace: [move st] }),
                     }
                 },
             }
-            state_fps.push(fp)
-            state_parents.push(NO_PARENT)
-            frontier.push(FrontierEntry { state: move st, id: next_id })
-            if options.max_states > 0 && seen.len() >= options.max_states {
-                return CheckResult {
-                    ok: true,
-                    generated,
-                    distinct: seen.len(),
-                    depth: 1,
-                    elapsed_ns: std.sys.Clock.now() - t0,
-                    violation: .None,
+            if !con_ok {
+                continue
+            }
+            generated += 1
+            let fp = fp_state(st)
+            let next_id = state_fps.len().to_u32()
+            if seen.insert(fp, next_id) {
+                match try check_invariants(cm, st, mut scratch) {
+                    .Ok(.Some(inv_name)) => {
+                        return CheckResult {
+                            ok: false,
+                            generated,
+                            distinct: seen.len(),
+                            depth: 1,
+                            elapsed_ns: std.sys.Clock.now() - t0,
+                            violation: .Some(Violation {
+                                kind: .Invariant(move inv_name),
+                                trace: [move st],
+                            }),
+                        }
+                    },
+                    .Ok(.None) => {},
+                    .Err(e) => {
+                        return CheckResult {
+                            ok: false,
+                            generated,
+                            distinct: seen.len(),
+                            depth: 1,
+                            elapsed_ns: std.sys.Clock.now() - t0,
+                            violation: .Some(Violation {
+                                kind: .EvalError(e.msg),
+                                trace: [move st],
+                            }),
+                        }
+                    },
+                }
+                state_fps.push(fp)
+                state_parents.push(NO_PARENT)
+                frontier.push(FrontierEntry { state: move st, id: next_id })
+                if options.max_states > 0 && seen.len() >= options.max_states {
+                    return CheckResult {
+                        ok: true,
+                        generated,
+                        distinct: seen.len(),
+                        depth: 1,
+                        elapsed_ns: std.sys.Clock.now() - t0,
+                        violation: .None,
+                    }
                 }
             }
         }
@@ -356,7 +496,7 @@ pub fn check_model(
 
             // Power-of-two lock-free atomic dedup table for this BFS level (~25% max load)
             let level_cap: u64 = 1024
-            let target_cap = flen * 4
+            let target_cap = if flen < 16384 { flen * 8 } else { flen * 4 }
             while level_cap < target_cap {
                 level_cap = level_cap << 1
             }

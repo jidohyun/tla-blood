@@ -20,6 +20,21 @@ priv fn resolve_blood_bin() -> str needs { std.sys.Env, std.sys.Fs } {
     "blood"
 }
 
+priv fn compile_spec_files_to_aot_src(
+    spec_name: str,
+    tla_path: str,
+    cfg_path: str,
+) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, ParseError, EvalError } {
+    let m = load_module_file(tla_path)?
+    let cfg_src = std.sys.Fs.read_text(cfg_path)?
+    let c = parse_config(cfg_src)?
+    let cm = compile_module(m, c)?
+    let .Some(prog) = compile_packed(cm) else {
+        return .None
+    }
+    .Some(emit_blood_checker(prog, spec_name, cm.var_names, cm.interner))
+}
+
 priv fn compile_spec_to_aot_src(
     spec_name: str,
     tla_src: str,
@@ -394,5 +409,84 @@ NoThree == f[9] # 3
 
         // Verify dollar sign escaping in Blood string literals
         assert escape_blood_str("a$$b\"c\\d") == "\"a$$$$b\\\"c\\\\d\""
+    }
+}
+
+test "aot e2e EWD840 (N=7, 172286 distinct), GameOfLife (65536 distinct), MCBakery (655200 distinct)" {
+    provide { std.sys.Host } {
+        let .Some(ewd_src) = compile_spec_files_to_aot_src(
+            "EWD840",
+            "benchmarks/ewd840/EWD840.tla",
+            "benchmarks/ewd840/EWD840_N7.cfg",
+        )? else {
+            assert false
+            return
+        }
+        let ewd_runs = build_and_run_aot(
+            "aot-ewd840",
+            ewd_src,
+            [["-workers", "1"], ["-workers", "1"], ["-workers", "4"]],
+        )?
+        assert ewd_runs[0].exit_code == 0
+        assert ewd_runs[0].stdout.contains("172286 distinct states found, 0 states left on queue.")
+        assert ewd_runs[1].exit_code == 0
+        assert ewd_runs[2].exit_code == 0
+        assert ewd_runs[2].stdout.contains("172286 distinct states found, 0 states left on queue.")
+        std.sys.Stdio.eprintln("AOT EWD840(N=7) (warm): 1w=${ewd_runs[1].elapsed_ms}ms | 4w=${ewd_runs[2].elapsed_ms}ms")
+
+        let .Some(gol_src) = compile_spec_files_to_aot_src(
+            "GameOfLife",
+            "benchmarks/gameoflife/GameOfLife.tla",
+            "benchmarks/gameoflife/GameOfLife.cfg",
+        )? else {
+            assert false
+            return
+        }
+        let gol_runs = build_and_run_aot(
+            "aot-gameoflife",
+            gol_src,
+            [["-workers", "1"], ["-workers", "1"], ["-workers", "4"]],
+        )?
+        assert gol_runs[0].exit_code == 0
+        assert gol_runs[0].stdout.contains("131072 states generated, 65536 distinct states found, 0 states left on queue.")
+        assert gol_runs[1].exit_code == 0
+        assert gol_runs[2].exit_code == 0
+        assert gol_runs[2].stdout.contains("131072 states generated, 65536 distinct states found, 0 states left on queue.")
+        std.sys.Stdio.eprintln("AOT GameOfLife (warm): 1w=${gol_runs[1].elapsed_ms}ms | 4w=${gol_runs[2].elapsed_ms}ms")
+
+        let .Some(bak_src) = compile_spec_files_to_aot_src(
+            "MCBakery",
+            "benchmarks/bakery/MCBakery.tla",
+            "benchmarks/bakery/MCBakery.cfg",
+        )? else {
+            assert false
+            return
+        }
+        let bak_runs = build_and_run_aot(
+            "aot-mcbakery",
+            bak_src,
+            [["-workers", "1"], ["-workers", "1"], ["-workers", "4"]],
+        )?
+        assert bak_runs[0].exit_code == 0
+        assert bak_runs[0].stdout.contains("655200 distinct states found, 0 states left on queue.")
+        assert bak_runs[1].exit_code == 0
+        assert bak_runs[2].exit_code == 0
+        assert bak_runs[2].stdout.contains("655200 distinct states found, 0 states left on queue.")
+        std.sys.Stdio.eprintln("AOT MCBakery (warm): 1w=${bak_runs[1].elapsed_ms}ms | 4w=${bak_runs[2].elapsed_ms}ms")
+
+        // Verify AOT invariant-violation trace on EWD840 (TokenAlwaysBlack fails on step 2!)
+        let ewd_fail_cfg = "CONSTANTS\n  N = 3\nSPECIFICATION Spec\nCHECK_DEADLOCK FALSE\nINVARIANTS\n  TypeOK\n  TokenAlwaysBlack\n"
+        let ewd_m = load_module_file("benchmarks/ewd840/EWD840.tla")?
+        let ewd_c = parse_config(ewd_fail_cfg)?
+        let ewd_cm = compile_module(ewd_m, ewd_c)?
+        let .Some(ewd_prog) = compile_packed(ewd_cm) else {
+            assert false
+            return
+        }
+        let ewd_fail_src = emit_blood_checker(ewd_prog, "EWD840Fail", ewd_cm.var_names, ewd_cm.interner)
+        let ewd_fail_runs = build_and_run_aot("aot-ewd840-fail", ewd_fail_src, [["-workers", "1"]])?
+        assert ewd_fail_runs[0].exit_code == 12
+        assert ewd_fail_runs[0].stdout.contains("Error: Invariant TokenAlwaysBlack is violated.")
+        assert ewd_fail_runs[0].stdout.contains("/\\ tcolor = \"white\"\n")
     }
 }

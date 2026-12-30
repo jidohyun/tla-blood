@@ -15,6 +15,7 @@ priv struct VarMeta {
 /// eliminating 64-byte `PackedState` copies and register spills on every recursive call!
 priv struct ExecState {
     curr: PackedState
+    next: PackedState
     locals: [i64; 16]
     deopt: bool
 }
@@ -23,6 +24,7 @@ priv struct ExecState {
 priv fn exec_state_new() -> ExecState {
     ExecState {
         curr: PackedState.zero(),
+        next: PackedState.zero(),
         locals: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
         deopt: false,
     }
@@ -39,6 +41,7 @@ priv fn scalar_kind_bounds(kind: ScalarKind) -> (i64, i64) {
             }
         },
         .IntRange(lo, hi) => (lo, hi),
+        .BitSet(univ) => (0, packed_bitset_full_mask(univ.len()).to_i64()),
     }
 }
 
@@ -111,6 +114,7 @@ priv fn eval_arg(
         .Const(v) => v,
         .Local(slot) => st.locals[slot.to_u64()],
         .VarScalar(vi) => st.curr.words[metas[vi.to_u64()].word_idx].to_i64(),
+        .NextScalar(vi) => st.next.words[metas[vi.to_u64()].word_idx].to_i64(),
         .VarBitSet(vi) => st.curr.words[metas[vi.to_u64()].word_idx].to_i64(),
         .VarSeqLen(vi) => (st.curr.words[metas[vi.to_u64()].word_idx] & 0xff).to_i64(),
         .VarSeqHead(vi) => {
@@ -140,6 +144,23 @@ priv fn eval_arg(
                 return 0
             }
             let raw = packed_func_get_raw(st.curr, m.word_idx, k.to_u64())
+            (m.val_lo.to_u64() + raw).to_i64()
+        },
+        .NextFuncAt(vi, key_e) => {
+            let k = match prog.exprs[key_e.to_u64()] {
+                .Local(slot) => st.locals[slot.to_u64()],
+                .Const(v) => v,
+                _ => eval_pexpr(prog, metas, mut st, key_e),
+            }
+            if st.deopt {
+                return 0
+            }
+            let m = metas[vi.to_u64()]
+            if k < 0 || k.to_u64() >= m.cap_len {
+                st.deopt = true
+                return 0
+            }
+            let raw = packed_func_get_raw(st.next, m.word_idx, k.to_u64())
             (m.val_lo.to_u64() + raw).to_i64()
         },
         .LookupTable(tid, arg_e) => {
@@ -176,6 +197,7 @@ priv fn eval_pexpr(
         .Const(v) => v,
         .Local(slot) => st.locals[slot.to_u64()],
         .VarScalar(vi) => st.curr.words[metas[vi.to_u64()].word_idx].to_i64(),
+        .NextScalar(vi) => st.next.words[metas[vi.to_u64()].word_idx].to_i64(),
         .VarBitSet(vi) => st.curr.words[metas[vi.to_u64()].word_idx].to_i64(),
         .VarFuncAt(vi, key_e) => {
             let k = eval_arg(prog, metas, mut st, key_e)
@@ -188,6 +210,19 @@ priv fn eval_pexpr(
                 return 0
             }
             let raw = packed_func_get_raw(st.curr, m.word_idx, k.to_u64())
+            (m.val_lo.to_u64() + raw).to_i64()
+        },
+        .NextFuncAt(vi, key_e) => {
+            let k = eval_arg(prog, metas, mut st, key_e)
+            if st.deopt {
+                return 0
+            }
+            let m = metas[vi.to_u64()]
+            if k < 0 || k.to_u64() >= m.cap_len {
+                st.deopt = true
+                return 0
+            }
+            let raw = packed_func_get_raw(st.next, m.word_idx, k.to_u64())
             (m.val_lo.to_u64() + raw).to_i64()
         },
         .VarSeqLen(vi) => (st.curr.words[metas[vi.to_u64()].word_idx] & 0xff).to_i64(),
@@ -224,6 +259,20 @@ priv fn eval_pexpr(
             }
             let w = st.curr.words[metas[vi.to_u64()].word_idx]
             if ((w >> b.to_u64()) & 1) != 0 { 1 } else { 0 }
+        },
+        .BitMaskHas(mask_e, bit_e) => {
+            let m = eval_arg(prog, metas, mut st, mask_e)
+            if st.deopt {
+                return 0
+            }
+            let b = eval_arg(prog, metas, mut st, bit_e)
+            if st.deopt {
+                return 0
+            }
+            if b < 0 || b >= 64 {
+                return 0
+            }
+            if ((m.to_u64() >> b.to_u64()) & 1) != 0 { 1 } else { 0 }
         },
         .BitSetEqConst(vi, mask) => {
             if st.curr.words[metas[vi.to_u64()].word_idx] == mask { 1 } else { 0 }
@@ -322,6 +371,13 @@ priv fn eval_pexpr(
                         .BitOr => (lv.to_u64() | rv.to_u64()).to_i64(),
                         .BitAnd => (lv.to_u64() & rv.to_u64()).to_i64(),
                         .BitAndNot => (lv.to_u64() & (rv.to_u64() ^ 0xffffffffffffffff)).to_i64(),
+                        .BitShl => {
+                            if rv < 0 || rv >= 64 {
+                                0
+                            } else {
+                                (lv.to_u64() << rv.to_u64()).to_i64()
+                            }
+                        },
                         .And | .Or | .Implies => 0,
                     }
                 },
@@ -400,6 +456,72 @@ priv fn eval_pexpr(
             st.locals[si] = prev
             found
         },
+        .ForallDynRange(slot, lo_e, hi_e, body_e) => {
+            let lo = eval_arg(prog, metas, mut st, lo_e)
+            if st.deopt {
+                return 0
+            }
+            let hi = eval_arg(prog, metas, mut st, hi_e)
+            if st.deopt {
+                return 0
+            }
+            if lo > hi {
+                return 1
+            }
+            let si = slot.to_u64()
+            let prev = st.locals[si]
+            let x = lo
+            let ok: i64 = 1
+            loop {
+                st.locals[si] = x
+                let b = eval_arg(prog, metas, mut st, body_e)
+                if st.deopt || b == 0 {
+                    ok = 0
+                    break
+                }
+                if x == hi {
+                    break
+                }
+                x += 1
+            }
+            st.locals[si] = prev
+            ok
+        },
+        .ExistsDynRange(slot, lo_e, hi_e, body_e) => {
+            let lo = eval_arg(prog, metas, mut st, lo_e)
+            if st.deopt {
+                return 0
+            }
+            let hi = eval_arg(prog, metas, mut st, hi_e)
+            if st.deopt {
+                return 0
+            }
+            if lo > hi {
+                return 0
+            }
+            let si = slot.to_u64()
+            let prev = st.locals[si]
+            let x = lo
+            let found: i64 = 0
+            loop {
+                st.locals[si] = x
+                let b = eval_arg(prog, metas, mut st, body_e)
+                if st.deopt {
+                    found = 0
+                    break
+                }
+                if b != 0 {
+                    found = 1
+                    break
+                }
+                if x == hi {
+                    break
+                }
+                x += 1
+            }
+            st.locals[si] = prev
+            found
+        },
     }
 }
 
@@ -416,6 +538,9 @@ priv fn exec_pstep(
 ) -> bool {
     match prog.actions[action_id.to_u64()] {
         .Guard(e) => {
+            if prog.has_next_reads {
+                st.next = next
+            }
             let b = eval_arg(prog, metas, mut st, e)
             !st.deopt && b != 0
         },
@@ -466,6 +591,19 @@ priv fn exec_pstep(
                 packed_func_set_raw(mut next, m.word_idx, k, byte_val)
             }
             st.locals[si] = prev
+            true
+        },
+        .AssignFuncUnrolled(vi, val_exprs) => {
+            let m = metas[vi.to_u64()]
+            for k in 0..val_exprs.len() {
+                let v = eval_arg(prog, metas, mut st, val_exprs[k])
+                if st.deopt || v < m.val_lo || v > m.val_hi {
+                    st.deopt = true
+                    return false
+                }
+                let byte_val = v.to_u64() - m.val_lo.to_u64()
+                packed_func_set_raw(mut next, m.word_idx, k, byte_val)
+            }
             true
         },
         .AssignBitSetInsert(vi, bit_e) => {
@@ -546,7 +684,7 @@ priv fn exec_pstep(
 @inline
 priv fn is_branching_paction(a: PAction) -> bool {
     match a {
-        .Seq(_) | .Choice(_) | .ExistsRange(_, _, _, _) | .ExistsTwo(_, _, _, _) | .If(_, _, _) | .LetBind(_, _, _) => true,
+        .Seq(_) | .Choice(_) | .ExistsRange(_, _, _, _) | .ExistsDynRange(_, _, _, _) | .ExistsTwo(_, _, _, _) | .If(_, _, _) | .LetBind(_, _, _) => true,
         _ => false,
     }
 }
@@ -595,12 +733,18 @@ priv fn exec_paction_fresh(
             // All leading guards passed! Copy `st.curr` ONCE and execute mutations.
             let cur_next = st.curr
             while idx < n - 1 {
+                if prog.has_next_reads {
+                    st.next = cur_next
+                }
                 if !exec_pstep(prog, metas, mut st, mut cur_next, steps[idx]) {
                     return
                 }
                 idx += 1
             }
             let last_id = steps[n - 1]
+            if prog.has_next_reads {
+                st.next = cur_next
+            }
             if is_branching_paction(prog.actions[last_id.to_u64()]) {
                 exec_paction_dirty(prog, metas, mut st, cur_next, last_id, mut out)
             } else if exec_pstep(prog, metas, mut st, mut cur_next, last_id) {
@@ -616,6 +760,30 @@ priv fn exec_paction_fresh(
             }
         },
         .ExistsRange(slot, lo, hi, body) => {
+            if lo <= hi {
+                let si = slot.to_u64()
+                let prev = st.locals[si]
+                let x = lo
+                loop {
+                    st.locals[si] = x
+                    exec_paction_fresh(prog, metas, mut st, body, mut out)
+                    if st.deopt || x == hi {
+                        break
+                    }
+                    x += 1
+                }
+                st.locals[si] = prev
+            }
+        },
+        .ExistsDynRange(slot, lo_e, hi_e, body) => {
+            let lo = eval_arg(prog, metas, mut st, lo_e)
+            if st.deopt {
+                return
+            }
+            let hi = eval_arg(prog, metas, mut st, hi_e)
+            if st.deopt {
+                return
+            }
             if lo <= hi {
                 let si = slot.to_u64()
                 let prev = st.locals[si]
@@ -697,6 +865,9 @@ priv fn exec_paction_dirty(
     action_id: u32,
     mut out: Vec<PackedState>,
 ) {
+    if prog.has_next_reads {
+        st.next = next
+    }
     match prog.actions[action_id.to_u64()] {
         .Seq(steps) => {
             let n = steps.len()
@@ -706,11 +877,17 @@ priv fn exec_paction_dirty(
             }
             let cur_next = next
             for i in 0..(n - 1) {
+                if prog.has_next_reads {
+                    st.next = cur_next
+                }
                 if !exec_pstep(prog, metas, mut st, mut cur_next, steps[i]) {
                     return
                 }
             }
             let last_id = steps[n - 1]
+            if prog.has_next_reads {
+                st.next = cur_next
+            }
             if is_branching_paction(prog.actions[last_id.to_u64()]) {
                 exec_paction_dirty(prog, metas, mut st, cur_next, last_id, mut out)
             } else if exec_pstep(prog, metas, mut st, mut cur_next, last_id) {
@@ -726,6 +903,30 @@ priv fn exec_paction_dirty(
             }
         },
         .ExistsRange(slot, lo, hi, body) => {
+            if lo <= hi {
+                let si = slot.to_u64()
+                let prev = st.locals[si]
+                let x = lo
+                loop {
+                    st.locals[si] = x
+                    exec_paction_dirty(prog, metas, mut st, next, body, mut out)
+                    if st.deopt || x == hi {
+                        break
+                    }
+                    x += 1
+                }
+                st.locals[si] = prev
+            }
+        },
+        .ExistsDynRange(slot, lo_e, hi_e, body) => {
+            let lo = eval_arg(prog, metas, mut st, lo_e)
+            if st.deopt {
+                return
+            }
+            let hi = eval_arg(prog, metas, mut st, hi_e)
+            if st.deopt {
+                return
+            }
             if lo <= hi {
                 let si = slot.to_u64()
                 let prev = st.locals[si]
@@ -801,7 +1002,24 @@ priv fn exec_paction(
     mut out: Vec<PackedState>,
 ) {
     st.curr = curr
+    if prog.has_next_reads {
+        st.next = curr
+    }
     exec_paction_fresh(prog, metas, mut st, prog.next_action, mut out)
+}
+
+/// Evaluates a single boolean `PExpr` (e.g. an init-state filter) on `state`.
+@inline
+priv fn eval_packed_pred(
+    prog: PackedProgram,
+    metas: [VarMeta],
+    state: PackedState,
+    expr_id: u32,
+    mut st: ExecState,
+) -> bool {
+    st.curr = state
+    let b = eval_arg(prog, metas, mut st, expr_id)
+    !st.deopt && b != 0
 }
 
 /// Evaluates all packed `CONSTRAINT`s on `state`. Returns `true` iff every constraint holds.

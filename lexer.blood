@@ -28,11 +28,37 @@ priv enum TokKind {
     KwAssume
     KwTheorem
     KwRecursive
+    KwInstance
+    KwWith
+    KwProof
+    KwBy
+    KwObvious
+    KwOmitted
+    KwQed
+    KwUse
+    KwHide
+    KwDefine
+    KwSuffices
+    KwPick
+    KwHave
+    KwTake
+    KwWitness
+    KwProve
+    KwNew
+    KwDef
+    KwDefs
+    KwOnly
+    KwWf
+    KwSf
     Ident
     Int
     Str
     DefEq
     Box
+    Diamond
+    LeadsTo
+    LeftArrow
+    DoubleColon
     And
     Or
     Not
@@ -55,6 +81,8 @@ priv enum TokKind {
     Cup
     Cap
     SetMinus
+    Cross
+    UserInfix
     Div
     Concat
     Exists
@@ -127,8 +155,28 @@ priv fn keyword_kind(s: str) -> TokKind {
     if s == "TRUE" { return .KwTrue }
     if s == "FALSE" { return .KwFalse }
     if s == "ASSUME" || s == "ASSUMPTION" || s == "AXIOM" { return .KwAssume }
-    if s == "THEOREM" { return .KwTheorem }
+    if s == "THEOREM" || s == "LEMMA" || s == "COROLLARY" || s == "PROPOSITION" { return .KwTheorem }
     if s == "RECURSIVE" { return .KwRecursive }
+    if s == "INSTANCE" { return .KwInstance }
+    if s == "WITH" { return .KwWith }
+    if s == "PROOF" { return .KwProof }
+    if s == "BY" { return .KwBy }
+    if s == "OBVIOUS" { return .KwObvious }
+    if s == "OMITTED" { return .KwOmitted }
+    if s == "QED" { return .KwQed }
+    if s == "USE" { return .KwUse }
+    if s == "HIDE" { return .KwHide }
+    if s == "DEFINE" { return .KwDefine }
+    if s == "SUFFICES" { return .KwSuffices }
+    if s == "PICK" { return .KwPick }
+    if s == "HAVE" { return .KwHave }
+    if s == "TAKE" { return .KwTake }
+    if s == "WITNESS" { return .KwWitness }
+    if s == "PROVE" { return .KwProve }
+    if s == "NEW" { return .KwNew }
+    if s == "DEF" { return .KwDef }
+    if s == "DEFS" { return .KwDefs }
+    if s == "ONLY" { return .KwOnly }
     .Ident
 }
 
@@ -138,6 +186,7 @@ priv fn backslash_word_kind(word: str) -> Option<TokKind> {
     if word == "subseteq" { return .Some(.Subseteq) }
     if word == "cup" || word == "union" { return .Some(.Cup) }
     if word == "cap" || word == "intersect" { return .Some(.Cap) }
+    if word == "X" || word == "times" { return .Some(.Cross) }
     if word == "div" { return .Some(.Div) }
     if word == "o" || word == "circ" { return .Some(.Concat) }
     if word == "E" || word == "exists" { return .Some(.Exists) }
@@ -297,6 +346,17 @@ priv fn lex_tla(src: str) -> Vec<Token> fails { ParseError } {
             continue
         }
 
+        // Fairness prefixes: WF_ / SF_ (e.g., WF_vars(Action), SF_<<x,y>>(Action))
+        if (b == 'W' || b == 'S') && i + 2 < n && src.byte(i + 1) == 'F' && src.byte(i + 2) == '_' {
+            let kind = if b == 'W' { TokKind.KwWf } else { TokKind.KwSf }
+            let text = if b == 'W' { "WF_" } else { "SF_" }
+            i += 3
+            col += 3
+            tokens.push(make_tok(kind, text, 0, tline, tcol))
+            prev_kind = kind
+            continue
+        }
+
         // Identifier or keyword (or standalone underscore)
         if is_ident_start(b) {
             let start = i
@@ -336,7 +396,10 @@ priv fn lex_tla(src: str) -> Vec<Token> fails { ParseError } {
                     prev_kind = bk
                     continue
                 }
-                fail ParseError.new("unknown backslash operator: \\$wowned", tline, tcol)
+                // User-defined or symbolic backslash infix operator (e.g., \prec, \succ, \oplus)
+                tokens.push(Token { kind: .UserInfix, text: "\\$wowned", int_val: 0, line: tline, col: tcol })
+                prev_kind = .UserInfix
+                continue
             }
             i += 1
             col += 1
@@ -437,13 +500,27 @@ priv fn lex_tla(src: str) -> Vec<Token> fails { ParseError } {
             continue
         }
 
-        // Less-than operators: <=>, <=, <<, <
+        // Less-than operators: <=>, <>, <-, <=, <<, <
         if b == '<' {
             if i + 2 < n && src.byte(i + 1) == '=' && src.byte(i + 2) == '>' {
                 i += 3
                 col += 3
                 tokens.push(make_tok(.Iff, "<=>", 0, tline, tcol))
                 prev_kind = .Iff
+                continue
+            }
+            if i + 1 < n && src.byte(i + 1) == '>' {
+                i += 2
+                col += 2
+                tokens.push(make_tok(.Diamond, "<>", 0, tline, tcol))
+                prev_kind = .Diamond
+                continue
+            }
+            if i + 1 < n && src.byte(i + 1) == '-' {
+                i += 2
+                col += 2
+                tokens.push(make_tok(.LeftArrow, "<-", 0, tline, tcol))
+                prev_kind = .LeftArrow
                 continue
             }
             if i + 1 < n && src.byte(i + 1) == '=' {
@@ -569,6 +646,13 @@ priv fn lex_tla(src: str) -> Vec<Token> fails { ParseError } {
             continue
         }
         if b == ':' {
+            if i + 1 < n && src.byte(i + 1) == ':' {
+                i += 2
+                col += 2
+                tokens.push(make_tok(.DoubleColon, "::", 0, tline, tcol))
+                prev_kind = .DoubleColon
+                continue
+            }
             i += 1; col += 1
             tokens.push(make_tok(.Colon, ":", 0, tline, tcol))
             prev_kind = .Colon
@@ -581,6 +665,13 @@ priv fn lex_tla(src: str) -> Vec<Token> fails { ParseError } {
             continue
         }
         if b == '~' {
+            if i + 1 < n && src.byte(i + 1) == '>' {
+                i += 2
+                col += 2
+                tokens.push(make_tok(.LeadsTo, "~>", 0, tline, tcol))
+                prev_kind = .LeadsTo
+                continue
+            }
             i += 1; col += 1
             tokens.push(make_tok(.Not, "~", 0, tline, tcol))
             prev_kind = .Not

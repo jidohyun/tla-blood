@@ -419,6 +419,14 @@ priv fn run_trace_validation(
     }
 }
 
+priv fn properties_notice(config: Config) -> Option<str> {
+    if !config.properties.is_empty() {
+        .Some("Note: temporal PROPERTIES are not yet checked; verifying safety INVARIANTS only.")
+    } else {
+        .None
+    }
+}
+
 priv fn run_cli(
     args: [str],
 ) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Process, std.tasks.Tasks } {
@@ -435,13 +443,17 @@ priv fn run_cli(
         return 0
     }
 
-    let spec_src = std.sys.Fs.read_text(cli.spec_path) catch {
+    let module = load_module_file(cli.spec_path) catch {
         std.sys.IoError { .. } => {
             std.sys.Stdio.eprintln("Error: failed to read spec file '${cli.spec_path}'")
             return 1
         }
         std.Malformed { .. } => {
             std.sys.Stdio.eprintln("Error: spec file '${cli.spec_path}' is not valid UTF-8")
+            return 1
+        }
+        ParseError { msg, line, col } => {
+            std.sys.Stdio.eprintln("Error: parse error in ${cli.spec_path}:$line:$col: $msg")
             return 1
         }
     }
@@ -458,13 +470,6 @@ priv fn run_cli(
         }
     }
 
-    let module = parse_module(spec_src) catch {
-        ParseError { msg, line, col } => {
-            std.sys.Stdio.eprintln("Error: parse error in ${cli.spec_path}:$line:$col: $msg")
-            return 1
-        }
-    }
-
     let config = parse_config(cfg_src) catch {
         ParseError { msg, line, col } => {
             std.sys.Stdio.eprintln("Error: config parse error in $cfg_path:$line:$col: $msg")
@@ -472,11 +477,17 @@ priv fn run_cli(
         }
     }
 
+    let prop_notice = properties_notice(config)
+
     let cm = compile_module(module, config) catch {
         EvalError { msg } => {
             std.sys.Stdio.eprintln("Error: $msg")
             return 1
         }
+    }
+
+    if prop_notice is .Some(note) {
+        std.sys.Stdio.eprintln(note)
     }
 
     let check_deadlock = match cli.deadlock_override {
@@ -636,4 +647,22 @@ test "cli_format_trace" {
     let text = format_trace(trace, ["x", "item"], interner)
     assert text.contains("State 1: <Initial predicate>\n/\\ x = 0\n/\\ item = a\n")
     assert text.contains("State 2: <Action>\n/\\ x = 1\n/\\ item = a\n")
+}
+
+test "cli_properties_notice_and_multimodule" {
+    provide { std.sys.Host } {
+        let ewd_cfg = parse_config(std.sys.Fs.read_text("benchmarks/ewd840/EWD840.cfg")?)?
+        assert properties_notice(ewd_cfg) == .Some(
+            "Note: temporal PROPERTIES are not yet checked; verifying safety INVARIANTS only.",
+        )
+
+        let ewd_n7_cfg = parse_config(std.sys.Fs.read_text("benchmarks/ewd840/EWD840_N7.cfg")?)?
+        assert properties_notice(ewd_n7_cfg).is_none()
+
+        let bakery_mod = load_module_file("benchmarks/bakery/MCBakery.tla")?
+        let bakery_cfg = parse_config(std.sys.Fs.read_text("benchmarks/bakery/MCBakery.cfg")?)?
+        assert properties_notice(bakery_cfg).is_none()
+        let cm = compile_module(bakery_mod, bakery_cfg)?
+        assert cm.var_names.len() == 6
+    }
 }

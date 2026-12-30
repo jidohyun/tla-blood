@@ -474,14 +474,284 @@ test "inline junctions, parenthesized bullets, IF/LET inside bullets, CASE, mult
     }
 
     let .Some(dd) = find_def(m, "D") else { assert false; return }
-    assert dd.body is .If(_, _, _)
+    match dd.body {
+        .Case(arms, other) => {
+            assert arms.len() == 2
+            assert other.is_some()
+        }
+        _ => { assert false }
+    }
 
     let .Some(de) = find_def(m, "E") else { assert false; return }
     match de.body {
         .Exists(bounds, _) => {
             assert bounds.len() == 2
             assert bounds[0].names.len() == 2
+            assert !bounds[0].is_tuple
             assert bounds[1].names.len() == 1
+        }
+        _ => { assert false }
+    }
+}
+
+test "parse GameOfLife.tla and GameOfLife.cfg" {
+    provide { std.sys.Host } {
+        let m = load_module_file("benchmarks/gameoflife/GameOfLife.tla")?
+        assert m.name == "GameOfLife"
+        assert m.constants.len() == 1
+        assert m.constants[0] == "N"
+        assert m.variables.len() == 1
+        assert m.variables[0] == "grid"
+        assert m.assumes.len() == 1
+
+        let .Some(sum_def) = find_def(m, "Sum") else { assert false; return }
+        assert sum_def.params.len() == 2
+        assert sum_def.params[0] == "f"
+        assert sum_def.params[1] == "S"
+
+        let .Some(sc_def) = find_def(m, "sc") else { assert false; return }
+        assert sc_def.params.is_empty()
+        match sc_def.body {
+            .FuncLit(bounds, body) => {
+                assert bounds.len() == 1
+                assert bounds[0].is_tuple
+                assert bounds[0].names.len() == 2
+                assert bounds[0].names[0] == "x"
+                assert bounds[0].names[1] == "y"
+                assert bounds[0].domain.view() is .Bin(.Cross, _, _)
+                match body.view() {
+                    .Case(arms, other) => {
+                        assert arms.len() == 1
+                        assert count_bin_chain(arms[0].cond, .Or) == 5
+                        assert arms[0].val == .IntLit(0)
+                        assert other.is_some()
+                    }
+                    _ => { assert false }
+                }
+            }
+            _ => { assert false }
+        }
+
+        let .Some(score_def) = find_def(m, "score") else { assert false; return }
+        assert score_def.params.len() == 1
+        match score_def.body {
+            .Let(defs, body) => {
+                assert defs.len() == 2
+                assert defs[0].name == "nbrs"
+                assert defs[1].name == "points"
+                match defs[1].body {
+                    .SetMap(_, bounds) => {
+                        assert bounds.len() == 1
+                        assert bounds[0].is_tuple
+                        assert bounds[0].names == ["x", "y"]
+                    }
+                    _ => { assert false }
+                }
+                assert body.view() == .Call("Sum", [.Ident("sc"), .Ident("points")])
+            }
+            _ => { assert false }
+        }
+
+        let cfg_src = std.sys.Fs.read_text("benchmarks/gameoflife/GameOfLife.cfg")?
+        let cfg = parse_config(cfg_src)?
+        assert cfg.specification == .Some("Spec")
+        assert cfg.constants.len() == 1
+        assert cfg.constants[0] == ConstAssign { name: "N", value: .Int(4) }
+        assert cfg.invariants.len() == 1
+        assert cfg.invariants[0] == "TypeOK"
+    }
+}
+
+test "parse EWD840.tla, SyncTerminationDetection.tla, and EWD840.cfg" {
+    provide { std.sys.Host } {
+        let sync_src = std.sys.Fs.read_text("benchmarks/ewd840/SyncTerminationDetection.tla")?
+        let sync_m = parse_module(sync_src)?
+        assert sync_m.name == "SyncTerminationDetection"
+        assert find_def(sync_m, "Spec").is_some()
+        assert find_def(sync_m, "Quiescence").is_some()
+
+        let m = load_module_file("benchmarks/ewd840/EWD840.tla")?
+        assert m.name == "EWD840"
+        assert m.constants == ["N"]
+        assert m.variables == ["active", "color", "tpos", "tcolor"]
+        assert m.assumes.len() == 1
+        assert m.instances.len() == 1
+        assert m.instances[0] == InstanceDecl { alias: .Some("TD"), module_name: "SyncTerminationDetection" }
+
+        assert find_def(m, "TypeOK").is_some()
+        assert find_def(m, "Init").is_some()
+        assert find_def(m, "Next").is_some()
+        let .Some(spec_def) = find_def(m, "Spec") else { assert false; return }
+        assert count_bin_chain(spec_def.body, .And) == 3
+        assert find_def(m, "TerminationDetection").is_some()
+        assert find_def(m, "Liveness").is_some()
+        assert find_def(m, "FalseLiveness").is_some()
+        assert find_def(m, "AllNodesTerminateIfNoMessages").is_some()
+        let .Some(td_spec) = find_def(m, "TD!Spec") else { assert false; return }
+        assert td_spec.body == .TemporalStub
+        let .Some(tdspec) = find_def(m, "TDSpec") else { assert false; return }
+        assert tdspec.body == .Ident("TD!Spec")
+
+        // Inv uses P0::, P1::, P2:: labels across a 3-way disjunction
+        let .Some(inv_def) = find_def(m, "Inv") else { assert false; return }
+        assert count_bin_chain(inv_def.body, .Or) == 3
+
+        let cfg_src = std.sys.Fs.read_text("benchmarks/ewd840/EWD840.cfg")?
+        let cfg = parse_config(cfg_src)?
+        assert cfg.specification == .Some("Spec")
+        assert !cfg.check_deadlock
+        assert cfg.constants.len() == 1
+        assert cfg.constants[0] == ConstAssign { name: "N", value: .Int(3) }
+        assert cfg.invariants == ["TypeOK", "TerminationDetection", "Inv"]
+        assert cfg.properties == ["Liveness", "TDSpec"]
+    }
+}
+
+test "parse MCBakery.tla + Bakery.tla and MCBakery.cfg" {
+    provide { std.sys.Host } {
+        let m = load_module_file("benchmarks/bakery/MCBakery.tla")?
+        assert m.name == "MCBakery"
+        assert m.constants == ["N", "MaxNat"]
+        assert m.variables == ["num", "flag", "pc", "unchecked", "max", "nxt"]
+
+        // User-defined infix operator: a \prec b == ...
+        let .Some(prec_def) = find_def(m, "\\prec") else { assert false; return }
+        assert prec_def.params == ["a", "b"]
+
+        // Definitions before AND after both TLAPS THEOREM proofs must be present
+        assert find_def(m, "Init").is_some()
+        assert find_def(m, "Next").is_some()
+        assert find_def(m, "Spec").is_some()
+        assert find_def(m, "MutualExclusion").is_some()
+        assert find_def(m, "TypeOK").is_some()
+        assert find_def(m, "Before").is_some()
+        let .Some(iinv_def) = find_def(m, "IInv") else { assert false; return }
+        match iinv_def.body {
+            .Forall(bounds, body) => {
+                assert bounds.len() == 1
+                assert count_bin_chain(body.view(), .And) == 7
+            }
+            _ => { assert false }
+        }
+        assert find_def(m, "Inv").is_some()
+        assert find_def(m, "Trying").is_some()
+        assert find_def(m, "DeadlockFree").is_some()
+        assert find_def(m, "StarvationFree").is_some()
+        let .Some(ispec_def) = find_def(m, "ISpec") else { assert false; return }
+        assert ispec_def.body == .Bin(
+            .And,
+            Box.new(.Ident("Inv")),
+            Box.new(.BoxAction(Box.new(.Ident("Next")), Box.new(.Ident("vars"))))
+        )
+        assert find_def(m, "NatOverride").is_some()
+
+        let cfg_src = std.sys.Fs.read_text("benchmarks/bakery/MCBakery.cfg")?
+        let cfg = parse_config(cfg_src)?
+        assert cfg.specification == .Some("ISpec")
+        assert !cfg.check_deadlock
+        assert cfg.constants.len() == 2
+        assert cfg.constants[0] == ConstAssign { name: "N", value: .Int(2) }
+        assert cfg.constants[1] == ConstAssign { name: "MaxNat", value: .Int(2) }
+        assert cfg.overrides.len() == 1
+        assert cfg.overrides[0] == OpOverride { target: "Nat", replacement: "NatOverride" }
+        assert cfg.invariants == ["MutualExclusion", "TypeOK", "Inv"]
+        assert cfg.properties.is_empty()
+    }
+}
+
+test "parse PaxosCommit.tla and PaxosCommit.cfg" {
+    provide { std.sys.Host } {
+        let m = load_module_file("benchmarks/paxoscommit/PaxosCommit.tla")?
+        assert m.name == "PaxosCommit"
+        assert m.constants == ["RM", "Acceptor", "Majority", "Ballot"]
+        assert m.variables == ["rmState", "aState", "msgs"]
+        assert m.assumes.len() == 1
+        assert m.instances.len() == 1
+        assert m.instances[0] == InstanceDecl { alias: .Some("TC"), module_name: "TCommit" }
+
+        // Maximum(S) uses recursive LET Max[T \in SUBSET S] == ... Max[T \ {n}]
+        let .Some(max_def) = find_def(m, "Maximum") else { assert false; return }
+        assert max_def.params == ["S"]
+        match max_def.body {
+            .Let(defs, body) => {
+                assert defs.len() == 1
+                assert defs[0].name == "Max"
+                assert defs[0].params.is_empty()
+                match defs[0].body {
+                    .RecFunc(fname, bounds, _) => {
+                        assert fname == "Max"
+                        assert bounds.len() == 1
+                        assert !bounds[0].is_tuple
+                        assert bounds[0].names == ["T"]
+                    }
+                    _ => { assert false }
+                }
+                assert body.view() == .FuncApply(Box.new(.Ident("Max")), [.Ident("S")])
+            }
+            _ => { assert false }
+        }
+
+        assert find_def(m, "Message").is_some()
+        assert find_def(m, "PCTypeOK").is_some()
+        assert find_def(m, "PCInit").is_some()
+        assert find_def(m, "Phase1b").is_some()
+        assert find_def(m, "Phase2b").is_some()
+        let .Some(p2a_def) = find_def(m, "Phase2a") else { assert false; return }
+        assert count_bin_chain(p2a_def.body, .And) == 3
+        assert find_def(m, "Decide").is_some()
+        let .Some(pcnext_def) = find_def(m, "PCNext") else { assert false; return }
+        assert count_bin_chain(pcnext_def.body, .Or) == 4
+        let .Some(pcspec_def) = find_def(m, "PCSpec") else { assert false; return }
+        assert pcspec_def.body == .Bin(
+            .And,
+            Box.new(.Ident("PCInit")),
+            Box.new(.BoxAction(
+                Box.new(.Ident("PCNext")),
+                Box.new(.Tuple([.Ident("rmState"), .Ident("aState"), .Ident("msgs")]))
+            ))
+        )
+
+        let cfg_src = std.sys.Fs.read_text("benchmarks/paxoscommit/PaxosCommit.cfg")?
+        let cfg = parse_config(cfg_src)?
+        assert cfg.specification == .Some("PCSpec")
+        assert cfg.invariants == ["PCTypeOK"]
+        assert cfg.constants.len() == 4
+        assert cfg.constants[2].name == "Majority"
+        assert cfg.constants[2].value == .Set([
+            .Set([.ModelVal("a1"), .ModelVal("a2")]),
+            .Set([.ModelVal("a1"), .ModelVal("a3")]),
+            .Set([.ModelVal("a2"), .ModelVal("a3")]),
+        ])
+    }
+}
+
+test "R4 syntax: Cross, user infix, multi-arg FuncApply, nested EXCEPT ![a][b].c" {
+    let cross_e = parse_expr("A \\X B \\times C")?
+    match cross_e {
+        .Bin(.Cross, lhs, _) => {
+            assert lhs.view() is .Bin(.Cross, _, _)
+        }
+        _ => { assert false }
+    }
+
+    let prec_e = parse_expr("<<a, b>> \\prec <<c, d>>")?
+    assert prec_e == .Call("\\prec", [
+        .Tuple([.Ident("a"), .Ident("b")]),
+        .Tuple([.Ident("c"), .Ident("d")]),
+    ])
+
+    let multi_apply = parse_expr("f[a, b]")?
+    assert multi_apply == .FuncApply(Box.new(.Ident("f")), [.Ident("a"), .Ident("b")])
+
+    let nested_ex = parse_expr("[aState EXCEPT ![m.ins][acc].mbal = m.bal]")?
+    match nested_ex {
+        .Except(base, updates) => {
+            assert base.view() == .Ident("aState")
+            assert updates.len() == 1
+            assert updates[0].path.len() == 3
+            assert updates[0].path[0] == .Index([.FieldAccess(Box.new(.Ident("m")), "ins")])
+            assert updates[0].path[1] == .Index([.Ident("acc")])
+            assert updates[0].path[2] == .Field("mbal")
         }
         _ => { assert false }
     }

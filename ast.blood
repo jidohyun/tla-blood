@@ -53,12 +53,20 @@ pub enum BinOp {
     Mul
     Div
     Mod
+    Cross
 }
 
 @derive(Eq)
 pub struct QuantBound {
     pub names: Vec<str>
     pub domain: Box<Expr>
+    pub is_tuple: bool = false
+}
+
+@derive(Eq)
+pub struct CaseArm {
+    pub cond: Expr
+    pub val: Expr
 }
 
 @derive(Eq)
@@ -115,6 +123,15 @@ pub enum Expr {
     Call(str, Vec<Expr>)
     UnchangedExpr(Box<Expr>)
     BoxAction(Box<Expr>, Box<Expr>)
+    Case(Vec<CaseArm>, Option<Box<Expr>>)
+    RecFunc(str, Vec<QuantBound>, Box<Expr>)
+    TemporalStub
+}
+
+@derive(Eq)
+pub struct InstanceDecl {
+    pub alias: Option<str>
+    pub module_name: str
 }
 
 @derive(Eq)
@@ -124,6 +141,8 @@ pub struct Module {
     pub constants: Vec<str>
     pub variables: Vec<str>
     pub defs: Vec<OpDef>
+    pub assumes: Vec<Expr> = []
+    pub instances: Vec<InstanceDecl> = []
 }
 
 @derive(Eq)
@@ -142,6 +161,12 @@ pub struct ConstAssign {
 }
 
 @derive(Eq)
+pub struct OpOverride {
+    pub target: str
+    pub replacement: str
+}
+
+@derive(Eq)
 pub struct Config {
     pub specification: Option<str>
     pub init: Option<str>
@@ -150,4 +175,6 @@ pub struct Config {
     pub invariants: Vec<str>
     pub constraints: Vec<str>
     pub check_deadlock: bool = true
+    pub overrides: Vec<OpOverride> = []
+    pub properties: Vec<str> = []
 }
