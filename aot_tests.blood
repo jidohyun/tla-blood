@@ -123,7 +123,7 @@ priv fn build_and_run_aot(
                     AotRunResult { exit_code: 255, stdout: "", stderr: "", elapsed_ms: 0 }
                 }
             }
-            if lint_res.exit_code != 0 && failed_msg.is_empty() {
+            if (lint_res.exit_code != 0 || !lint_res.stdout.contains("0 lint findings")) && failed_msg.is_empty() {
                 failed_msg = "blood lint failed (${lint_res.exit_code}):\n${lint_res.stdout}\n${lint_res.stderr}"
             }
         }
@@ -488,5 +488,60 @@ test "aot e2e EWD840 (N=7, 172286 distinct), GameOfLife (65536 distinct), MCBake
         assert ewd_fail_runs[0].exit_code == 12
         assert ewd_fail_runs[0].stdout.contains("Error: Invariant TokenAlwaysBlack is violated.")
         assert ewd_fail_runs[0].stdout.contains("/\\ tcolor = \"white\"\n")
+    }
+}
+
+test "aot e2e PaxosCommit (1321761 distinct / 16375079 generated, 5 words = 40B, 1w and 4w)" {
+    provide { std.sys.Host } {
+        let .Some(pc_src) = compile_spec_files_to_aot_src(
+            "PaxosCommit",
+            "benchmarks/paxoscommit/PaxosCommit.tla",
+            "benchmarks/paxoscommit/PaxosCommit.cfg",
+        )? else {
+            assert false
+            return
+        }
+        assert pc_src.contains("w4: u64")
+        assert !pc_src.contains("w5: u64")
+        // PCTypeOK is proven by packed write guards and folded away completely!
+        assert !pc_src.contains("\"PCTypeOK\"")
+        let pc_runs = build_and_run_aot(
+            "aot-paxoscommit",
+            pc_src,
+            [["-workers", "1"], ["-workers", "4"], ["-workers", "4"]],
+        )?
+        assert pc_runs[0].exit_code == 0
+        assert pc_runs[0].stdout.contains("16375079 states generated, 1321761 distinct states found, 0 states left on queue.")
+        assert pc_runs[1].exit_code == 0
+        assert pc_runs[1].stdout.contains("16375079 states generated, 1321761 distinct states found, 0 states left on queue.")
+        assert pc_runs[2].exit_code == 0
+        std.sys.Stdio.eprintln("AOT PaxosCommit (5w/40B): 1w=${pc_runs[0].elapsed_ms}ms | 4w=${pc_runs[2].elapsed_ms}ms")
+    }
+}
+
+test "aot e2e MCLamportMutex (724274 distinct / 2496351 generated, 14 words, 1w and 4w)" {
+    provide { std.sys.Host } {
+        let .Some(lm_src) = compile_spec_files_to_aot_src(
+            "MCLamportMutex",
+            "benchmarks/lamportmutex/MCLamportMutex.tla",
+            "benchmarks/lamportmutex/MCLamportMutex.cfg",
+        )? else {
+            assert false
+            return
+        }
+        assert lm_src.contains("w13: u64")
+        assert !lm_src.contains("w14: u64")
+        assert !lm_src.contains("\"TypeOK\"")
+        let lm_runs = build_and_run_aot(
+            "aot-lamportmutex",
+            lm_src,
+            [["-workers", "1"], ["-workers", "4"], ["-workers", "4"]],
+        )?
+        assert lm_runs[0].exit_code == 0
+        assert lm_runs[0].stdout.contains("2496351 states generated, 724274 distinct states found, 0 states left on queue.")
+        assert lm_runs[1].exit_code == 0
+        assert lm_runs[1].stdout.contains("2496351 states generated, 724274 distinct states found, 0 states left on queue.")
+        assert lm_runs[2].exit_code == 0
+        std.sys.Stdio.eprintln("AOT MCLamportMutex (14w/112B): 1w=${lm_runs[0].elapsed_ms}ms | 4w=${lm_runs[2].elapsed_ms}ms")
     }
 }

@@ -1,7 +1,16 @@
 namespace tla_blood
 
-/// Precomputed variable metadata used during AOT Blood code generation.
+/// Precomputed field metadata for `NestedFuncRecord` during AOT code generation.
 @derive(Copy)
+priv struct AotFieldMeta {
+    byte_offset: u64
+    bit_shift: u64
+    bit_mask: u64
+    val_lo: i64
+    val_hi: i64
+}
+
+/// Precomputed variable metadata used during AOT Blood code generation.
 priv struct AotVarMeta {
     word_idx: u64
     num_words: u64
@@ -9,6 +18,15 @@ priv struct AotVarMeta {
     val_lo: i64
     val_hi: i64
     full_mask: u64
+    len1: u64
+    len2: u64
+    bytes_per_rec: u64
+    field_base: u64
+}
+
+priv struct AotMetas {
+    vars: Vec<AotVarMeta>
+    rec_fields: Vec<AotFieldMeta>
 }
 
 /// Static usage summary for a `PackedProgram` so the emitted `.blood` file
@@ -75,81 +93,177 @@ priv fn aot_scalar_bounds(kind: ScalarKind) -> (i64, i64) {
     }
 }
 
-priv fn build_aot_var_metas(layout: PackedLayout) -> Vec<AotVarMeta> {
-    let metas: Vec<AotVarMeta> = Vec.with_capacity(layout.vars.len())
+priv fn build_aot_var_metas(layout: PackedLayout) -> AotMetas {
+    let vars: Vec<AotVarMeta> = Vec.with_capacity(layout.vars.len())
+    let rec_fields: Vec<AotFieldMeta> = []
     for v in layout.vars {
         match v {
             .Scalar { kind, word_idx } => {
                 let (lo, hi) = aot_scalar_bounds(kind)
-                metas.push(AotVarMeta {
+                vars.push(AotVarMeta {
                     word_idx,
                     num_words: 1,
                     cap_len: 0,
                     val_lo: lo,
                     val_hi: hi,
                     full_mask: 0,
+                    len1: 0,
+                    len2: 0,
+                    bytes_per_rec: 0,
+                    field_base: 0,
                 })
             },
-            .BitSet { universe, word_idx } => {
+            .BitSet { universe, word_idx, num_words } => {
                 let ulen = universe.len()
-                metas.push(AotVarMeta {
+                vars.push(AotVarMeta {
                     word_idx,
-                    num_words: 1,
+                    num_words,
                     cap_len: ulen,
                     val_lo: 0,
                     val_hi: 0,
-                    full_mask: packed_bitset_full_mask(ulen),
+                    full_mask: if num_words == 1 { packed_bitset_full_mask(ulen) } else { 0 },
+                    len1: 0,
+                    len2: 0,
+                    bytes_per_rec: 0,
+                    field_base: 0,
                 })
             },
             .DenseFunc { domain: _, domain_kind: _, range, word_idx, num_words, len } => {
                 let (lo, hi) = aot_scalar_bounds(range)
-                metas.push(AotVarMeta {
+                vars.push(AotVarMeta {
                     word_idx,
                     num_words,
                     cap_len: len,
                     val_lo: lo,
                     val_hi: hi,
                     full_mask: 0,
+                    len1: 0,
+                    len2: 0,
+                    bytes_per_rec: 0,
+                    field_base: 0,
                 })
             },
-            .BoundedSeq { elem_universe: _, elem_kind, max_len: _, cap_len, word_idx, num_words } => {
+            .NestedFuncScalar { dom1: _, dom1_kind: _, dom2: _, dom2_kind: _, range, word_idx, num_words, len1, len2 } => {
+                let (lo, hi) = aot_scalar_bounds(range)
+                vars.push(AotVarMeta {
+                    word_idx,
+                    num_words,
+                    cap_len: len1 * len2,
+                    val_lo: lo,
+                    val_hi: hi,
+                    full_mask: 0,
+                    len1,
+                    len2,
+                    bytes_per_rec: 0,
+                    field_base: 0,
+                })
+            },
+            .NestedFuncSeq { dom1: _, dom1_kind: _, dom2: _, dom2_kind: _, elem_universe: _, elem_kind, max_len: _, cap_len, word_idx, num_words, len1, len2 } => {
                 let (lo, hi) = aot_scalar_bounds(elem_kind)
-                metas.push(AotVarMeta {
+                vars.push(AotVarMeta {
                     word_idx,
                     num_words,
                     cap_len,
                     val_lo: lo,
                     val_hi: hi,
                     full_mask: 0,
+                    len1,
+                    len2,
+                    bytes_per_rec: 0,
+                    field_base: 0,
+                })
+            },
+            .NestedFuncRecord { dom1: _, dom1_kind: _, dom2: _, dom2_kind: _, fields, bytes_per_rec, word_idx, num_words, len1, len2 } => {
+                let field_base = rec_fields.len()
+                for fl in fields {
+                    let (lo, hi) = aot_scalar_bounds(fl.kind)
+                    rec_fields.push(AotFieldMeta {
+                        byte_offset: fl.byte_offset,
+                        bit_shift: fl.bit_shift,
+                        bit_mask: fl.bit_mask,
+                        val_lo: lo,
+                        val_hi: hi,
+                    })
+                }
+                vars.push(AotVarMeta {
+                    word_idx,
+                    num_words,
+                    cap_len: len1 * len2,
+                    val_lo: 0,
+                    val_hi: 0,
+                    full_mask: 0,
+                    len1,
+                    len2,
+                    bytes_per_rec,
+                    field_base,
+                })
+            },
+            .BoundedSeq { elem_universe: _, elem_kind, max_len: _, cap_len, word_idx, num_words } => {
+                let (lo, hi) = aot_scalar_bounds(elem_kind)
+                vars.push(AotVarMeta {
+                    word_idx,
+                    num_words,
+                    cap_len,
+                    val_lo: lo,
+                    val_hi: hi,
+                    full_mask: 0,
+                    len1: 0,
+                    len2: 0,
+                    bytes_per_rec: 0,
+                    field_base: 0,
                 })
             },
         }
     }
-    metas
+    AotMetas { vars: move vars, rec_fields: move rec_fields }
 }
 
-priv fn scan_expr_usage(prog: PackedProgram, metas: [AotVarMeta], eid: u32, mut usage: AotUsage) {
+priv fn scan_expr_usage(prog: PackedProgram, metas: AotMetas, eid: u32, mut usage: AotUsage) {
     match prog.exprs[eid.to_u64()] {
         .AlwaysTrue | .Const(_) | .Local(_) | .VarScalar(_) | .NextScalar(_) | .VarBitSet(_)
-        | .VarSeqLen(_) | .VarSeqHead(_) | .BitSetEqConst(_, _) => {},
+        | .VarSeqLen(_) | .VarSeqHead(_) | .BitSetEqConst(_, _) | .BitSetEqMask(_, _) => {},
         .VarFuncAt(vi, key_e) | .NextFuncAt(vi, key_e) => {
-            if metas[vi.to_u64()].num_words > 1 {
+            if metas.vars[vi.to_u64()].num_words > 1 {
                 usage.uses_get_word = true
             }
             scan_expr_usage(prog, metas, key_e, mut usage)
         },
+        .VarNestedFuncAt(vi, k1_e, k2_e) => {
+            if metas.vars[vi.to_u64()].num_words > 1 {
+                usage.uses_get_word = true
+            }
+            scan_expr_usage(prog, metas, k1_e, mut usage)
+            scan_expr_usage(prog, metas, k2_e, mut usage)
+        },
+        .VarNestedSeqLen(_, k1_e, k2_e) | .VarNestedSeqHead(_, k1_e, k2_e) => {
+            usage.uses_get_word = true
+            scan_expr_usage(prog, metas, k1_e, mut usage)
+            scan_expr_usage(prog, metas, k2_e, mut usage)
+        },
+        .VarNestedRecField(vi, k1_e, k2_e, _) => {
+            if metas.vars[vi.to_u64()].num_words > 1 {
+                usage.uses_get_word = true
+            }
+            scan_expr_usage(prog, metas, k1_e, mut usage)
+            scan_expr_usage(prog, metas, k2_e, mut usage)
+        },
         .VarSeqAt(vi, idx_e) => {
-            if metas[vi.to_u64()].num_words > 1 {
+            if metas.vars[vi.to_u64()].num_words > 1 {
                 usage.uses_get_word = true
             }
             scan_expr_usage(prog, metas, idx_e, mut usage)
         },
-        .BitSetHas(_, bit_e) => scan_expr_usage(prog, metas, bit_e, mut usage),
+        .BitSetHas(vi, bit_e) => {
+            if metas.vars[vi.to_u64()].num_words > 1 && !(prog.exprs[bit_e.to_u64()] is .Const(_)) {
+                usage.uses_get_word = true
+            }
+            scan_expr_usage(prog, metas, bit_e, mut usage)
+        },
         .BitMaskHas(mask_e, bit_e) => {
             scan_expr_usage(prog, metas, mask_e, mut usage)
             scan_expr_usage(prog, metas, bit_e, mut usage)
         },
-        .LookupTable(tid, arg_e) => {
+        .LookupTable(tid, arg_e) | .LookupTableStrict(tid, arg_e) => {
             if tid.to_u64() < usage.used_tables.len() {
                 usage.used_tables[tid.to_u64()] = true
             }
@@ -174,8 +288,14 @@ priv fn scan_expr_usage(prog: PackedProgram, metas: [AotVarMeta], eid: u32, mut 
             scan_expr_usage(prog, metas, val_e, mut usage)
             scan_expr_usage(prog, metas, body_e, mut usage)
         },
-        .ForallRange(_, _, _, body_e) | .ExistsRange(_, _, _, body_e) => {
+        .ForallRange(_, _, _, body_e) | .ExistsRange(_, _, _, body_e)
+        | .ForallBitSet(_, _, _, body_e) | .ExistsBitSet(_, _, _, body_e)
+        | .ChooseBitSet(_, _, _, body_e) => {
             scan_expr_usage(prog, metas, body_e, mut usage)
+        },
+        .BitSetMax(_, _, _, pred_e, val_e, _) => {
+            scan_expr_usage(prog, metas, pred_e, mut usage)
+            scan_expr_usage(prog, metas, val_e, mut usage)
         },
         .ForallDynRange(_, lo_e, hi_e, body_e) | .ExistsDynRange(_, lo_e, hi_e, body_e) => {
             scan_expr_usage(prog, metas, lo_e, mut usage)
@@ -185,7 +305,7 @@ priv fn scan_expr_usage(prog: PackedProgram, metas: [AotVarMeta], eid: u32, mut 
     }
 }
 
-priv fn scan_action_usage(prog: PackedProgram, metas: [AotVarMeta], aid: u32, mut usage: AotUsage) {
+priv fn scan_action_usage(prog: PackedProgram, metas: AotMetas, aid: u32, mut usage: AotUsage) {
     match prog.actions[aid.to_u64()] {
         .Guard(e) => scan_expr_usage(prog, metas, e, mut usage),
         .Seq(steps) => {
@@ -198,7 +318,9 @@ priv fn scan_action_usage(prog: PackedProgram, metas: [AotVarMeta], aid: u32, mu
                 scan_action_usage(prog, metas, b, mut usage)
             }
         },
-        .ExistsRange(_, _, _, body) => scan_action_usage(prog, metas, body, mut usage),
+        .ExistsRange(_, _, _, body) | .ExistsBitSet(_, _, _, body) => {
+            scan_action_usage(prog, metas, body, mut usage)
+        },
         .ExistsDynRange(_, lo_e, hi_e, body) => {
             scan_expr_usage(prog, metas, lo_e, mut usage)
             scan_expr_usage(prog, metas, hi_e, mut usage)
@@ -220,7 +342,7 @@ priv fn scan_action_usage(prog: PackedProgram, metas: [AotVarMeta], aid: u32, mu
         },
         .AssignScalar(_, val_e) => scan_expr_usage(prog, metas, val_e, mut usage),
         .AssignFuncExcept(vi, key_e, val_e) => {
-            if metas[vi.to_u64()].num_words > 1 {
+            if metas.vars[vi.to_u64()].num_words > 1 {
                 usage.uses_get_word = true
                 usage.uses_set_word = true
             }
@@ -228,7 +350,7 @@ priv fn scan_action_usage(prog: PackedProgram, metas: [AotVarMeta], aid: u32, mu
             scan_expr_usage(prog, metas, val_e, mut usage)
         },
         .AssignFuncMap(vi, _, val_e) => {
-            if metas[vi.to_u64()].num_words > 1 {
+            if metas.vars[vi.to_u64()].num_words > 1 {
                 usage.uses_get_word = true
                 usage.uses_set_word = true
             }
@@ -239,11 +361,69 @@ priv fn scan_action_usage(prog: PackedProgram, metas: [AotVarMeta], aid: u32, mu
                 scan_expr_usage(prog, metas, ve, mut usage)
             }
         },
-        .AssignBitSetInsert(_, bit_e) => scan_expr_usage(prog, metas, bit_e, mut usage),
-        .AssignBitSetRemove(_, bit_e) => scan_expr_usage(prog, metas, bit_e, mut usage),
+        .AssignNestedFuncExcept(vi, k1_e, k2_e, val_e) => {
+            if metas.vars[vi.to_u64()].num_words > 1 {
+                usage.uses_get_word = true
+                usage.uses_set_word = true
+            }
+            scan_expr_usage(prog, metas, k1_e, mut usage)
+            scan_expr_usage(prog, metas, k2_e, mut usage)
+            scan_expr_usage(prog, metas, val_e, mut usage)
+        },
+        .AssignNestedSeqOps(_, ops) => {
+            usage.uses_get_word = true
+            usage.uses_set_word = true
+            for op in ops {
+                match op {
+                    .Tail(k1_e, k2_e) => {
+                        scan_expr_usage(prog, metas, k1_e, mut usage)
+                        scan_expr_usage(prog, metas, k2_e, mut usage)
+                    },
+                    .Append(k1_e, k2_e, elem_e) => {
+                        scan_expr_usage(prog, metas, k1_e, mut usage)
+                        scan_expr_usage(prog, metas, k2_e, mut usage)
+                        scan_expr_usage(prog, metas, elem_e, mut usage)
+                    },
+                }
+            }
+        },
+        .AssignNestedSeqRowAppend(_, k1_e, skip_opt, elem_e) => {
+            usage.uses_get_word = true
+            usage.uses_set_word = true
+            scan_expr_usage(prog, metas, k1_e, mut usage)
+            if skip_opt is .Some(se) {
+                scan_expr_usage(prog, metas, se, mut usage)
+            }
+            scan_expr_usage(prog, metas, elem_e, mut usage)
+        },
+        .AssignNestedRec(vi, updates) => {
+            if metas.vars[vi.to_u64()].num_words > 1 {
+                usage.uses_get_word = true
+                usage.uses_set_word = true
+            }
+            for u in updates {
+                scan_expr_usage(prog, metas, u.k1_expr, mut usage)
+                scan_expr_usage(prog, metas, u.k2_expr, mut usage)
+                scan_expr_usage(prog, metas, u.val_expr, mut usage)
+            }
+        },
+        .AssignBitSetInsert(vi, bit_e) => {
+            if metas.vars[vi.to_u64()].num_words > 1 && !(prog.exprs[bit_e.to_u64()] is .Const(_)) {
+                usage.uses_get_word = true
+                usage.uses_set_word = true
+            }
+            scan_expr_usage(prog, metas, bit_e, mut usage)
+        },
+        .AssignBitSetRemove(vi, bit_e) => {
+            if metas.vars[vi.to_u64()].num_words > 1 && !(prog.exprs[bit_e.to_u64()] is .Const(_)) {
+                usage.uses_get_word = true
+                usage.uses_set_word = true
+            }
+            scan_expr_usage(prog, metas, bit_e, mut usage)
+        },
         .AssignBitSetExpr(_, mask_e) => scan_expr_usage(prog, metas, mask_e, mut usage),
         .AssignSeqAppend(vi, elem_e) => {
-            if metas[vi.to_u64()].num_words > 1 {
+            if metas.vars[vi.to_u64()].num_words > 1 {
                 usage.uses_get_word = true
                 usage.uses_set_word = true
             }
@@ -253,7 +433,7 @@ priv fn scan_action_usage(prog: PackedProgram, metas: [AotVarMeta], aid: u32, mu
     }
 }
 
-priv fn analyze_usage(prog: PackedProgram, metas: [AotVarMeta]) -> AotUsage {
+priv fn analyze_usage(prog: PackedProgram, metas: AotMetas) -> AotUsage {
     let used_tables = Vec.filled(prog.tables.len(), false)
     let uses_get_word = false
     for v in prog.layout.vars {
@@ -425,7 +605,7 @@ priv fn local_env_pop(mut env: LocalEnv, move saved: SavedLocal) {
 
 priv fn expr_proven_range(
     prog: PackedProgram,
-    metas: [AotVarMeta],
+    metas: AotMetas,
     env: LocalEnv,
     eid: u32,
 ) -> (bool, i64, i64) {
@@ -437,21 +617,39 @@ priv fn expr_proven_range(
             (env.has_range[si], env.lo[si], env.hi[si])
         },
         .VarScalar(vi) | .NextScalar(vi) => {
-            let m = metas[vi.to_u64()]
+            let m = metas.vars[vi.to_u64()]
             (m.val_lo <= m.val_hi, m.val_lo, m.val_hi)
         },
         .VarSeqLen(vi) => {
-            let m = metas[vi.to_u64()]
+            let m = metas.vars[vi.to_u64()]
             (true, 0, m.cap_len.to_i64())
         },
-        .VarFuncAt(vi, _) | .NextFuncAt(vi, _) => {
-            let m = metas[vi.to_u64()]
+        .VarFuncAt(vi, _) | .NextFuncAt(vi, _) | .VarNestedFuncAt(vi, _, _) => {
+            let m = metas.vars[vi.to_u64()]
             (m.val_lo <= m.val_hi, m.val_lo, m.val_hi)
         },
-        .BitSetHas(_, _) | .BitMaskHas(_, _) | .BitSetEqConst(_, _)
+        .VarNestedSeqLen(vi, _, _) => {
+            let m = metas.vars[vi.to_u64()]
+            (true, 0, m.cap_len.to_i64())
+        },
+        .VarNestedSeqHead(vi, _, _) => {
+            let m = metas.vars[vi.to_u64()]
+            (m.val_lo <= m.val_hi, m.val_lo, m.val_hi)
+        },
+        .VarNestedRecField(vi, _, _, fi) => {
+            let m = metas.vars[vi.to_u64()]
+            let fm = metas.rec_fields[m.field_base + fi.to_u64()]
+            (fm.val_lo <= fm.val_hi, fm.val_lo, fm.val_hi)
+        },
+        .BitSetHas(_, _) | .BitMaskHas(_, _) | .BitSetEqConst(_, _) | .BitSetEqMask(_, _)
         | .ForallRange(_, _, _, _) | .ExistsRange(_, _, _, _)
-        | .ForallDynRange(_, _, _, _) | .ExistsDynRange(_, _, _, _) => {
+        | .ForallDynRange(_, _, _, _) | .ExistsDynRange(_, _, _, _)
+        | .ForallBitSet(_, _, _, _) | .ExistsBitSet(_, _, _, _) => {
             (true, 0, 1)
+        },
+        .ChooseBitSet(_, vi, _, _) => {
+            let m = metas.vars[vi.to_u64()]
+            if m.cap_len > 0 { (true, 0, m.cap_len.to_i64() - 1) } else { (false, 0, 0) }
         },
         .LookupTable(tid, arg_e) => {
             let tbl = prog.tables[tid.to_u64()]
@@ -481,6 +679,25 @@ priv fn expr_proven_range(
                 (true, mn, mx)
             }
         },
+        .LookupTableStrict(tid, _) => {
+            let tbl = prog.tables[tid.to_u64()]
+            let found = false
+            let mn: i64 = 0
+            let mx: i64 = 0
+            for v in tbl {
+                if v != MISSING_FIELD_SENTINEL {
+                    if !found {
+                        mn = v
+                        mx = v
+                        found = true
+                    } else {
+                        if v < mn { mn = v }
+                        if v > mx { mx = v }
+                    }
+                }
+            }
+            (found, mn, mx)
+        },
         .Unary(op, _) => {
             if op == .Not { (true, 0, 1) } else { (false, 0, 0) }
         },
@@ -509,23 +726,34 @@ priv fn expr_proven_range(
 /// with zero statements and zero possible runtime `deopt`.
 priv fn is_pure_inline(
     prog: PackedProgram,
-    metas: [AotVarMeta],
+    metas: AotMetas,
     env: LocalEnv,
     eid: u32,
 ) -> bool {
     match prog.exprs[eid.to_u64()] {
         .AlwaysTrue | .Const(_) | .Local(_) | .VarScalar(_) | .NextScalar(_) | .VarBitSet(_)
-        | .VarSeqLen(_) | .BitSetEqConst(_, _) => true,
-        .VarSeqHead(_) | .VarSeqAt(_, _) | .LetBind(_, _, _)
+        | .VarSeqLen(_) | .BitSetEqConst(_, _) | .BitSetEqMask(_, _) => true,
+        .VarSeqHead(_) | .VarSeqAt(_, _) | .VarNestedSeqHead(_, _, _) | .LetBind(_, _, _) | .LookupTableStrict(_, _)
         | .ForallRange(_, _, _, _) | .ExistsRange(_, _, _, _)
-        | .ForallDynRange(_, _, _, _) | .ExistsDynRange(_, _, _, _) => false,
+        | .ForallDynRange(_, _, _, _) | .ExistsDynRange(_, _, _, _)
+        | .ForallBitSet(_, _, _, _) | .ExistsBitSet(_, _, _, _)
+        | .BitSetMax(_, _, _, _, _, _) | .ChooseBitSet(_, _, _, _) => false,
         .VarFuncAt(vi, key_e) | .NextFuncAt(vi, key_e) => {
             if !is_pure_inline(prog, metas, env, key_e) {
                 return false
             }
             let (has_r, lo, hi) = expr_proven_range(prog, metas, env, key_e)
-            let m = metas[vi.to_u64()]
+            let m = metas.vars[vi.to_u64()]
             has_r && lo >= 0 && hi.to_u64() < m.cap_len
+        },
+        .VarNestedFuncAt(vi, k1_e, k2_e) | .VarNestedSeqLen(vi, k1_e, k2_e) | .VarNestedRecField(vi, k1_e, k2_e, _) => {
+            if !is_pure_inline(prog, metas, env, k1_e) || !is_pure_inline(prog, metas, env, k2_e) {
+                return false
+            }
+            let (h1, lo1, hi1) = expr_proven_range(prog, metas, env, k1_e)
+            let (h2, lo2, hi2) = expr_proven_range(prog, metas, env, k2_e)
+            let m = metas.vars[vi.to_u64()]
+            h1 && lo1 >= 0 && hi1.to_u64() < m.len1 && h2 && lo2 >= 0 && hi2.to_u64() < m.len2
         },
         .BitSetHas(_, bit_e) => is_pure_inline(prog, metas, env, bit_e),
         .BitMaskHas(mask_e, bit_e) => {
@@ -568,9 +796,40 @@ priv fn emit_func_get_expr(m: AotVarMeta, key_expr: str) -> str {
     emit_func_get_expr_on("curr", m, key_expr)
 }
 
+priv fn emit_nested_rec_get_expr(m: AotVarMeta, fm: AotFieldMeta, k1_expr: str, k2_expr: str) -> str {
+    let slot_expr = "((${k1_expr}).to_u64() * ${fmt_u64_lit(m.len2)} + (${k2_expr}).to_u64())"
+    let byte_pos = if m.bytes_per_rec == 1 && fm.byte_offset == 0 {
+        slot_expr
+    } else if fm.byte_offset == 0 {
+        "(${slot_expr} * ${fmt_u64_lit(m.bytes_per_rec)})"
+    } else {
+        "(${slot_expr} * ${fmt_u64_lit(m.bytes_per_rec)} + ${fmt_u64_lit(fm.byte_offset)})"
+    }
+    let raw_expr = if m.num_words == 1 {
+        let sh = if fm.bit_shift == 0 {
+            "(${byte_pos} << 3)"
+        } else {
+            "((${byte_pos} << 3) + ${fmt_u64_lit(fm.bit_shift)})"
+        }
+        "((curr.w${m.word_idx} >> ${sh}) & ${fmt_u64_lit(fm.bit_mask)})"
+    } else {
+        let sh = if fm.bit_shift == 0 {
+            "((${byte_pos} & 7) << 3)"
+        } else {
+            "(((${byte_pos} & 7) << 3) + ${fmt_u64_lit(fm.bit_shift)})"
+        }
+        "((get_word(curr, ${fmt_u64_lit(m.word_idx)} + (${byte_pos} >> 3)) >> ${sh}) & ${fmt_u64_lit(fm.bit_mask)})"
+    }
+    if fm.val_lo == 0 {
+        "${raw_expr}.to_i64()"
+    } else {
+        "(${fmt_u64_lit(aot_i64_bits(fm.val_lo))} + ${raw_expr}).to_i64()"
+    }
+}
+
 priv fn emit_inline_i64(
     prog: PackedProgram,
-    metas: [AotVarMeta],
+    metas: AotMetas,
     env: LocalEnv,
     eid: u32,
 ) -> str {
@@ -578,19 +837,48 @@ priv fn emit_inline_i64(
         .AlwaysTrue => "1i64",
         .Const(v) => fmt_i64_lit(v),
         .Local(slot) => env.names[slot.to_u64()].clone(),
-        .VarScalar(vi) => "curr.w${metas[vi.to_u64()].word_idx}.to_i64()",
-        .NextScalar(vi) => "${env.next_state}.w${metas[vi.to_u64()].word_idx}.to_i64()",
-        .VarBitSet(vi) => "curr.w${metas[vi.to_u64()].word_idx}.to_i64()",
-        .VarSeqLen(vi) => "(curr.w${metas[vi.to_u64()].word_idx} & 0xff).to_i64()",
+        .VarScalar(vi) => "curr.w${metas.vars[vi.to_u64()].word_idx}.to_i64()",
+        .NextScalar(vi) => "${env.next_state}.w${metas.vars[vi.to_u64()].word_idx}.to_i64()",
+        .VarBitSet(vi) => "curr.w${metas.vars[vi.to_u64()].word_idx}.to_i64()",
+        .VarSeqLen(vi) => "(curr.w${metas.vars[vi.to_u64()].word_idx} & 0xff).to_i64()",
         .VarFuncAt(vi, key_e) => {
             let k = emit_inline_i64(prog, metas, env, key_e)
-            emit_func_get_expr(metas[vi.to_u64()], k)
+            emit_func_get_expr(metas.vars[vi.to_u64()], k)
         },
         .NextFuncAt(vi, key_e) => {
             let k = emit_inline_i64(prog, metas, env, key_e)
-            emit_func_get_expr_on(env.next_state, metas[vi.to_u64()], k)
+            emit_func_get_expr_on(env.next_state, metas.vars[vi.to_u64()], k)
         },
-        .BitSetHas(_, _) | .BitMaskHas(_, _) | .BitSetEqConst(_, _) => {
+        .VarNestedFuncAt(vi, k1_e, k2_e) => {
+            let m = metas.vars[vi.to_u64()]
+            let k1 = emit_inline_i64(prog, metas, env, k1_e)
+            let k2 = emit_inline_i64(prog, metas, env, k2_e)
+            let slot_expr = "((${k1}).to_u64() * ${fmt_u64_lit(m.len2)} + (${k2}).to_u64())"
+            let raw_expr = if m.num_words == 1 {
+                "((curr.w${m.word_idx} >> (${slot_expr} << 3)) & 0xff)"
+            } else {
+                "((get_word(curr, ${fmt_u64_lit(m.word_idx)} + (${slot_expr} >> 3)) >> ((${slot_expr} & 7) << 3)) & 0xff)"
+            }
+            if m.val_lo == 0 {
+                "${raw_expr}.to_i64()"
+            } else {
+                "(${fmt_u64_lit(aot_i64_bits(m.val_lo))} + ${raw_expr}).to_i64()"
+            }
+        },
+        .VarNestedSeqLen(vi, k1_e, k2_e) => {
+            let m = metas.vars[vi.to_u64()]
+            let k1 = emit_inline_i64(prog, metas, env, k1_e)
+            let k2 = emit_inline_i64(prog, metas, env, k2_e)
+            "(get_word(curr, ${fmt_u64_lit(m.word_idx)} + (${k1}).to_u64() * ${fmt_u64_lit(m.len2)} + (${k2}).to_u64()) & 0xff).to_i64()"
+        },
+        .VarNestedRecField(vi, k1_e, k2_e, fi) => {
+            let m = metas.vars[vi.to_u64()]
+            let fm = metas.rec_fields[m.field_base + fi.to_u64()]
+            let k1 = emit_inline_i64(prog, metas, env, k1_e)
+            let k2 = emit_inline_i64(prog, metas, env, k2_e)
+            emit_nested_rec_get_expr(m, fm, k1, k2)
+        },
+        .BitSetHas(_, _) | .BitMaskHas(_, _) | .BitSetEqConst(_, _) | .BitSetEqMask(_, _) => {
             let b = emit_inline_bool(prog, metas, env, eid)
             "(if ${b} { 1i64 } else { 0i64 })"
         },
@@ -647,22 +935,52 @@ priv fn emit_inline_i64(
 
 priv fn emit_inline_bool(
     prog: PackedProgram,
-    metas: [AotVarMeta],
+    metas: AotMetas,
     env: LocalEnv,
     eid: u32,
 ) -> str {
     match prog.exprs[eid.to_u64()] {
         .AlwaysTrue => "true",
         .Const(v) => if v != 0 { "true" } else { "false" },
-        .BitSetEqConst(vi, mask) => "(curr.w${metas[vi.to_u64()].word_idx} == ${fmt_u64_lit(mask)})",
+        .BitSetEqConst(vi, mask) => "(curr.w${metas.vars[vi.to_u64()].word_idx} == ${fmt_u64_lit(mask)})",
+        .BitSetEqMask(vi, mask_id) => {
+            let m = metas.vars[vi.to_u64()]
+            let mw = prog.bitset_masks[mask_id.to_u64()]
+            let out = "("
+            for j in 0..m.num_words {
+                if j > 0 { out.push(" && ") }
+                out.push("(curr.w${m.word_idx + j} == ${fmt_u64_lit(mw[j])})")
+            }
+            out.push(")")
+            out
+        },
         .BitSetHas(vi, bit_e) => {
-            let wi = metas[vi.to_u64()].word_idx
-            let b = emit_inline_i64(prog, metas, env, bit_e)
-            let (has_r, lo, hi) = expr_proven_range(prog, metas, env, bit_e)
-            if has_r && lo >= 0 && hi < 64 {
-                "(((curr.w${wi} >> (${b}).to_u64()) & 1) != 0)"
+            let m = metas.vars[vi.to_u64()]
+            if m.num_words == 1 {
+                let wi = m.word_idx
+                let b = emit_inline_i64(prog, metas, env, bit_e)
+                let (has_r, lo, hi) = expr_proven_range(prog, metas, env, bit_e)
+                if has_r && lo >= 0 && hi < 64 {
+                    "(((curr.w${wi} >> (${b}).to_u64()) & 1) != 0)"
+                } else {
+                    "((${b}) >= 0 && (${b}) < 64 && (((curr.w${wi} >> (${b}).to_u64()) & 1) != 0))"
+                }
+            } else if prog.exprs[bit_e.to_u64()] is .Const(c) {
+                if c < 0 || c.to_u64() >= m.cap_len {
+                    "false"
+                } else {
+                    let w_off = m.word_idx + (c.to_u64() >> 6)
+                    let b_sh = c.to_u64() & 63
+                    "(((curr.w${w_off} >> ${fmt_u64_lit(b_sh)}) & 1) != 0)"
+                }
             } else {
-                "((${b}) >= 0 && (${b}) < 64 && (((curr.w${wi} >> (${b}).to_u64()) & 1) != 0))"
+                let b = emit_inline_i64(prog, metas, env, bit_e)
+                let (has_r, lo, hi) = expr_proven_range(prog, metas, env, bit_e)
+                if has_r && lo >= 0 && hi.to_u64() < m.cap_len {
+                    "(((get_word(curr, ${fmt_u64_lit(m.word_idx)} + ((${b}).to_u64() >> 6)) >> ((${b}).to_u64() & 63)) & 1) != 0)"
+                } else {
+                    "((${b}) >= 0 && (${b}).to_u64() < ${fmt_u64_lit(m.cap_len)} && (((get_word(curr, ${fmt_u64_lit(m.word_idx)} + ((${b}).to_u64() >> 6)) >> ((${b}).to_u64() & 63)) & 1) != 0))"
+                }
             }
         },
         .BitMaskHas(mask_e, bit_e) => {
@@ -732,7 +1050,7 @@ priv fn emit_deopt_abort(mut cb: CodeBuf, mode: EmitMode, is_expr_fn: bool, expr
 
 priv fn emit_eval_i64(
     prog: PackedProgram,
-    metas: [AotVarMeta],
+    metas: AotMetas,
     mut env: LocalEnv,
     eid: u32,
     mut cb: CodeBuf,
@@ -748,7 +1066,7 @@ priv fn emit_eval_i64(
             let k_expr = emit_eval_i64(prog, metas, mut env, key_e, mut cb, mode, is_expr_fn, expr_ret)
             let k = cb_fresh(mut cb, "fk")
             cb_line(mut cb, "let ${k}: i64 = ${k_expr}")
-            let m = metas[vi.to_u64()]
+            let m = metas.vars[vi.to_u64()]
             let (has_r, lo, hi) = expr_proven_range(prog, metas, env, key_e)
             if !(has_r && lo >= 0 && hi.to_u64() < m.cap_len) {
                 cb_line(mut cb, "if ${k} < 0 || ${k}.to_u64() >= ${fmt_u64_lit(m.cap_len)} {")
@@ -765,7 +1083,7 @@ priv fn emit_eval_i64(
             let k_expr = emit_eval_i64(prog, metas, mut env, key_e, mut cb, mode, is_expr_fn, expr_ret)
             let k = cb_fresh(mut cb, "nfk")
             cb_line(mut cb, "let ${k}: i64 = ${k_expr}")
-            let m = metas[vi.to_u64()]
+            let m = metas.vars[vi.to_u64()]
             let (has_r, lo, hi) = expr_proven_range(prog, metas, env, key_e)
             if !(has_r && lo >= 0 && hi.to_u64() < m.cap_len) {
                 cb_line(mut cb, "if ${k} < 0 || ${k}.to_u64() >= ${fmt_u64_lit(m.cap_len)} {")
@@ -778,8 +1096,143 @@ priv fn emit_eval_i64(
             cb_line(mut cb, "let ${res}: i64 = ${emit_func_get_expr_on(env.next_state, m, k)}")
             res
         },
+        .VarNestedFuncAt(vi, k1_e, k2_e) => {
+            let k1_expr = emit_eval_i64(prog, metas, mut env, k1_e, mut cb, mode, is_expr_fn, expr_ret)
+            let k1 = cb_fresh(mut cb, "fk1")
+            cb_line(mut cb, "let ${k1}: i64 = ${k1_expr}")
+            let k2_expr = emit_eval_i64(prog, metas, mut env, k2_e, mut cb, mode, is_expr_fn, expr_ret)
+            let k2 = cb_fresh(mut cb, "fk2")
+            cb_line(mut cb, "let ${k2}: i64 = ${k2_expr}")
+            let m = metas.vars[vi.to_u64()]
+            let (h1, lo1, hi1) = expr_proven_range(prog, metas, env, k1_e)
+            let (h2, lo2, hi2) = expr_proven_range(prog, metas, env, k2_e)
+            if !(h1 && lo1 >= 0 && hi1.to_u64() < m.len1) {
+                cb_line(mut cb, "if ${k1} < 0 || ${k1}.to_u64() >= ${fmt_u64_lit(m.len1)} {")
+                cb.indent += 1
+                emit_deopt_abort(mut cb, mode, is_expr_fn, expr_ret)
+                cb.indent -= 1
+                cb_line(mut cb, "}")
+            }
+            if !(h2 && lo2 >= 0 && hi2.to_u64() < m.len2) {
+                cb_line(mut cb, "if ${k2} < 0 || ${k2}.to_u64() >= ${fmt_u64_lit(m.len2)} {")
+                cb.indent += 1
+                emit_deopt_abort(mut cb, mode, is_expr_fn, expr_ret)
+                cb.indent -= 1
+                cb_line(mut cb, "}")
+            }
+            let slot = cb_fresh(mut cb, "fsl")
+            cb_line(mut cb, "let ${slot} = ${k1}.to_u64() * ${fmt_u64_lit(m.len2)} + ${k2}.to_u64()")
+            let raw_expr = if m.num_words == 1 {
+                "((curr.w${m.word_idx} >> (${slot} << 3)) & 0xff)"
+            } else {
+                "((get_word(curr, ${fmt_u64_lit(m.word_idx)} + (${slot} >> 3)) >> ((${slot} & 7) << 3)) & 0xff)"
+            }
+            let res = cb_fresh(mut cb, "nfv")
+            if m.val_lo == 0 {
+                cb_line(mut cb, "let ${res}: i64 = ${raw_expr}.to_i64()")
+            } else {
+                cb_line(mut cb, "let ${res}: i64 = (${fmt_u64_lit(aot_i64_bits(m.val_lo))} + ${raw_expr}).to_i64()")
+            }
+            res
+        },
+        .VarNestedSeqLen(vi, k1_e, k2_e) => {
+            let k1_expr = emit_eval_i64(prog, metas, mut env, k1_e, mut cb, mode, is_expr_fn, expr_ret)
+            let k1 = cb_fresh(mut cb, "slk1")
+            cb_line(mut cb, "let ${k1}: i64 = ${k1_expr}")
+            let k2_expr = emit_eval_i64(prog, metas, mut env, k2_e, mut cb, mode, is_expr_fn, expr_ret)
+            let k2 = cb_fresh(mut cb, "slk2")
+            cb_line(mut cb, "let ${k2}: i64 = ${k2_expr}")
+            let m = metas.vars[vi.to_u64()]
+            let (h1, lo1, hi1) = expr_proven_range(prog, metas, env, k1_e)
+            let (h2, lo2, hi2) = expr_proven_range(prog, metas, env, k2_e)
+            if !(h1 && lo1 >= 0 && hi1.to_u64() < m.len1) {
+                cb_line(mut cb, "if ${k1} < 0 || ${k1}.to_u64() >= ${fmt_u64_lit(m.len1)} {")
+                cb.indent += 1
+                emit_deopt_abort(mut cb, mode, is_expr_fn, expr_ret)
+                cb.indent -= 1
+                cb_line(mut cb, "}")
+            }
+            if !(h2 && lo2 >= 0 && hi2.to_u64() < m.len2) {
+                cb_line(mut cb, "if ${k2} < 0 || ${k2}.to_u64() >= ${fmt_u64_lit(m.len2)} {")
+                cb.indent += 1
+                emit_deopt_abort(mut cb, mode, is_expr_fn, expr_ret)
+                cb.indent -= 1
+                cb_line(mut cb, "}")
+            }
+            let res = cb_fresh(mut cb, "nsl")
+            cb_line(mut cb, "let ${res}: i64 = (get_word(curr, ${fmt_u64_lit(m.word_idx)} + ${k1}.to_u64() * ${fmt_u64_lit(m.len2)} + ${k2}.to_u64()) & 0xff).to_i64()")
+            res
+        },
+        .VarNestedSeqHead(vi, k1_e, k2_e) => {
+            let k1_expr = emit_eval_i64(prog, metas, mut env, k1_e, mut cb, mode, is_expr_fn, expr_ret)
+            let k1 = cb_fresh(mut cb, "shk1")
+            cb_line(mut cb, "let ${k1}: i64 = ${k1_expr}")
+            let k2_expr = emit_eval_i64(prog, metas, mut env, k2_e, mut cb, mode, is_expr_fn, expr_ret)
+            let k2 = cb_fresh(mut cb, "shk2")
+            cb_line(mut cb, "let ${k2}: i64 = ${k2_expr}")
+            let m = metas.vars[vi.to_u64()]
+            let (h1, lo1, hi1) = expr_proven_range(prog, metas, env, k1_e)
+            let (h2, lo2, hi2) = expr_proven_range(prog, metas, env, k2_e)
+            if !(h1 && lo1 >= 0 && hi1.to_u64() < m.len1) {
+                cb_line(mut cb, "if ${k1} < 0 || ${k1}.to_u64() >= ${fmt_u64_lit(m.len1)} {")
+                cb.indent += 1
+                emit_deopt_abort(mut cb, mode, is_expr_fn, expr_ret)
+                cb.indent -= 1
+                cb_line(mut cb, "}")
+            }
+            if !(h2 && lo2 >= 0 && hi2.to_u64() < m.len2) {
+                cb_line(mut cb, "if ${k2} < 0 || ${k2}.to_u64() >= ${fmt_u64_lit(m.len2)} {")
+                cb.indent += 1
+                emit_deopt_abort(mut cb, mode, is_expr_fn, expr_ret)
+                cb.indent -= 1
+                cb_line(mut cb, "}")
+            }
+            let wv = cb_fresh(mut cb, "nshw")
+            cb_line(mut cb, "let ${wv} = get_word(curr, ${fmt_u64_lit(m.word_idx)} + ${k1}.to_u64() * ${fmt_u64_lit(m.len2)} + ${k2}.to_u64())")
+            cb_line(mut cb, "if (${wv} & 0xff) == 0 {")
+            cb.indent += 1
+            emit_deopt_abort(mut cb, mode, is_expr_fn, expr_ret)
+            cb.indent -= 1
+            cb_line(mut cb, "}")
+            let res = cb_fresh(mut cb, "nsh")
+            if m.val_lo == 0 {
+                cb_line(mut cb, "let ${res}: i64 = ((${wv} >> 8) & 0xff).to_i64()")
+            } else {
+                cb_line(mut cb, "let ${res}: i64 = (${fmt_u64_lit(aot_i64_bits(m.val_lo))} + ((${wv} >> 8) & 0xff)).to_i64()")
+            }
+            res
+        },
+        .VarNestedRecField(vi, k1_e, k2_e, fi) => {
+            let k1_expr = emit_eval_i64(prog, metas, mut env, k1_e, mut cb, mode, is_expr_fn, expr_ret)
+            let k1 = cb_fresh(mut cb, "nk1")
+            cb_line(mut cb, "let ${k1}: i64 = ${k1_expr}")
+            let k2_expr = emit_eval_i64(prog, metas, mut env, k2_e, mut cb, mode, is_expr_fn, expr_ret)
+            let k2 = cb_fresh(mut cb, "nk2")
+            cb_line(mut cb, "let ${k2}: i64 = ${k2_expr}")
+            let m = metas.vars[vi.to_u64()]
+            let (h1, lo1, hi1) = expr_proven_range(prog, metas, env, k1_e)
+            let (h2, lo2, hi2) = expr_proven_range(prog, metas, env, k2_e)
+            if !(h1 && lo1 >= 0 && hi1.to_u64() < m.len1) {
+                cb_line(mut cb, "if ${k1} < 0 || ${k1}.to_u64() >= ${fmt_u64_lit(m.len1)} {")
+                cb.indent += 1
+                emit_deopt_abort(mut cb, mode, is_expr_fn, expr_ret)
+                cb.indent -= 1
+                cb_line(mut cb, "}")
+            }
+            if !(h2 && lo2 >= 0 && hi2.to_u64() < m.len2) {
+                cb_line(mut cb, "if ${k2} < 0 || ${k2}.to_u64() >= ${fmt_u64_lit(m.len2)} {")
+                cb.indent += 1
+                emit_deopt_abort(mut cb, mode, is_expr_fn, expr_ret)
+                cb.indent -= 1
+                cb_line(mut cb, "}")
+            }
+            let fm = metas.rec_fields[m.field_base + fi.to_u64()]
+            let res = cb_fresh(mut cb, "nf")
+            cb_line(mut cb, "let ${res}: i64 = ${emit_nested_rec_get_expr(m, fm, k1, k2)}")
+            res
+        },
         .VarSeqHead(vi) => {
-            let m = metas[vi.to_u64()]
+            let m = metas.vars[vi.to_u64()]
             let wv = cb_fresh(mut cb, "shw")
             cb_line(mut cb, "let ${wv} = curr.w${m.word_idx}")
             cb_line(mut cb, "if (${wv} & 0xff) == 0 {")
@@ -799,7 +1252,7 @@ priv fn emit_eval_i64(
             let idx_expr = emit_eval_i64(prog, metas, mut env, idx_e, mut cb, mode, is_expr_fn, expr_ret)
             let idx = cb_fresh(mut cb, "si")
             let slen = cb_fresh(mut cb, "slen")
-            let m = metas[vi.to_u64()]
+            let m = metas.vars[vi.to_u64()]
             cb_line(mut cb, "let ${idx}: i64 = ${idx_expr}")
             cb_line(mut cb, "let ${slen} = curr.w${m.word_idx} & 0xff")
             cb_line(mut cb, "if ${idx} < 1 || ${idx}.to_u64() > ${slen} {")
@@ -821,13 +1274,137 @@ priv fn emit_eval_i64(
             res
         },
         .BitSetHas(_, _) | .BitMaskHas(_, _) | .ForallRange(_, _, _, _) | .ExistsRange(_, _, _, _)
-        | .ForallDynRange(_, _, _, _) | .ExistsDynRange(_, _, _, _) => {
+        | .ForallDynRange(_, _, _, _) | .ExistsDynRange(_, _, _, _)
+        | .ForallBitSet(_, _, _, _) | .ExistsBitSet(_, _, _, _) => {
             let b = emit_eval_bool(prog, metas, mut env, eid, mut cb, mode, is_expr_fn, expr_ret)
             "(if ${b} { 1i64 } else { 0i64 })"
         },
         .LookupTable(tid, arg_e) => {
             let a = emit_eval_i64(prog, metas, mut env, arg_e, mut cb, mode, is_expr_fn, expr_ret)
             "lut_${tid}(${a})"
+        },
+        .LookupTableStrict(tid, arg_e) => {
+            let a_expr = emit_eval_i64(prog, metas, mut env, arg_e, mut cb, mode, is_expr_fn, expr_ret)
+            let tbl_len = prog.tables[tid.to_u64()].len()
+            let (hr, alo, ahi) = expr_proven_range(prog, metas, env, arg_e)
+            let a_v = cb_fresh(mut cb, "la")
+            cb_line(mut cb, "let ${a_v}: i64 = ${a_expr}")
+            if !(hr && alo >= 0 && ahi.to_u64() < tbl_len) {
+                cb_line(mut cb, "if ${a_v} < 0 || ${a_v}.to_u64() >= ${fmt_u64_lit(tbl_len)} {")
+                cb.indent += 1
+                emit_deopt_abort(mut cb, mode, is_expr_fn, expr_ret)
+                cb.indent -= 1
+                cb_line(mut cb, "}")
+            }
+            let v_v = cb_fresh(mut cb, "lv")
+            cb_line(mut cb, "let ${v_v}: i64 = lut_${tid}(${a_v})")
+            cb_line(mut cb, "if ${v_v} == ${fmt_i64_lit(MISSING_FIELD_SENTINEL)} {")
+            cb.indent += 1
+            emit_deopt_abort(mut cb, mode, is_expr_fn, expr_ret)
+            cb.indent -= 1
+            cb_line(mut cb, "}")
+            v_v
+        },
+        .BitSetMax(slot, vi, mask_id, pred_e, val_e, empty_val) => {
+            let m = metas.vars[vi.to_u64()]
+            let mw = prog.bitset_masks[mask_id.to_u64()]
+            let has_any = cb_fresh(mut cb, "mha")
+            let best = cb_fresh(mut cb, "mbest")
+            cb_line(mut cb, "let ${has_any} = false")
+            cb_line(mut cb, "let ${best}: i64 = ${fmt_i64_lit(empty_val)}")
+            for j in 0..m.num_words {
+                if mw[j] == 0 {
+                    continue
+                }
+                let rem = cb_fresh(mut cb, "mrem")
+                let tz = cb_fresh(mut cb, "mtz")
+                let lv = cb_fresh(mut cb, "mq")
+                cb_line(mut cb, "let ${rem} = curr.w${m.word_idx + j} & ${fmt_u64_lit(mw[j])}")
+                cb_line(mut cb, "while ${rem} != 0 {")
+                cb.indent += 1
+                cb_line(mut cb, "let ${tz} = std.u64.trailing_zeros(${rem})")
+                cb_line(mut cb, "${rem} = std.u64.clear_lowest(${rem})")
+                let base_bit = j << 6
+                if base_bit == 0 {
+                    cb_line(mut cb, "let ${lv}: i64 = ${tz}.to_i64()")
+                } else {
+                    cb_line(mut cb, "let ${lv}: i64 = (${fmt_u64_lit(base_bit)} + ${tz}).to_i64()")
+                }
+                let saved = local_env_push(mut env, slot, lv.clone(), true, 0, m.cap_len.to_i64() - 1)
+                let pb = emit_eval_bool(prog, metas, mut env, pred_e, mut cb, mode, is_expr_fn, expr_ret)
+                cb_line(mut cb, "if ${pb} {")
+                cb.indent += 1
+                let ve = emit_eval_i64(prog, metas, mut env, val_e, mut cb, mode, is_expr_fn, expr_ret)
+                let vv = cb_fresh(mut cb, "mv")
+                cb_line(mut cb, "let ${vv}: i64 = ${ve}")
+                cb_line(mut cb, "if !${has_any} || ${vv} > ${best} {")
+                cb.indent += 1
+                cb_line(mut cb, "${best} = ${vv}")
+                cb_line(mut cb, "${has_any} = true")
+                cb.indent -= 1
+                cb_line(mut cb, "}")
+                cb.indent -= 1
+                cb_line(mut cb, "}")
+                local_env_pop(mut env, move saved)
+                cb.indent -= 1
+                cb_line(mut cb, "}")
+            }
+            best
+        },
+        .ChooseBitSet(slot, vi, mask_id, pred_e) => {
+            let m = metas.vars[vi.to_u64()]
+            let mw = prog.bitset_masks[mask_id.to_u64()]
+            let has_any = cb_fresh(mut cb, "cha")
+            let chosen = cb_fresh(mut cb, "cval")
+            cb_line(mut cb, "let ${has_any} = false")
+            cb_line(mut cb, "let ${chosen}: i64 = 0")
+            let emitted_words: u64 = 0
+            for j in 0..m.num_words {
+                if mw[j] == 0 {
+                    continue
+                }
+                if emitted_words > 0 {
+                    cb_line(mut cb, "if !${has_any} {")
+                    cb.indent += 1
+                }
+                let rem = cb_fresh(mut cb, "crem")
+                let tz = cb_fresh(mut cb, "ctz")
+                let lv = cb_fresh(mut cb, "cq")
+                cb_line(mut cb, "let ${rem} = curr.w${m.word_idx + j} & ${fmt_u64_lit(mw[j])}")
+                cb_line(mut cb, "while ${rem} != 0 {")
+                cb.indent += 1
+                cb_line(mut cb, "let ${tz} = std.u64.trailing_zeros(${rem})")
+                cb_line(mut cb, "${rem} = std.u64.clear_lowest(${rem})")
+                let base_bit = j << 6
+                if base_bit == 0 {
+                    cb_line(mut cb, "let ${lv}: i64 = ${tz}.to_i64()")
+                } else {
+                    cb_line(mut cb, "let ${lv}: i64 = (${fmt_u64_lit(base_bit)} + ${tz}).to_i64()")
+                }
+                let saved = local_env_push(mut env, slot, lv.clone(), true, 0, m.cap_len.to_i64() - 1)
+                let pb = emit_eval_bool(prog, metas, mut env, pred_e, mut cb, mode, is_expr_fn, expr_ret)
+                local_env_pop(mut env, move saved)
+                cb_line(mut cb, "if ${pb} {")
+                cb.indent += 1
+                cb_line(mut cb, "${chosen} = ${lv}")
+                cb_line(mut cb, "${has_any} = true")
+                cb_line(mut cb, "break")
+                cb.indent -= 1
+                cb_line(mut cb, "}")
+                cb.indent -= 1
+                cb_line(mut cb, "}")
+                if emitted_words > 0 {
+                    cb.indent -= 1
+                    cb_line(mut cb, "}")
+                }
+                emitted_words += 1
+            }
+            cb_line(mut cb, "if !${has_any} {")
+            cb.indent += 1
+            emit_deopt_abort(mut cb, mode, is_expr_fn, expr_ret)
+            cb.indent -= 1
+            cb_line(mut cb, "}")
+            chosen
         },
         .Unary(op, inner) => {
             match op {
@@ -934,7 +1511,7 @@ priv fn emit_eval_i64(
 
 priv fn emit_eval_bool(
     prog: PackedProgram,
-    metas: [AotVarMeta],
+    metas: AotMetas,
     mut env: LocalEnv,
     eid: u32,
     mut cb: CodeBuf,
@@ -947,15 +1524,24 @@ priv fn emit_eval_bool(
     }
     match prog.exprs[eid.to_u64()] {
         .BitSetHas(vi, bit_e) => {
-            let wi = metas[vi.to_u64()].word_idx
+            let m = metas.vars[vi.to_u64()]
             let b_expr = emit_eval_i64(prog, metas, mut env, bit_e, mut cb, mode, is_expr_fn, expr_ret)
             let b = cb_fresh(mut cb, "bit")
             cb_line(mut cb, "let ${b}: i64 = ${b_expr}")
             let (has_r, lo, hi) = expr_proven_range(prog, metas, env, bit_e)
-            if has_r && lo >= 0 && hi < 64 {
-                "(((curr.w${wi} >> ${b}.to_u64()) & 1) != 0)"
+            if m.num_words == 1 {
+                let wi = m.word_idx
+                if has_r && lo >= 0 && hi < 64 {
+                    "(((curr.w${wi} >> ${b}.to_u64()) & 1) != 0)"
+                } else {
+                    "(${b} >= 0 && ${b} < 64 && (((curr.w${wi} >> ${b}.to_u64()) & 1) != 0))"
+                }
             } else {
-                "(${b} >= 0 && ${b} < 64 && (((curr.w${wi} >> ${b}.to_u64()) & 1) != 0))"
+                if has_r && lo >= 0 && hi.to_u64() < m.cap_len {
+                    "(((get_word(curr, ${fmt_u64_lit(m.word_idx)} + (${b}.to_u64() >> 6)) >> (${b}.to_u64() & 63)) & 1) != 0)"
+                } else {
+                    "(${b} >= 0 && ${b}.to_u64() < ${fmt_u64_lit(m.cap_len)} && (((get_word(curr, ${fmt_u64_lit(m.word_idx)} + (${b}.to_u64() >> 6)) >> (${b}.to_u64() & 63)) & 1) != 0))"
+                }
             }
         },
         .BitMaskHas(mask_e, bit_e) => {
@@ -1231,6 +1817,100 @@ priv fn emit_eval_bool(
             cb_line(mut cb, "}")
             res
         },
+        .ForallBitSet(slot, vi, mask_id, body_e) => {
+            let m = metas.vars[vi.to_u64()]
+            let mw = prog.bitset_masks[mask_id.to_u64()]
+            let res = cb_fresh(mut cb, "fab")
+            cb_line(mut cb, "let ${res} = true")
+            let emitted: u64 = 0
+            for j in 0..m.num_words {
+                if mw[j] == 0 {
+                    continue
+                }
+                if emitted > 0 {
+                    cb_line(mut cb, "if ${res} {")
+                    cb.indent += 1
+                }
+                let rem = cb_fresh(mut cb, "rem")
+                let tz = cb_fresh(mut cb, "tz")
+                let lv = cb_fresh(mut cb, "q")
+                cb_line(mut cb, "let ${rem} = curr.w${m.word_idx + j} & ${fmt_u64_lit(mw[j])}")
+                cb_line(mut cb, "while ${rem} != 0 {")
+                cb.indent += 1
+                cb_line(mut cb, "let ${tz} = std.u64.trailing_zeros(${rem})")
+                cb_line(mut cb, "${rem} = std.u64.clear_lowest(${rem})")
+                let base_bit = j << 6
+                if base_bit == 0 {
+                    cb_line(mut cb, "let ${lv}: i64 = ${tz}.to_i64()")
+                } else {
+                    cb_line(mut cb, "let ${lv}: i64 = (${fmt_u64_lit(base_bit)} + ${tz}).to_i64()")
+                }
+                let saved = local_env_push(mut env, slot, lv.clone(), true, 0, m.cap_len.to_i64() - 1)
+                let bb = emit_eval_bool(prog, metas, mut env, body_e, mut cb, mode, is_expr_fn, expr_ret)
+                local_env_pop(mut env, move saved)
+                cb_line(mut cb, "if !(${bb}) {")
+                cb.indent += 1
+                cb_line(mut cb, "${res} = false")
+                cb_line(mut cb, "break")
+                cb.indent -= 1
+                cb_line(mut cb, "}")
+                cb.indent -= 1
+                cb_line(mut cb, "}")
+                if emitted > 0 {
+                    cb.indent -= 1
+                    cb_line(mut cb, "}")
+                }
+                emitted += 1
+            }
+            res
+        },
+        .ExistsBitSet(slot, vi, mask_id, body_e) => {
+            let m = metas.vars[vi.to_u64()]
+            let mw = prog.bitset_masks[mask_id.to_u64()]
+            let res = cb_fresh(mut cb, "exb")
+            cb_line(mut cb, "let ${res} = false")
+            let emitted: u64 = 0
+            for j in 0..m.num_words {
+                if mw[j] == 0 {
+                    continue
+                }
+                if emitted > 0 {
+                    cb_line(mut cb, "if !${res} {")
+                    cb.indent += 1
+                }
+                let rem = cb_fresh(mut cb, "rem")
+                let tz = cb_fresh(mut cb, "tz")
+                let lv = cb_fresh(mut cb, "q")
+                cb_line(mut cb, "let ${rem} = curr.w${m.word_idx + j} & ${fmt_u64_lit(mw[j])}")
+                cb_line(mut cb, "while ${rem} != 0 {")
+                cb.indent += 1
+                cb_line(mut cb, "let ${tz} = std.u64.trailing_zeros(${rem})")
+                cb_line(mut cb, "${rem} = std.u64.clear_lowest(${rem})")
+                let base_bit = j << 6
+                if base_bit == 0 {
+                    cb_line(mut cb, "let ${lv}: i64 = ${tz}.to_i64()")
+                } else {
+                    cb_line(mut cb, "let ${lv}: i64 = (${fmt_u64_lit(base_bit)} + ${tz}).to_i64()")
+                }
+                let saved = local_env_push(mut env, slot, lv.clone(), true, 0, m.cap_len.to_i64() - 1)
+                let bb = emit_eval_bool(prog, metas, mut env, body_e, mut cb, mode, is_expr_fn, expr_ret)
+                local_env_pop(mut env, move saved)
+                cb_line(mut cb, "if ${bb} {")
+                cb.indent += 1
+                cb_line(mut cb, "${res} = true")
+                cb_line(mut cb, "break")
+                cb.indent -= 1
+                cb_line(mut cb, "}")
+                cb.indent -= 1
+                cb_line(mut cb, "}")
+                if emitted > 0 {
+                    cb.indent -= 1
+                    cb_line(mut cb, "}")
+                }
+                emitted += 1
+            }
+            res
+        },
         _ => {
             let v = emit_eval_i64(prog, metas, mut env, eid, mut cb, mode, is_expr_fn, expr_ret)
             "((${v}) != 0)"
@@ -1242,7 +1922,7 @@ priv fn emit_eval_bool(
 // Straight-line `PAction` compiler (fused leaf sink!)
 // ============================================================================
 
-priv fn emit_leaf_sink(mut cb: CodeBuf, state_expr: str, mode: EmitMode) {
+priv fn emit_leaf_sink(mut cb: CodeBuf, state_expr: str, mode: EmitMode, clone_state: bool) {
     match mode {
         .Single => {
             cb_line(mut cb, "on_succ_single(${state_expr}, parent_id, mut ctx)")
@@ -1253,7 +1933,11 @@ priv fn emit_leaf_sink(mut cb: CodeBuf, state_expr: str, mode: EmitMode) {
             cb_line(mut cb, "if w.stop { return }")
         },
         .Collect => {
-            cb_line(mut cb, "out.push(${state_expr})")
+            if clone_state {
+                cb_line(mut cb, "out.push(${state_expr}.clone())")
+            } else {
+                cb_line(mut cb, "out.push(${state_expr})")
+            }
         },
     }
 }
@@ -1268,9 +1952,50 @@ priv fn emit_stop_check(mode: EmitMode) -> str {
 
 priv fn is_aot_branching(a: PAction) -> bool {
     match a {
-        .Seq(_) | .Choice(_) | .ExistsRange(_, _, _, _) | .ExistsDynRange(_, _, _, _) | .ExistsTwo(_, _, _, _)
+        .Seq(_) | .Choice(_) | .ExistsRange(_, _, _, _) | .ExistsDynRange(_, _, _, _) | .ExistsTwo(_, _, _, _) | .ExistsBitSet(_, _, _, _)
         | .If(_, _, _) | .LetBind(_, _, _) => true,
         _ => false,
+    }
+}
+
+priv fn emit_nested_rec_set_inline(
+    mut cb: CodeBuf,
+    next_name: str,
+    m: AotVarMeta,
+    fm: AotFieldMeta,
+    k1_expr: str,
+    k2_expr: str,
+    raw_u64_expr: str,
+) {
+    let slot_expr = "((${k1_expr}).to_u64() * ${fmt_u64_lit(m.len2)} + (${k2_expr}).to_u64())"
+    let byte_pos = if m.bytes_per_rec == 1 && fm.byte_offset == 0 {
+        slot_expr
+    } else if fm.byte_offset == 0 {
+        "(${slot_expr} * ${fmt_u64_lit(m.bytes_per_rec)})"
+    } else {
+        "(${slot_expr} * ${fmt_u64_lit(m.bytes_per_rec)} + ${fmt_u64_lit(fm.byte_offset)})"
+    }
+    if m.num_words == 1 {
+        let sh = cb_fresh(mut cb, "nsh")
+        if fm.bit_shift == 0 {
+            cb_line(mut cb, "let ${sh} = ${byte_pos} << 3")
+        } else {
+            cb_line(mut cb, "let ${sh} = (${byte_pos} << 3) + ${fmt_u64_lit(fm.bit_shift)}")
+        }
+        cb_line(mut cb, "${next_name}.w${m.word_idx} = (${next_name}.w${m.word_idx} & ((${fmt_u64_lit(fm.bit_mask)} << ${sh}) ^ 0xffffffffffffffff)) | (((${raw_u64_expr}) & ${fmt_u64_lit(fm.bit_mask)}) << ${sh})")
+    } else {
+        let bp = cb_fresh(mut cb, "nbp")
+        let wi = cb_fresh(mut cb, "nwi")
+        let sh = cb_fresh(mut cb, "nsh")
+        cb_line(mut cb, "let ${bp} = ${byte_pos}")
+        cb_line(mut cb, "let ${wi} = ${fmt_u64_lit(m.word_idx)} + (${bp} >> 3)")
+        if fm.bit_shift == 0 {
+            cb_line(mut cb, "let ${sh} = (${bp} & 7) << 3")
+        } else {
+            cb_line(mut cb, "let ${sh} = ((${bp} & 7) << 3) + ${fmt_u64_lit(fm.bit_shift)}")
+        }
+        cb_line(mut cb, "let old_w_${sh} = get_word(${next_name}, ${wi})")
+        cb_line(mut cb, "set_word(mut ${next_name}, ${wi}, (old_w_${sh} & ((${fmt_u64_lit(fm.bit_mask)} << ${sh}) ^ 0xffffffffffffffff)) | (((${raw_u64_expr}) & ${fmt_u64_lit(fm.bit_mask)}) << ${sh}))")
     }
 }
 
@@ -1294,7 +2019,7 @@ priv fn emit_func_set_inline(mut cb: CodeBuf, next_name: str, m: AotVarMeta, slo
 /// Emits a non-branching `Assign*` step mutating `next_name` in place.
 priv fn emit_assign_step(
     prog: PackedProgram,
-    metas: [AotVarMeta],
+    metas: AotMetas,
     mut env: LocalEnv,
     action_id: u32,
     next_name: str,
@@ -1303,7 +2028,7 @@ priv fn emit_assign_step(
 ) {
     match prog.actions[action_id.to_u64()] {
         .AssignScalar(vi, val_e) => {
-            let m = metas[vi.to_u64()]
+            let m = metas.vars[vi.to_u64()]
             let ve = emit_eval_i64(prog, metas, mut env, val_e, mut cb, mode, false, "")
             let (hr, rlo, rhi) = expr_proven_range(prog, metas, env, val_e)
             if hr && rlo >= m.val_lo && rhi <= m.val_hi {
@@ -1320,7 +2045,7 @@ priv fn emit_assign_step(
             }
         },
         .AssignFuncExcept(vi, key_e, val_e) => {
-            let m = metas[vi.to_u64()]
+            let m = metas.vars[vi.to_u64()]
             let ke = emit_eval_i64(prog, metas, mut env, key_e, mut cb, mode, false, "")
             let (hkr, klo, khi) = expr_proven_range(prog, metas, env, key_e)
             let k_var = if hkr && klo >= 0 && khi.to_u64() < m.cap_len && is_pure_inline(prog, metas, env, key_e) {
@@ -1362,7 +2087,7 @@ priv fn emit_assign_step(
             emit_func_set_inline(mut cb, next_name, m, "(${k_var}).to_u64()", byte_expr)
         },
         .AssignFuncMap(vi, slot, val_e) => {
-            let m = metas[vi.to_u64()]
+            let m = metas.vars[vi.to_u64()]
             let k_u64 = cb_fresh(mut cb, "mk")
             let lv = cb_fresh(mut cb, "ml")
             if m.num_words == 1 {
@@ -1437,7 +2162,7 @@ priv fn emit_assign_step(
             }
         },
         .AssignFuncUnrolled(vi, val_exprs) => {
-            let m = metas[vi.to_u64()]
+            let m = metas.vars[vi.to_u64()]
             for wj in 0..m.num_words {
                 let start_k = wj * 8
                 let end_k = start_k + 8
@@ -1479,41 +2204,372 @@ priv fn emit_assign_step(
                 cb_line(mut cb, "${next_name}.w${m.word_idx + wj} = ${acc}")
             }
         },
-        .AssignBitSetInsert(vi, bit_e) => {
-            let m = metas[vi.to_u64()]
-            let be = emit_eval_i64(prog, metas, mut env, bit_e, mut cb, mode, false, "")
-            let (hr, blo, bhi) = expr_proven_range(prog, metas, env, bit_e)
-            if hr && blo >= 0 && bhi.to_u64() < m.cap_len {
-                cb_line(mut cb, "${next_name}.w${m.word_idx} = ${next_name}.w${m.word_idx} | (1u64 << (${be}).to_u64())")
+        .AssignNestedFuncExcept(vi, k1_e, k2_e, val_e) => {
+            let m = metas.vars[vi.to_u64()]
+            let k1_expr = emit_eval_i64(prog, metas, mut env, k1_e, mut cb, mode, false, "")
+            let (h1, lo1, hi1) = expr_proven_range(prog, metas, env, k1_e)
+            let k1_v = if h1 && lo1 >= 0 && hi1.to_u64() < m.len1 && is_pure_inline(prog, metas, env, k1_e) {
+                k1_expr
             } else {
-                let bv = cb_fresh(mut cb, "bi")
-                cb_line(mut cb, "let ${bv}: i64 = ${be}")
-                cb_line(mut cb, "if ${bv} < 0 || ${bv}.to_u64() >= ${fmt_u64_lit(m.cap_len)} {")
+                let kv = cb_fresh(mut cb, "nk1")
+                cb_line(mut cb, "let ${kv}: i64 = ${k1_expr}")
+                if !(h1 && lo1 >= 0 && hi1.to_u64() < m.len1) {
+                    cb_line(mut cb, "if ${kv} < 0 || ${kv}.to_u64() >= ${fmt_u64_lit(m.len1)} {")
+                    cb.indent += 1
+                    emit_deopt_abort(mut cb, mode, false, "")
+                    cb.indent -= 1
+                    cb_line(mut cb, "}")
+                }
+                kv
+            }
+            let k2_expr = emit_eval_i64(prog, metas, mut env, k2_e, mut cb, mode, false, "")
+            let (h2, lo2, hi2) = expr_proven_range(prog, metas, env, k2_e)
+            let k2_v = if h2 && lo2 >= 0 && hi2.to_u64() < m.len2 && is_pure_inline(prog, metas, env, k2_e) {
+                k2_expr
+            } else {
+                let kv = cb_fresh(mut cb, "nk2")
+                cb_line(mut cb, "let ${kv}: i64 = ${k2_expr}")
+                if !(h2 && lo2 >= 0 && hi2.to_u64() < m.len2) {
+                    cb_line(mut cb, "if ${kv} < 0 || ${kv}.to_u64() >= ${fmt_u64_lit(m.len2)} {")
+                    cb.indent += 1
+                    emit_deopt_abort(mut cb, mode, false, "")
+                    cb.indent -= 1
+                    cb_line(mut cb, "}")
+                }
+                kv
+            }
+            let ve = emit_eval_i64(prog, metas, mut env, val_e, mut cb, mode, false, "")
+            let (hv, vlo, vhi) = expr_proven_range(prog, metas, env, val_e)
+            let byte_expr = if hv && vlo >= m.val_lo && vhi <= m.val_hi {
+                if m.val_lo == 0 {
+                    "(${ve}).to_u64()"
+                } else {
+                    "((${ve}).to_u64() - ${fmt_u64_lit(aot_i64_bits(m.val_lo))})"
+                }
+            } else {
+                let vv = cb_fresh(mut cb, "nv")
+                cb_line(mut cb, "let ${vv}: i64 = ${ve}")
+                cb_line(mut cb, "if ${vv} < ${fmt_i64_lit(m.val_lo)} || ${vv} > ${fmt_i64_lit(m.val_hi)} {")
                 cb.indent += 1
                 emit_deopt_abort(mut cb, mode, false, "")
                 cb.indent -= 1
                 cb_line(mut cb, "}")
-                cb_line(mut cb, "${next_name}.w${m.word_idx} = ${next_name}.w${m.word_idx} | (1u64 << ${bv}.to_u64())")
+                if m.val_lo == 0 {
+                    "${vv}.to_u64()"
+                } else {
+                    "(${vv}.to_u64() - ${fmt_u64_lit(aot_i64_bits(m.val_lo))})"
+                }
+            }
+            emit_func_set_inline(mut cb, next_name, m, "((${k1_v}).to_u64() * ${fmt_u64_lit(m.len2)} + (${k2_v}).to_u64())", byte_expr)
+        },
+        .AssignNestedSeqOps(vi, ops) => {
+            let m = metas.vars[vi.to_u64()]
+            for op in ops {
+                match op {
+                    .Tail(k1_e, k2_e) => {
+                        let k1_expr = emit_eval_i64(prog, metas, mut env, k1_e, mut cb, mode, false, "")
+                        let (h1, lo1, hi1) = expr_proven_range(prog, metas, env, k1_e)
+                        let k1_v = cb_fresh(mut cb, "tk1")
+                        cb_line(mut cb, "let ${k1_v}: i64 = ${k1_expr}")
+                        if !(h1 && lo1 >= 0 && hi1.to_u64() < m.len1) {
+                            cb_line(mut cb, "if ${k1_v} < 0 || ${k1_v}.to_u64() >= ${fmt_u64_lit(m.len1)} {")
+                            cb.indent += 1
+                            emit_deopt_abort(mut cb, mode, false, "")
+                            cb.indent -= 1
+                            cb_line(mut cb, "}")
+                        }
+                        let k2_expr = emit_eval_i64(prog, metas, mut env, k2_e, mut cb, mode, false, "")
+                        let (h2, lo2, hi2) = expr_proven_range(prog, metas, env, k2_e)
+                        let k2_v = cb_fresh(mut cb, "tk2")
+                        cb_line(mut cb, "let ${k2_v}: i64 = ${k2_expr}")
+                        if !(h2 && lo2 >= 0 && hi2.to_u64() < m.len2) {
+                            cb_line(mut cb, "if ${k2_v} < 0 || ${k2_v}.to_u64() >= ${fmt_u64_lit(m.len2)} {")
+                            cb.indent += 1
+                            emit_deopt_abort(mut cb, mode, false, "")
+                            cb.indent -= 1
+                            cb_line(mut cb, "}")
+                        }
+                        let wi = cb_fresh(mut cb, "twi")
+                        let sw = cb_fresh(mut cb, "tsw")
+                        let sl = cb_fresh(mut cb, "tsl")
+                        cb_line(mut cb, "let ${wi} = ${fmt_u64_lit(m.word_idx)} + ${k1_v}.to_u64() * ${fmt_u64_lit(m.len2)} + ${k2_v}.to_u64()")
+                        cb_line(mut cb, "let ${sw} = get_word(${next_name}, ${wi})")
+                        cb_line(mut cb, "let ${sl} = ${sw} & 0xff")
+                        cb_line(mut cb, "if ${sl} == 0 {")
+                        cb.indent += 1
+                        emit_deopt_abort(mut cb, mode, false, "")
+                        cb.indent -= 1
+                        cb_line(mut cb, "}")
+                        cb_line(mut cb, "set_word(mut ${next_name}, ${wi}, ((${sw} >> 8) & 0xffffffffffffff00) | (${sl} - 1))")
+                    },
+                    .Append(k1_e, k2_e, elem_e) => {
+                        let k1_expr = emit_eval_i64(prog, metas, mut env, k1_e, mut cb, mode, false, "")
+                        let (h1, lo1, hi1) = expr_proven_range(prog, metas, env, k1_e)
+                        let k1_v = cb_fresh(mut cb, "ak1")
+                        cb_line(mut cb, "let ${k1_v}: i64 = ${k1_expr}")
+                        if !(h1 && lo1 >= 0 && hi1.to_u64() < m.len1) {
+                            cb_line(mut cb, "if ${k1_v} < 0 || ${k1_v}.to_u64() >= ${fmt_u64_lit(m.len1)} {")
+                            cb.indent += 1
+                            emit_deopt_abort(mut cb, mode, false, "")
+                            cb.indent -= 1
+                            cb_line(mut cb, "}")
+                        }
+                        let k2_expr = emit_eval_i64(prog, metas, mut env, k2_e, mut cb, mode, false, "")
+                        let (h2, lo2, hi2) = expr_proven_range(prog, metas, env, k2_e)
+                        let k2_v = cb_fresh(mut cb, "ak2")
+                        cb_line(mut cb, "let ${k2_v}: i64 = ${k2_expr}")
+                        if !(h2 && lo2 >= 0 && hi2.to_u64() < m.len2) {
+                            cb_line(mut cb, "if ${k2_v} < 0 || ${k2_v}.to_u64() >= ${fmt_u64_lit(m.len2)} {")
+                            cb.indent += 1
+                            emit_deopt_abort(mut cb, mode, false, "")
+                            cb.indent -= 1
+                            cb_line(mut cb, "}")
+                        }
+                        let ee = emit_eval_i64(prog, metas, mut env, elem_e, mut cb, mode, false, "")
+                        let (hr, elo, ehi) = expr_proven_range(prog, metas, env, elem_e)
+                        let byte_expr = if hr && elo >= m.val_lo && ehi <= m.val_hi {
+                            if m.val_lo == 0 {
+                                "(${ee}).to_u64()"
+                            } else {
+                                "((${ee}).to_u64() - ${fmt_u64_lit(aot_i64_bits(m.val_lo))})"
+                            }
+                        } else {
+                            let ev = cb_fresh(mut cb, "ae")
+                            cb_line(mut cb, "let ${ev}: i64 = ${ee}")
+                            cb_line(mut cb, "if ${ev} < ${fmt_i64_lit(m.val_lo)} || ${ev} > ${fmt_i64_lit(m.val_hi)} {")
+                            cb.indent += 1
+                            emit_deopt_abort(mut cb, mode, false, "")
+                            cb.indent -= 1
+                            cb_line(mut cb, "}")
+                            if m.val_lo == 0 {
+                                "${ev}.to_u64()"
+                            } else {
+                                "(${ev}.to_u64() - ${fmt_u64_lit(aot_i64_bits(m.val_lo))})"
+                            }
+                        }
+                        let wi = cb_fresh(mut cb, "awi")
+                        let sw = cb_fresh(mut cb, "asw")
+                        let sl = cb_fresh(mut cb, "asl")
+                        cb_line(mut cb, "let ${wi} = ${fmt_u64_lit(m.word_idx)} + ${k1_v}.to_u64() * ${fmt_u64_lit(m.len2)} + ${k2_v}.to_u64()")
+                        cb_line(mut cb, "let ${sw} = get_word(${next_name}, ${wi})")
+                        cb_line(mut cb, "let ${sl} = ${sw} & 0xff")
+                        cb_line(mut cb, "if ${sl} >= ${fmt_u64_lit(m.cap_len)} {")
+                        cb.indent += 1
+                        emit_deopt_abort(mut cb, mode, false, "")
+                        cb.indent -= 1
+                        cb_line(mut cb, "}")
+                        cb_line(mut cb, "set_word(mut ${next_name}, ${wi}, (${sw} + 1) | ((${byte_expr} & 0xff) << ((${sl} + 1) << 3)))")
+                    },
+                }
+            }
+        },
+        .AssignNestedSeqRowAppend(vi, k1_e, skip_opt, elem_e) => {
+            let m = metas.vars[vi.to_u64()]
+            let k1_expr = emit_eval_i64(prog, metas, mut env, k1_e, mut cb, mode, false, "")
+            let (h1, lo1, hi1) = expr_proven_range(prog, metas, env, k1_e)
+            let k1_v = cb_fresh(mut cb, "bk1")
+            cb_line(mut cb, "let ${k1_v}: i64 = ${k1_expr}")
+            if !(h1 && lo1 >= 0 && hi1.to_u64() < m.len1) {
+                cb_line(mut cb, "if ${k1_v} < 0 || ${k1_v}.to_u64() >= ${fmt_u64_lit(m.len1)} {")
+                cb.indent += 1
+                emit_deopt_abort(mut cb, mode, false, "")
+                cb.indent -= 1
+                cb_line(mut cb, "}")
+            }
+            let skip_v = if skip_opt is .Some(se) {
+                let s_expr = emit_eval_i64(prog, metas, mut env, se, mut cb, mode, false, "")
+                let sv = cb_fresh(mut cb, "bsk")
+                cb_line(mut cb, "let ${sv}: i64 = ${s_expr}")
+                sv
+            } else {
+                ""
+            }
+            let ee = emit_eval_i64(prog, metas, mut env, elem_e, mut cb, mode, false, "")
+            let (hr, elo, ehi) = expr_proven_range(prog, metas, env, elem_e)
+            let eb_v = cb_fresh(mut cb, "beb")
+            if hr && elo >= m.val_lo && ehi <= m.val_hi {
+                if m.val_lo == 0 {
+                    cb_line(mut cb, "let ${eb_v} = (${ee}).to_u64() & 0xff")
+                } else {
+                    cb_line(mut cb, "let ${eb_v} = ((${ee}).to_u64() - ${fmt_u64_lit(aot_i64_bits(m.val_lo))}) & 0xff")
+                }
+            } else {
+                let ev = cb_fresh(mut cb, "bev")
+                cb_line(mut cb, "let ${ev}: i64 = ${ee}")
+                cb_line(mut cb, "if ${ev} < ${fmt_i64_lit(m.val_lo)} || ${ev} > ${fmt_i64_lit(m.val_hi)} {")
+                cb.indent += 1
+                emit_deopt_abort(mut cb, mode, false, "")
+                cb.indent -= 1
+                cb_line(mut cb, "}")
+                if m.val_lo == 0 {
+                    cb_line(mut cb, "let ${eb_v} = ${ev}.to_u64() & 0xff")
+                } else {
+                    cb_line(mut cb, "let ${eb_v} = (${ev}.to_u64() - ${fmt_u64_lit(aot_i64_bits(m.val_lo))}) & 0xff")
+                }
+            }
+            let rb = cb_fresh(mut cb, "brb")
+            let k2 = cb_fresh(mut cb, "bk2")
+            cb_line(mut cb, "let ${rb} = ${fmt_u64_lit(m.word_idx)} + ${k1_v}.to_u64() * ${fmt_u64_lit(m.len2)}")
+            cb_line(mut cb, "for ${k2} in 0u64..${fmt_u64_lit(m.len2)} {")
+            cb.indent += 1
+            if !skip_v.is_empty() {
+                cb_line(mut cb, "if ${k2}.to_i64() == ${skip_v} { continue }")
+            }
+            let wi = cb_fresh(mut cb, "bwi")
+            let sw = cb_fresh(mut cb, "bsw")
+            let sl = cb_fresh(mut cb, "bsl")
+            cb_line(mut cb, "let ${wi} = ${rb} + ${k2}")
+            cb_line(mut cb, "let ${sw} = get_word(${next_name}, ${wi})")
+            cb_line(mut cb, "let ${sl} = ${sw} & 0xff")
+            cb_line(mut cb, "if ${sl} >= ${fmt_u64_lit(m.cap_len)} {")
+            cb.indent += 1
+            emit_deopt_abort(mut cb, mode, false, "")
+            cb.indent -= 1
+            cb_line(mut cb, "}")
+            cb_line(mut cb, "set_word(mut ${next_name}, ${wi}, (${sw} + 1) | (${eb_v} << ((${sl} + 1) << 3)))")
+            cb.indent -= 1
+            cb_line(mut cb, "}")
+        },
+        .AssignNestedRec(vi, updates) => {
+            let m = metas.vars[vi.to_u64()]
+            for u in updates {
+                let k1_e = emit_eval_i64(prog, metas, mut env, u.k1_expr, mut cb, mode, false, "")
+                let (h1, lo1, hi1) = expr_proven_range(prog, metas, env, u.k1_expr)
+                let k1_v = if h1 && lo1 >= 0 && hi1.to_u64() < m.len1 && is_pure_inline(prog, metas, env, u.k1_expr) {
+                    k1_e
+                } else {
+                    let kv = cb_fresh(mut cb, "rk1")
+                    cb_line(mut cb, "let ${kv}: i64 = ${k1_e}")
+                    if !(h1 && lo1 >= 0 && hi1.to_u64() < m.len1) {
+                        cb_line(mut cb, "if ${kv} < 0 || ${kv}.to_u64() >= ${fmt_u64_lit(m.len1)} {")
+                        cb.indent += 1
+                        emit_deopt_abort(mut cb, mode, false, "")
+                        cb.indent -= 1
+                        cb_line(mut cb, "}")
+                    }
+                    kv
+                }
+                let k2_e = emit_eval_i64(prog, metas, mut env, u.k2_expr, mut cb, mode, false, "")
+                let (h2, lo2, hi2) = expr_proven_range(prog, metas, env, u.k2_expr)
+                let k2_v = if h2 && lo2 >= 0 && hi2.to_u64() < m.len2 && is_pure_inline(prog, metas, env, u.k2_expr) {
+                    k2_e
+                } else {
+                    let kv = cb_fresh(mut cb, "rk2")
+                    cb_line(mut cb, "let ${kv}: i64 = ${k2_e}")
+                    if !(h2 && lo2 >= 0 && hi2.to_u64() < m.len2) {
+                        cb_line(mut cb, "if ${kv} < 0 || ${kv}.to_u64() >= ${fmt_u64_lit(m.len2)} {")
+                        cb.indent += 1
+                        emit_deopt_abort(mut cb, mode, false, "")
+                        cb.indent -= 1
+                        cb_line(mut cb, "}")
+                    }
+                    kv
+                }
+                let fm = metas.rec_fields[m.field_base + u.field_idx.to_u64()]
+                let ve = emit_eval_i64(prog, metas, mut env, u.val_expr, mut cb, mode, false, "")
+                let (hv, vlo, vhi) = expr_proven_range(prog, metas, env, u.val_expr)
+                let raw_expr = if hv && vlo >= fm.val_lo && vhi <= fm.val_hi {
+                    if fm.val_lo == 0 {
+                        "(${ve}).to_u64()"
+                    } else {
+                        "((${ve}).to_u64() - ${fmt_u64_lit(aot_i64_bits(fm.val_lo))})"
+                    }
+                } else {
+                    let vv = cb_fresh(mut cb, "rv")
+                    cb_line(mut cb, "let ${vv}: i64 = ${ve}")
+                    cb_line(mut cb, "if ${vv} < ${fmt_i64_lit(fm.val_lo)} || ${vv} > ${fmt_i64_lit(fm.val_hi)} {")
+                    cb.indent += 1
+                    emit_deopt_abort(mut cb, mode, false, "")
+                    cb.indent -= 1
+                    cb_line(mut cb, "}")
+                    if fm.val_lo == 0 {
+                        "${vv}.to_u64()"
+                    } else {
+                        "(${vv}.to_u64() - ${fmt_u64_lit(aot_i64_bits(fm.val_lo))})"
+                    }
+                }
+                emit_nested_rec_set_inline(mut cb, next_name, m, fm, k1_v, k2_v, raw_expr)
+            }
+        },
+        .AssignBitSetInsert(vi, bit_e) => {
+            let m = metas.vars[vi.to_u64()]
+            if m.num_words == 1 {
+                let be = emit_eval_i64(prog, metas, mut env, bit_e, mut cb, mode, false, "")
+                let (hr, blo, bhi) = expr_proven_range(prog, metas, env, bit_e)
+                if hr && blo >= 0 && bhi.to_u64() < m.cap_len {
+                    cb_line(mut cb, "${next_name}.w${m.word_idx} = ${next_name}.w${m.word_idx} | (1u64 << (${be}).to_u64())")
+                } else {
+                    let bv = cb_fresh(mut cb, "bi")
+                    cb_line(mut cb, "let ${bv}: i64 = ${be}")
+                    cb_line(mut cb, "if ${bv} < 0 || ${bv}.to_u64() >= ${fmt_u64_lit(m.cap_len)} {")
+                    cb.indent += 1
+                    emit_deopt_abort(mut cb, mode, false, "")
+                    cb.indent -= 1
+                    cb_line(mut cb, "}")
+                    cb_line(mut cb, "${next_name}.w${m.word_idx} = ${next_name}.w${m.word_idx} | (1u64 << ${bv}.to_u64())")
+                }
+            } else if prog.exprs[bit_e.to_u64()] is .Const(c) {
+                if c < 0 || c.to_u64() >= m.cap_len {
+                    emit_deopt_abort(mut cb, mode, false, "")
+                } else {
+                    let w_off = m.word_idx + (c.to_u64() >> 6)
+                    let bit_val = 1u64 << (c.to_u64() & 63)
+                    cb_line(mut cb, "${next_name}.w${w_off} = ${next_name}.w${w_off} | ${fmt_u64_lit(bit_val)}")
+                }
+            } else {
+                let be = emit_eval_i64(prog, metas, mut env, bit_e, mut cb, mode, false, "")
+                let (hr, blo, bhi) = expr_proven_range(prog, metas, env, bit_e)
+                let bv = cb_fresh(mut cb, "bi")
+                cb_line(mut cb, "let ${bv}: i64 = ${be}")
+                if !(hr && blo >= 0 && bhi.to_u64() < m.cap_len) {
+                    cb_line(mut cb, "if ${bv} < 0 || ${bv}.to_u64() >= ${fmt_u64_lit(m.cap_len)} {")
+                    cb.indent += 1
+                    emit_deopt_abort(mut cb, mode, false, "")
+                    cb.indent -= 1
+                    cb_line(mut cb, "}")
+                }
+                let bwi = cb_fresh(mut cb, "bwi")
+                cb_line(mut cb, "let ${bwi} = ${fmt_u64_lit(m.word_idx)} + (${bv}.to_u64() >> 6)")
+                cb_line(mut cb, "set_word(mut ${next_name}, ${bwi}, get_word(${next_name}, ${bwi}) | (1u64 << (${bv}.to_u64() & 63)))")
             }
         },
         .AssignBitSetRemove(vi, bit_e) => {
-            let m = metas[vi.to_u64()]
-            let be = emit_eval_i64(prog, metas, mut env, bit_e, mut cb, mode, false, "")
-            let (hr, blo, bhi) = expr_proven_range(prog, metas, env, bit_e)
-            if hr && blo >= 0 && bhi.to_u64() < m.cap_len {
-                cb_line(mut cb, "${next_name}.w${m.word_idx} = ${next_name}.w${m.word_idx} & ((1u64 << (${be}).to_u64()) ^ 0xffffffffffffffff)")
+            let m = metas.vars[vi.to_u64()]
+            if m.num_words == 1 {
+                let be = emit_eval_i64(prog, metas, mut env, bit_e, mut cb, mode, false, "")
+                let (hr, blo, bhi) = expr_proven_range(prog, metas, env, bit_e)
+                if hr && blo >= 0 && bhi.to_u64() < m.cap_len {
+                    cb_line(mut cb, "${next_name}.w${m.word_idx} = ${next_name}.w${m.word_idx} & ((1u64 << (${be}).to_u64()) ^ 0xffffffffffffffff)")
+                } else {
+                    let bv = cb_fresh(mut cb, "br")
+                    cb_line(mut cb, "let ${bv}: i64 = ${be}")
+                    cb_line(mut cb, "if ${bv} >= 0 && ${bv}.to_u64() < ${fmt_u64_lit(m.cap_len)} {")
+                    cb.indent += 1
+                    cb_line(mut cb, "${next_name}.w${m.word_idx} = ${next_name}.w${m.word_idx} & ((1u64 << ${bv}.to_u64()) ^ 0xffffffffffffffff)")
+                    cb.indent -= 1
+                    cb_line(mut cb, "}")
+                }
+            } else if prog.exprs[bit_e.to_u64()] is .Const(c) {
+                if c >= 0 && c.to_u64() < m.cap_len {
+                    let w_off = m.word_idx + (c.to_u64() >> 6)
+                    let clear_mask = (1u64 << (c.to_u64() & 63)) ^ 0xffffffffffffffff
+                    cb_line(mut cb, "${next_name}.w${w_off} = ${next_name}.w${w_off} & ${fmt_u64_lit(clear_mask)}")
+                }
             } else {
+                let be = emit_eval_i64(prog, metas, mut env, bit_e, mut cb, mode, false, "")
                 let bv = cb_fresh(mut cb, "br")
                 cb_line(mut cb, "let ${bv}: i64 = ${be}")
                 cb_line(mut cb, "if ${bv} >= 0 && ${bv}.to_u64() < ${fmt_u64_lit(m.cap_len)} {")
                 cb.indent += 1
-                cb_line(mut cb, "${next_name}.w${m.word_idx} = ${next_name}.w${m.word_idx} & ((1u64 << ${bv}.to_u64()) ^ 0xffffffffffffffff)")
+                let bwi = cb_fresh(mut cb, "bwi")
+                cb_line(mut cb, "let ${bwi} = ${fmt_u64_lit(m.word_idx)} + (${bv}.to_u64() >> 6)")
+                cb_line(mut cb, "set_word(mut ${next_name}, ${bwi}, get_word(${next_name}, ${bwi}) & ((1u64 << (${bv}.to_u64() & 63)) ^ 0xffffffffffffffff))")
                 cb.indent -= 1
                 cb_line(mut cb, "}")
             }
         },
         .AssignBitSetExpr(vi, mask_e) => {
-            let m = metas[vi.to_u64()]
+            let m = metas.vars[vi.to_u64()]
             let me = emit_eval_i64(prog, metas, mut env, mask_e, mut cb, mode, false, "")
             let bits = cb_fresh(mut cb, "bs")
             let inv_mask = m.full_mask ^ 0xffffffffffffffff
@@ -1528,7 +2584,7 @@ priv fn emit_assign_step(
             cb_line(mut cb, "${next_name}.w${m.word_idx} = ${bits}")
         },
         .AssignSeqAppend(vi, elem_e) => {
-            let m = metas[vi.to_u64()]
+            let m = metas.vars[vi.to_u64()]
             let ee = emit_eval_i64(prog, metas, mut env, elem_e, mut cb, mode, false, "")
             let (hr, elo, ehi) = expr_proven_range(prog, metas, env, elem_e)
             let byte_expr = if hr && elo >= m.val_lo && ehi <= m.val_hi {
@@ -1574,7 +2630,7 @@ priv fn emit_assign_step(
             }
         },
         .AssignSeqTail(vi) => {
-            let m = metas[vi.to_u64()]
+            let m = metas.vars[vi.to_u64()]
             let sw = cb_fresh(mut cb, "tw")
             let sl = cb_fresh(mut cb, "tl")
             cb_line(mut cb, "let ${sw} = ${next_name}.w${m.word_idx}")
@@ -1604,7 +2660,7 @@ priv fn emit_assign_step(
             }
         },
         .AssignSeqEmpty(vi) => {
-            let m = metas[vi.to_u64()]
+            let m = metas.vars[vi.to_u64()]
             for j in 0..m.num_words {
                 cb_line(mut cb, "${next_name}.w${m.word_idx + j} = 0")
             }
@@ -1617,7 +2673,7 @@ priv fn emit_assign_step(
 
 priv fn emit_seq_steps(
     prog: PackedProgram,
-    metas: [AotVarMeta],
+    metas: AotMetas,
     mut env: LocalEnv,
     steps: [u32],
     start: u64,
@@ -1631,7 +2687,7 @@ priv fn emit_seq_steps(
     let n = steps.len()
     if start >= n {
         env.next_state = move prev_next_state
-        emit_leaf_sink(mut cb, base_state, mode)
+        emit_leaf_sink(mut cb, base_state, mode, prog.layout.stride > 8)
         return
     }
     let sid = steps[start]
@@ -1659,7 +2715,11 @@ priv fn emit_seq_steps(
                 base_state
             } else {
                 let nn = cb_fresh(mut cb, "next")
-                cb_line(mut cb, "let ${nn} = ${base_state}")
+                if prog.layout.stride > 8 {
+                    cb_line(mut cb, "let ${nn} = ${base_state}.clone()")
+                } else {
+                    cb_line(mut cb, "let ${nn} = ${base_state}")
+                }
                 nn
             }
             emit_assign_step(prog, metas, mut env, sid, cur_next, mut cb, mode)
@@ -1671,7 +2731,7 @@ priv fn emit_seq_steps(
 
 priv fn emit_action(
     prog: PackedProgram,
-    metas: [AotVarMeta],
+    metas: AotMetas,
     mut env: LocalEnv,
     action_id: u32,
     base_state: str,
@@ -1773,6 +2833,40 @@ priv fn emit_action(
             cb.indent -= 1
             cb_line(mut cb, "}")
         },
+        .ExistsBitSet(slot, vi, mask_id, body) => {
+            let m = metas.vars[vi.to_u64()]
+            let mw = prog.bitset_masks[mask_id.to_u64()]
+            let emitted: u64 = 0
+            for j in 0..m.num_words {
+                if mw[j] == 0 {
+                    continue
+                }
+                if emitted > 0 {
+                    cb_line(mut cb, "if ${emit_stop_check(mode)} { return }")
+                }
+                let rem = cb_fresh(mut cb, "arem")
+                let tz = cb_fresh(mut cb, "atz")
+                let lv = cb_fresh(mut cb, "loc")
+                cb_line(mut cb, "let ${rem} = curr.w${m.word_idx + j} & ${fmt_u64_lit(mw[j])}")
+                cb_line(mut cb, "while ${rem} != 0 {")
+                cb.indent += 1
+                cb_line(mut cb, "let ${tz} = std.u64.trailing_zeros(${rem})")
+                cb_line(mut cb, "${rem} = std.u64.clear_lowest(${rem})")
+                let base_bit = j << 6
+                if base_bit == 0 {
+                    cb_line(mut cb, "let ${lv}: i64 = ${tz}.to_i64()")
+                } else {
+                    cb_line(mut cb, "let ${lv}: i64 = (${fmt_u64_lit(base_bit)} + ${tz}).to_i64()")
+                }
+                let saved = local_env_push(mut env, slot, lv.clone(), true, 0, m.cap_len.to_i64() - 1)
+                emit_action(prog, metas, mut env, body, base_state, false, mut cb, mode)
+                local_env_pop(mut env, move saved)
+                cb_line(mut cb, "if ${emit_stop_check(mode)} { break }")
+                cb.indent -= 1
+                cb_line(mut cb, "}")
+                emitted += 1
+            }
+        },
         .If(cond_e, then_a, else_a) => {
             let cond = emit_eval_bool(prog, metas, mut env, cond_e, mut cb, mode, false, "")
             cb_line(mut cb, "if ${cond} {")
@@ -1798,15 +2892,19 @@ priv fn emit_action(
             let cond = emit_eval_bool(prog, metas, mut env, e, mut cb, mode, false, "")
             cb_line(mut cb, "if ${cond} {")
             cb.indent += 1
-            emit_leaf_sink(mut cb, base_state, mode)
+            emit_leaf_sink(mut cb, base_state, mode, prog.layout.stride > 8)
             cb.indent -= 1
             cb_line(mut cb, "}")
         },
         _ => {
             let nn = cb_fresh(mut cb, "next")
-            cb_line(mut cb, "let ${nn} = ${base_state}")
+            if prog.layout.stride > 8 {
+                cb_line(mut cb, "let ${nn} = ${base_state}.clone()")
+            } else {
+                cb_line(mut cb, "let ${nn} = ${base_state}")
+            }
             emit_assign_step(prog, metas, mut env, action_id, nn, mut cb, mode)
-            emit_leaf_sink(mut cb, nn, mode)
+            emit_leaf_sink(mut cb, nn, mode, prog.layout.stride > 8)
         },
     }
     env.next_state = move prev_next_state
@@ -1887,14 +2985,32 @@ priv fn emit_format_state(
                     emit_bitset_formatter(mut cb, "fmt_var_${vi}_bitset", univ, interner)
                 }
             },
+            .NestedFuncScalar { dom1: _, dom1_kind: _, dom2: _, dom2_kind: _, range, word_idx: _, num_words: _, len1: _, len2: _ } => {
+                if range is .Enum(vals) {
+                    emit_enum_formatter(mut cb, "fmt_var_${vi}_nrange", vals, interner)
+                } else if range is .BitSet(univ) {
+                    emit_bitset_formatter(mut cb, "fmt_var_${vi}_nbitset", univ, interner)
+                }
+            },
+            .NestedFuncSeq { dom1: _, dom1_kind: _, dom2: _, dom2_kind: _, elem_universe, elem_kind: _, max_len: _, cap_len: _, word_idx: _, num_words: _, len1: _, len2: _ } => {
+                emit_enum_formatter(mut cb, "fmt_var_${vi}_nelem", elem_universe, interner)
+            },
+            .NestedFuncRecord { dom1: _, dom1_kind: _, dom2: _, dom2_kind: _, fields, bytes_per_rec: _, word_idx: _, num_words: _, len1: _, len2: _ } => {
+                for fi in 0..fields.len() {
+                    if fields[fi].kind is .Enum(vals) {
+                        emit_enum_formatter(mut cb, "fmt_var_${vi}_f${fi}_enum", vals, interner)
+                    } else if fields[fi].kind is .BitSet(univ) {
+                        emit_bitset_formatter(mut cb, "fmt_var_${vi}_f${fi}_bitset", univ, interner)
+                    }
+                }
+            },
             .BoundedSeq { elem_universe, elem_kind: _, max_len: _, cap_len: _, word_idx: _, num_words: _ } => {
                 emit_enum_formatter(mut cb, "fmt_var_${vi}_elem", elem_universe, interner)
             },
-            .BitSet { universe: _, word_idx: _ } => {},
+            .BitSet { universe: _, word_idx: _, num_words: _ } => {},
         }
     }
 
-    cb_line(mut cb, "@overflow(wrap)")
     cb_line(mut cb, "priv fn format_state(s: State) -> str {")
     cb.indent += 1
     cb_line(mut cb, "let out = \"\"")
@@ -1919,14 +3035,15 @@ priv fn emit_format_state(
                     },
                 }
             },
-            .BitSet { universe, word_idx } => {
+            .BitSet { universe, word_idx, num_words: _ } => {
                 cb_line(mut cb, "out.push(\"{\")")
                 if !universe.is_empty() {
                     cb_line(mut cb, "let first_${vi} = true")
-                    cb_line(mut cb, "let mask_${vi} = s.w${word_idx}")
                     for b in 0..universe.len() {
+                        let w_off = word_idx + (b >> 6)
+                        let b_sh = b & 63
                         let formatted = escape_blood_str(format_val(universe[b], interner))
-                        cb_line(mut cb, "if ((mask_${vi} >> ${b}u64) & 1) != 0 {")
+                        cb_line(mut cb, "if ((s.w${w_off} >> ${b_sh}u64) & 1) != 0 {")
                         cb.indent += 1
                         cb_line(mut cb, "if !first_${vi} { out.push(\", \") }")
                         cb_line(mut cb, "first_${vi} = false")
@@ -1970,7 +3087,7 @@ priv fn emit_format_state(
                                 if lo == 0 {
                                     cb_line(mut cb, "std.text.push_i64(mut out, ${raw_expr}.to_i64())")
                                 } else {
-                                    cb_line(mut cb, "std.text.push_i64(mut out, (${fmt_u64_lit(aot_i64_bits(lo))} + ${raw_expr}).to_i64())")
+                                    cb_line(mut cb, "std.text.push_i64(mut out, ${fmt_i64_lit(lo)} + ${raw_expr}.to_i64())")
                                 }
                             },
                             .Enum(_) => {
@@ -1983,6 +3100,121 @@ priv fn emit_format_state(
                     }
                     cb_line(mut cb, if is_rec { "out.push(\"]\")" } else { "out.push(\")\")" })
                 }
+            },
+            .NestedFuncScalar { dom1, dom1_kind: _, dom2, dom2_kind: _, range, word_idx, num_words: _, len1, len2 } => {
+                cb_line(mut cb, "out.push(\"(\")")
+                for k1 in 0..len1 {
+                    if k1 > 0 { cb_line(mut cb, "out.push(\" @@ \")") }
+                    let k1f = format_val(dom1[k1], interner)
+                    cb_line(mut cb, "out.push(${escape_blood_str("${k1f} :> (")})")
+                    for k2 in 0..len2 {
+                        if k2 > 0 { cb_line(mut cb, "out.push(\" @@ \")") }
+                        let k2f = format_val(dom2[k2], interner)
+                        cb_line(mut cb, "out.push(${escape_blood_str("${k2f} :> ")})")
+                        let slot = k1 * len2 + k2
+                        let wi = word_idx + (slot >> 3)
+                        let sh = (slot & 7) << 3
+                        let raw_expr = if sh == 0 {
+                            "(s.w${wi} & 0xff)"
+                        } else {
+                            "((s.w${wi} >> ${sh}u64) & 0xff)"
+                        }
+                        match range {
+                            .Bool => {
+                                cb_line(mut cb, "out.push(if ${raw_expr} != 0 { \"TRUE\" } else { \"FALSE\" })")
+                            },
+                            .IntRange(lo, _) => {
+                                if lo == 0 {
+                                    cb_line(mut cb, "std.text.push_i64(mut out, ${raw_expr}.to_i64())")
+                                } else {
+                                    cb_line(mut cb, "std.text.push_i64(mut out, ${fmt_i64_lit(lo)} + ${raw_expr}.to_i64())")
+                                }
+                            },
+                            .Enum(_) => {
+                                cb_line(mut cb, "out.push(fmt_var_${vi}_nrange(${raw_expr}))")
+                            },
+                            .BitSet(_) => {
+                                cb_line(mut cb, "out.push(fmt_var_${vi}_nbitset(${raw_expr}))")
+                            },
+                        }
+                    }
+                    cb_line(mut cb, "out.push(\")\")")
+                }
+                cb_line(mut cb, "out.push(\")\")")
+            },
+            .NestedFuncSeq { dom1, dom1_kind: _, dom2, dom2_kind: _, elem_universe: _, elem_kind: _, max_len: _, cap_len: _, word_idx, num_words: _, len1, len2 } => {
+                cb_line(mut cb, "out.push(\"(\")")
+                for k1 in 0..len1 {
+                    if k1 > 0 { cb_line(mut cb, "out.push(\" @@ \")") }
+                    let k1f = format_val(dom1[k1], interner)
+                    cb_line(mut cb, "out.push(${escape_blood_str("${k1f} :> (")})")
+                    for k2 in 0..len2 {
+                        if k2 > 0 { cb_line(mut cb, "out.push(\" @@ \")") }
+                        let k2f = format_val(dom2[k2], interner)
+                        cb_line(mut cb, "out.push(${escape_blood_str("${k2f} :> <<")})")
+                        let sw = word_idx + k1 * len2 + k2
+                        let sl = "nsl_${vi}_${k1}_${k2}"
+                        let ki = "nsk_${vi}_${k1}_${k2}"
+                        cb_line(mut cb, "let ${sl} = s.w${sw} & 0xff")
+                        cb_line(mut cb, "for ${ki} in 0u64..${sl} {")
+                        cb.indent += 1
+                        cb_line(mut cb, "if ${ki} > 0 { out.push(\", \") }")
+                        cb_line(mut cb, "out.push(fmt_var_${vi}_nelem((s.w${sw} >> ((${ki} + 1) << 3)) & 0xff))")
+                        cb.indent -= 1
+                        cb_line(mut cb, "}")
+                        cb_line(mut cb, "out.push(\">>\")")
+                    }
+                    cb_line(mut cb, "out.push(\")\")")
+                }
+                cb_line(mut cb, "out.push(\")\")")
+            },
+            .NestedFuncRecord { dom1, dom1_kind: _, dom2, dom2_kind: _, fields, bytes_per_rec, word_idx, num_words: _, len1, len2 } => {
+                cb_line(mut cb, "out.push(\"(\")")
+                for k1 in 0..len1 {
+                    if k1 > 0 { cb_line(mut cb, "out.push(\" @@ \")") }
+                    let k1f = format_val(dom1[k1], interner)
+                    cb_line(mut cb, "out.push(${escape_blood_str("${k1f} :> (")})")
+                    for k2 in 0..len2 {
+                        if k2 > 0 { cb_line(mut cb, "out.push(\" @@ \")") }
+                        let k2f = format_val(dom2[k2], interner)
+                        cb_line(mut cb, "out.push(${escape_blood_str("${k2f} :> [")})")
+                        let slot = k1 * len2 + k2
+                        for fi in 0..fields.len() {
+                            if fi > 0 { cb_line(mut cb, "out.push(\", \")") }
+                            let fl = fields[fi]
+                            cb_line(mut cb, "out.push(${escape_blood_str("${fl.name} |-> ")})")
+                            let bp = slot * bytes_per_rec + fl.byte_offset
+                            let wi = word_idx + (bp >> 3)
+                            let sh = ((bp & 7) << 3) + fl.bit_shift
+                            let raw_expr = if sh == 0 {
+                                "(s.w${wi} & ${fmt_u64_lit(fl.bit_mask)})"
+                            } else {
+                                "((s.w${wi} >> ${sh}u64) & ${fmt_u64_lit(fl.bit_mask)})"
+                            }
+                            match fl.kind {
+                                .Bool => {
+                                    cb_line(mut cb, "out.push(if ${raw_expr} != 0 { \"TRUE\" } else { \"FALSE\" })")
+                                },
+                                .IntRange(lo, _) => {
+                                    if lo == 0 {
+                                        cb_line(mut cb, "std.text.push_i64(mut out, ${raw_expr}.to_i64())")
+                                    } else {
+                                        cb_line(mut cb, "std.text.push_i64(mut out, ${fmt_i64_lit(lo)} + ${raw_expr}.to_i64())")
+                                    }
+                                },
+                                .Enum(_) => {
+                                    cb_line(mut cb, "out.push(fmt_var_${vi}_f${fi}_enum(${raw_expr}))")
+                                },
+                                .BitSet(_) => {
+                                    cb_line(mut cb, "out.push(fmt_var_${vi}_f${fi}_bitset(${raw_expr}))")
+                                },
+                            }
+                        }
+                        cb_line(mut cb, "out.push(\"]\")")
+                    }
+                    cb_line(mut cb, "out.push(\")\")")
+                }
+                cb_line(mut cb, "out.push(\")\")")
             },
             .BoundedSeq { elem_universe: _, elem_kind: _, max_len: _, cap_len: _, word_idx, num_words } => {
                 cb_line(mut cb, "out.push(\"<<\")")
@@ -2035,8 +3267,9 @@ pub fn emit_blood_checker(
     cb_line(mut cb, "priv const NO_PARENT: u32 = 0xffffffff")
     cb_line(mut cb, "")
 
-    // Exact-width State struct
-    cb_line(mut cb, "@derive(Copy, Eq)")
+    // Exact-width State struct (non-Copy above 64 bytes for zero large-copy lints & borrow efficiency)
+    let large_state = stride > 8
+    cb_line(mut cb, if large_state { "@derive(Eq)" } else { "@derive(Copy, Eq)" })
     cb_line(mut cb, "priv struct State {")
     cb.indent += 1
     for i in 0..stride {
@@ -2210,7 +3443,7 @@ pub fn emit_blood_checker(
                 zero_fields.push("w${i}: 0u64")
             }
             cb_line(mut cb, "let st = State { ${zero_fields} }")
-            emit_init_plan_loops(mut cb, plan, 0)
+            emit_init_plan_loops(mut cb, plan, 0, large_state)
             cb_line(mut cb, "out")
             cb.indent -= 1
             cb_line(mut cb, "}")
@@ -2338,7 +3571,7 @@ pub fn emit_blood_checker(
     emit_fp_sets(mut cb)
 
     // Worker & single-thread contexts + fused hot/cold leaf sinks
-    emit_bfs_contexts(mut cb, usage.has_constraints, has_invs)
+    emit_bfs_contexts(mut cb, usage.has_constraints, has_invs, stride)
 
     // Compiled straight-line Next action (3 specialized entrypoints: single, parallel, trace-replay)
     cb_line(mut cb, "@overflow(wrap)")
@@ -2381,22 +3614,23 @@ pub fn emit_blood_checker(
     // Trace reconstruction, BFS runners, and CLI main
     let min_seen = ((prog.init_states.len() * 100) / 55) + 16
     let init_seen_cap = if min_seen > 65536 { min_seen } else { 65536 }
-    emit_bfs_runners_and_main(mut cb, usage.has_constraints, has_invs, init_seen_cap)
+    emit_bfs_runners_and_main(mut cb, usage.has_constraints, has_invs, init_seen_cap, large_state)
 
     cb.out
 }
 
-priv fn emit_init_plan_loops(mut cb: CodeBuf, plan: PackedInitPlan, vi: u64) {
+priv fn emit_init_plan_loops(mut cb: CodeBuf, plan: PackedInitPlan, vi: u64, large_state: bool) {
+    let push_st = if large_state { "out.push(st.clone())" } else { "out.push(st)" }
     if vi >= plan.vars.len() {
         if plan.filter.is_some() {
             cb_line(mut cb, "let f_deopt = false")
             cb_line(mut cb, "if check_init_filter(st, mut f_deopt) && !f_deopt {")
             cb.indent += 1
-            cb_line(mut cb, "out.push(st)")
+            cb_line(mut cb, push_st)
             cb.indent -= 1
             cb_line(mut cb, "}")
         } else {
-            cb_line(mut cb, "out.push(st)")
+            cb_line(mut cb, push_st)
         }
         return
     }
@@ -2405,7 +3639,7 @@ priv fn emit_init_plan_loops(mut cb: CodeBuf, plan: PackedInitPlan, vi: u64) {
             for j in 0..words.len() {
                 cb_line(mut cb, "st.w${word_idx + j} = ${fmt_u64_lit(words[j])}")
             }
-            emit_init_plan_loops(mut cb, plan, vi + 1)
+            emit_init_plan_loops(mut cb, plan, vi + 1, large_state)
         },
         .ScalarRange { word_idx, lo, hi } => {
             if lo > hi {
@@ -2413,13 +3647,13 @@ priv fn emit_init_plan_loops(mut cb: CodeBuf, plan: PackedInitPlan, vi: u64) {
             }
             if lo == hi {
                 cb_line(mut cb, "st.w${word_idx} = ${fmt_u64_lit(aot_i64_bits(lo))}")
-                emit_init_plan_loops(mut cb, plan, vi + 1)
+                emit_init_plan_loops(mut cb, plan, vi + 1, large_state)
             } else if lo >= 0 && hi < 9223372036854775807 {
                 let iv = "iv_${vi}"
                 cb_line(mut cb, "for ${iv} in ${lo}i64..=${hi}i64 {")
                 cb.indent += 1
                 cb_line(mut cb, "st.w${word_idx} = ${iv}.to_u64()")
-                emit_init_plan_loops(mut cb, plan, vi + 1)
+                emit_init_plan_loops(mut cb, plan, vi + 1, large_state)
                 cb.indent -= 1
                 cb_line(mut cb, "}")
             } else {
@@ -2428,7 +3662,8 @@ priv fn emit_init_plan_loops(mut cb: CodeBuf, plan: PackedInitPlan, vi: u64) {
                 cb_line(mut cb, "loop {")
                 cb.indent += 1
                 cb_line(mut cb, "st.w${word_idx} = ${iv}.to_u64()")
-                emit_init_plan_loops(mut cb, plan, vi + 1)
+                emit_init_plan_loops(mut cb, plan, vi + 1, large_state)
+                cb.indent -= 1
                 cb_line(mut cb, "if ${iv} == ${fmt_i64_lit(hi)} { break }")
                 cb_line(mut cb, "${iv} += 1")
                 cb.indent -= 1
@@ -2441,7 +3676,7 @@ priv fn emit_init_plan_loops(mut cb: CodeBuf, plan: PackedInitPlan, vi: u64) {
             cb_line(mut cb, "for ${iv} in 0u64..${fmt_u64_lit(count)} {")
             cb.indent += 1
             cb_line(mut cb, "st.w${word_idx} = ${iv}")
-            emit_init_plan_loops(mut cb, plan, vi + 1)
+            emit_init_plan_loops(mut cb, plan, vi + 1, large_state)
             cb.indent -= 1
             cb_line(mut cb, "}")
         },
@@ -2498,7 +3733,7 @@ priv fn emit_init_plan_loops(mut cb: CodeBuf, plan: PackedInitPlan, vi: u64) {
                     cb_line(mut cb, "st.w${word_idx + wj} = ${acc}")
                 }
             }
-            emit_init_plan_loops(mut cb, plan, vi + 1)
+            emit_init_plan_loops(mut cb, plan, vi + 1, large_state)
             cb.indent -= 1
             cb_line(mut cb, "}")
         },
@@ -2693,7 +3928,12 @@ priv fn emit_fp_sets(mut cb: CodeBuf) {
     cb_line(mut cb, "")
 }
 
-priv fn emit_bfs_contexts(mut cb: CodeBuf, has_constraints: bool, has_invs: bool) {
+priv fn emit_bfs_contexts(mut cb: CodeBuf, has_constraints: bool, has_invs: bool, stride: u64) {
+    let large_state = stride > 8
+    let cl = if large_state { ".clone()" } else { "" }
+    if stride <= 5 {
+        cb_line(mut cb, "@derive(Copy)")
+    }
     cb_line(mut cb, "priv struct ViolationInfo {")
     cb.indent += 1
     cb_line(mut cb, "is_deadlock: bool")
@@ -2704,6 +3944,9 @@ priv fn emit_bfs_contexts(mut cb: CodeBuf, has_constraints: bool, has_invs: bool
     cb_line(mut cb, "}")
     cb_line(mut cb, "")
 
+    if stride <= 6 {
+        cb_line(mut cb, "@derive(Copy)")
+    }
     cb_line(mut cb, "priv struct OverflowItem {")
     cb.indent += 1
     cb_line(mut cb, "fp: u64")
@@ -2743,7 +3986,7 @@ priv fn emit_bfs_contexts(mut cb: CodeBuf, has_constraints: bool, has_invs: bool
         cb_line(mut cb, "}")
         cb_line(mut cb, "if inv_idx >= 0 {")
         cb.indent += 1
-        cb_line(mut cb, "ctx.violation = .Some(ViolationInfo { is_deadlock: false, inv_idx, parent_id, final_state: .Some(next) })")
+        cb_line(mut cb, "ctx.violation = .Some(ViolationInfo { is_deadlock: false, inv_idx, parent_id, final_state: .Some(next${cl}) })")
         cb_line(mut cb, "ctx.stop = true")
         cb_line(mut cb, "return")
         cb.indent -= 1
@@ -2752,7 +3995,7 @@ priv fn emit_bfs_contexts(mut cb: CodeBuf, has_constraints: bool, has_invs: bool
     cb_line(mut cb, "let next_id = ctx.state_fps.len().to_u32()")
     cb_line(mut cb, "ctx.state_fps.push(fp)")
     cb_line(mut cb, "ctx.state_parents.push(parent_id)")
-    cb_line(mut cb, "ctx.next_states.push(next)")
+    cb_line(mut cb, "ctx.next_states.push(next${cl})")
     cb_line(mut cb, "ctx.next_ids.push(next_id)")
     cb.indent -= 1
     cb_line(mut cb, "}")
@@ -2813,9 +4056,9 @@ priv fn emit_bfs_contexts(mut cb: CodeBuf, has_constraints: bool, has_invs: bool
     cb.indent += 1
     cb_line(mut cb, "if ins == 2u8 {")
     cb.indent += 1
-    cb_line(mut cb, "w.overflow.push(OverflowItem { fp, parent_id, state: next })")
-    cb_line(mut cb, "return")
+    cb_line(mut cb, "w.overflow.push(OverflowItem { fp, parent_id, state: next${cl} })")
     cb.indent -= 1
+    cb_line(mut cb, "return")
     cb_line(mut cb, "}")
     if has_invs {
         cb_line(mut cb, "let inv_deopt = false")
@@ -2830,14 +4073,14 @@ priv fn emit_bfs_contexts(mut cb: CodeBuf, has_constraints: bool, has_invs: bool
         cb_line(mut cb, "}")
         cb_line(mut cb, "if inv_idx >= 0 {")
         cb.indent += 1
-        cb_line(mut cb, "w.violation = .Some(ViolationInfo { is_deadlock: false, inv_idx, parent_id, final_state: .Some(next) })")
+        cb_line(mut cb, "w.violation = .Some(ViolationInfo { is_deadlock: false, inv_idx, parent_id, final_state: .Some(next${cl}) })")
         cb_line(mut cb, "w.stop = true")
         cb_line(mut cb, "stop_flag.store(true, .Relaxed)")
         cb_line(mut cb, "return")
         cb.indent -= 1
         cb_line(mut cb, "}")
     }
-    cb_line(mut cb, "w.out_states.push(next)")
+    cb_line(mut cb, "w.out_states.push(next${cl})")
     cb_line(mut cb, "w.out_fps.push(fp)")
     cb_line(mut cb, "w.out_parents.push(parent_id)")
     cb.indent -= 1
@@ -2883,7 +4126,8 @@ priv fn emit_bfs_contexts(mut cb: CodeBuf, has_constraints: bool, has_invs: bool
     cb_line(mut cb, "")
 }
 
-priv fn emit_bfs_runners_and_main(mut cb: CodeBuf, has_constraints: bool, has_invs: bool, init_seen_cap: u64) {
+priv fn emit_bfs_runners_and_main(mut cb: CodeBuf, has_constraints: bool, has_invs: bool, init_seen_cap: u64, large_state: bool) {
+    let cl = if large_state { ".clone()" } else { "" }
     // Trace reconstruction
     cb_line(mut cb, "priv fn reconstruct_trace(")
     cb.indent += 1
@@ -2898,7 +4142,7 @@ priv fn emit_bfs_runners_and_main(mut cb: CodeBuf, has_constraints: bool, has_in
     cb.indent += 1
     cb_line(mut cb, "return match final_state {")
     cb.indent += 1
-    cb_line(mut cb, ".Some(fs) => [fs],")
+    cb_line(mut cb, ".Some(fs) => [fs${cl}],")
     cb_line(mut cb, ".None => [],")
     cb.indent -= 1
     cb_line(mut cb, "}")
@@ -2925,7 +4169,7 @@ priv fn emit_bfs_runners_and_main(mut cb: CodeBuf, has_constraints: bool, has_in
     cb.indent += 1
     cb_line(mut cb, "if fp_state(st) == target0 {")
     cb.indent += 1
-    cb_line(mut cb, "found0 = .Some(st)")
+    cb_line(mut cb, "found0 = .Some(st${cl})")
     cb_line(mut cb, "break")
     cb.indent -= 1
     cb_line(mut cb, "}")
@@ -2933,8 +4177,8 @@ priv fn emit_bfs_runners_and_main(mut cb: CodeBuf, has_constraints: bool, has_in
     cb_line(mut cb, "}")
     cb_line(mut cb, "if found0 is .Some(st0) {")
     cb.indent += 1
-    cb_line(mut cb, "trace.push(st0)")
-    cb_line(mut cb, "let cur_s = st0")
+    cb_line(mut cb, "trace.push(st0${cl})")
+    cb_line(mut cb, "let cur_s = st0${cl}")
     cb_line(mut cb, "let succs: Vec<State> = Vec.with_capacity(32)")
     cb_line(mut cb, "for k in 1..fp_chain.len() {")
     cb.indent += 1
@@ -2948,7 +4192,7 @@ priv fn emit_bfs_runners_and_main(mut cb: CodeBuf, has_constraints: bool, has_in
     cb.indent += 1
     cb_line(mut cb, "if fp_state(s) == target {")
     cb.indent += 1
-    cb_line(mut cb, "matched = .Some(s)")
+    cb_line(mut cb, "matched = .Some(s${cl})")
     cb_line(mut cb, "break")
     cb.indent -= 1
     cb_line(mut cb, "}")
@@ -2956,8 +4200,8 @@ priv fn emit_bfs_runners_and_main(mut cb: CodeBuf, has_constraints: bool, has_in
     cb_line(mut cb, "}")
     cb_line(mut cb, "if matched is .Some(ms) {")
     cb.indent += 1
-    cb_line(mut cb, "trace.push(ms)")
-    cb_line(mut cb, "cur_s = ms")
+    cb_line(mut cb, "trace.push(ms${cl})")
+    cb_line(mut cb, "cur_s = ms${cl}")
     cb.indent -= 1
     cb_line(mut cb, "} else {")
     cb.indent += 1
@@ -2972,7 +4216,7 @@ priv fn emit_bfs_runners_and_main(mut cb: CodeBuf, has_constraints: bool, has_in
     cb_line(mut cb, "}")
     cb_line(mut cb, "if final_state is .Some(fs) {")
     cb.indent += 1
-    cb_line(mut cb, "trace.push(fs)")
+    cb_line(mut cb, "trace.push(fs${cl})")
     cb.indent -= 1
     cb_line(mut cb, "}")
     cb_line(mut cb, "trace")
@@ -3123,14 +4367,14 @@ priv fn emit_bfs_runners_and_main(mut cb: CodeBuf, has_constraints: bool, has_in
         cb_line(mut cb, "}")
         cb_line(mut cb, "if inv_idx >= 0 {")
         cb.indent += 1
-        cb_line(mut cb, "return RunOutcome { status: 12, generated, distinct: seen.count, elapsed_ns: std.sys.Clock.now() - t0, inv_idx, trace: [st] }")
+        cb_line(mut cb, "return RunOutcome { status: 12, generated, distinct: seen.count, elapsed_ns: std.sys.Clock.now() - t0, inv_idx, trace: [st${cl}] }")
         cb.indent -= 1
         cb_line(mut cb, "}")
     }
     cb_line(mut cb, "let next_id = state_fps.len().to_u32()")
     cb_line(mut cb, "state_fps.push(fp)")
     cb_line(mut cb, "state_parents.push(NO_PARENT)")
-    cb_line(mut cb, "curr_states.push(st)")
+    cb_line(mut cb, "curr_states.push(st${cl})")
     cb_line(mut cb, "curr_ids.push(next_id)")
     cb.indent -= 1
     cb_line(mut cb, "}")
@@ -3201,7 +4445,7 @@ priv fn emit_bfs_runners_and_main(mut cb: CodeBuf, has_constraints: bool, has_in
     cb.indent += 1
     cb_line(mut cb, "state_fps.push(w.out_fps[k])")
     cb_line(mut cb, "state_parents.push(w.out_parents[k])")
-    cb_line(mut cb, "next_states.push(w.out_states[k])")
+    cb_line(mut cb, "next_states.push(w.out_states[k]${cl})")
     cb_line(mut cb, "next_ids.push(base_id + k.to_u32())")
     cb.indent -= 1
     cb_line(mut cb, "}")
@@ -3231,7 +4475,7 @@ priv fn emit_bfs_runners_and_main(mut cb: CodeBuf, has_constraints: bool, has_in
         cb_line(mut cb, "}")
         cb_line(mut cb, "if inv_idx >= 0 {")
         cb.indent += 1
-        cb_line(mut cb, "let tr = reconstruct_trace(state_fps, state_parents, ov.parent_id, .Some(ov.state))")
+        cb_line(mut cb, "let tr = reconstruct_trace(state_fps, state_parents, ov.parent_id, .Some(ov.state${cl}))")
         cb_line(mut cb, "return RunOutcome { status: 12, generated, distinct: seen.count, elapsed_ns: std.sys.Clock.now() - t0, inv_idx, trace: move tr }")
         cb.indent -= 1
         cb_line(mut cb, "}")
@@ -3239,7 +4483,7 @@ priv fn emit_bfs_runners_and_main(mut cb: CodeBuf, has_constraints: bool, has_in
     cb_line(mut cb, "let nid = state_fps.len().to_u32()")
     cb_line(mut cb, "state_fps.push(ov.fp)")
     cb_line(mut cb, "state_parents.push(ov.parent_id)")
-    cb_line(mut cb, "next_states.push(ov.state)")
+    cb_line(mut cb, "next_states.push(ov.state${cl})")
     cb_line(mut cb, "next_ids.push(nid)")
     cb.indent -= 1
     cb_line(mut cb, "}")
@@ -3344,7 +4588,7 @@ priv fn emit_bfs_runners_and_main(mut cb: CodeBuf, has_constraints: bool, has_in
     cb.indent += 1
     cb_line(mut cb, "state_fps.push(b.out_fps[k])")
     cb_line(mut cb, "state_parents.push(b.out_parents[k])")
-    cb_line(mut cb, "next_states.push(b.out_states[k])")
+    cb_line(mut cb, "next_states.push(b.out_states[k]${cl})")
     cb_line(mut cb, "next_ids.push(base_id + k.to_u32())")
     cb.indent -= 1
     cb_line(mut cb, "}")
@@ -3383,7 +4627,7 @@ priv fn emit_bfs_runners_and_main(mut cb: CodeBuf, has_constraints: bool, has_in
         cb_line(mut cb, "}")
         cb_line(mut cb, "if inv_idx >= 0 {")
         cb.indent += 1
-        cb_line(mut cb, "let tr = reconstruct_trace(state_fps, state_parents, ov.parent_id, .Some(ov.state))")
+        cb_line(mut cb, "let tr = reconstruct_trace(state_fps, state_parents, ov.parent_id, .Some(ov.state${cl}))")
         cb_line(mut cb, "return RunOutcome { status: 12, generated, distinct: seen.count, elapsed_ns: std.sys.Clock.now() - t0, inv_idx, trace: move tr }")
         cb.indent -= 1
         cb_line(mut cb, "}")
@@ -3391,7 +4635,7 @@ priv fn emit_bfs_runners_and_main(mut cb: CodeBuf, has_constraints: bool, has_in
     cb_line(mut cb, "let nid = state_fps.len().to_u32()")
     cb_line(mut cb, "state_fps.push(ov.fp)")
     cb_line(mut cb, "state_parents.push(ov.parent_id)")
-    cb_line(mut cb, "next_states.push(ov.state)")
+    cb_line(mut cb, "next_states.push(ov.state${cl})")
     cb_line(mut cb, "next_ids.push(nid)")
     cb.indent -= 1
     cb_line(mut cb, "}")

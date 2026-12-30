@@ -88,7 +88,7 @@ priv fn reconstruct_trace_from_fps(
         let target0 = fp_chain[0]
         let found0: Option<Vec<Val>> = .None
         for st in move init_states {
-            if fp_state(st) == target0 {
+            if fp_state_symmetric(st, cm.symmetry_perms, cm.sym_var_order) == target0 {
                 found0 = .Some(move st)
                 break
             }
@@ -105,7 +105,7 @@ priv fn reconstruct_trace_from_fps(
                 }
                 let matched: Option<Vec<Val>> = .None
                 for si in 0..succs.len() {
-                    if fp_state(succs[si]) == target {
+                    if fp_state_symmetric(succs[si], cm.symmetry_perms, cm.sym_var_order) == target {
                         let empty: Vec<Val> = []
                         let ms = succs.replace(si, move empty) ?? []
                         matched = .Some(move ms)
@@ -131,7 +131,7 @@ pub fn check_model(
     cm: CompiledModule,
     options: CheckOptions,
 ) -> CheckResult needs { std.tasks.Tasks, std.sys.Clock } {
-    if options.use_packed {
+    if options.use_packed && cm.symmetry_perms.is_empty() {
         if compile_packed(cm) is .Some(prog) {
             if check_packed(prog, options) is .Some(res) {
                 return res
@@ -217,7 +217,7 @@ pub fn check_model(
                         continue
                     }
                     local_gen += 1
-                    let fp = fp_state(st)
+                    let fp = fp_state_symmetric(st, cm.symmetry_perms, cm.sym_var_order)
                     if !atomic_try_insert(init_view, init_mask, fp) {
                         continue
                     }
@@ -320,7 +320,7 @@ pub fn check_model(
                 continue
             }
             generated += 1
-            let fp = fp_state(st)
+            let fp = fp_state_symmetric(st, cm.symmetry_perms, cm.sym_var_order)
             let next_id = state_fps.len().to_u32()
             if seen.insert(fp, next_id) {
                 match try check_invariants(cm, st, mut scratch) {

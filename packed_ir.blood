@@ -51,13 +51,19 @@ pub enum PExpr {
     VarBitSet(u32)
     VarFuncAt(u32, u32)
     NextFuncAt(u32, u32)
+    VarNestedFuncAt(u32, u32, u32)
+    VarNestedRecField(u32, u32, u32, u32)
+    VarNestedSeqLen(u32, u32, u32)
+    VarNestedSeqHead(u32, u32, u32)
     VarSeqLen(u32)
     VarSeqHead(u32)
     VarSeqAt(u32, u32)
     BitSetHas(u32, u32)
     BitMaskHas(u32, u32)
     BitSetEqConst(u32, u64)
+    BitSetEqMask(u32, u32)
     LookupTable(u32, u32)
+    LookupTableStrict(u32, u32)
     Unary(PUnary, u32)
     Bin(PBin, u32, u32)
     If(u32, u32, u32)
@@ -66,6 +72,24 @@ pub enum PExpr {
     ExistsRange(u32, i64, i64, u32)
     ForallDynRange(u32, u32, u32, u32)
     ExistsDynRange(u32, u32, u32, u32)
+    ForallBitSet(u32, u32, u32, u32)
+    ExistsBitSet(u32, u32, u32, u32)
+    BitSetMax(u32, u32, u32, u32, u32, i64)
+    ChooseBitSet(u32, u32, u32, u32)
+}
+
+@derive(Copy, Eq)
+pub struct PNestedRecUpdate {
+    pub k1_expr: u32
+    pub k2_expr: u32
+    pub field_idx: u32
+    pub val_expr: u32
+}
+
+@derive(Copy, Eq)
+pub enum PNestedSeqOp {
+    Tail(u32, u32)
+    Append(u32, u32, u32)
 }
 
 /// Flat action IR executed directly on stack `curr`/`next: PackedState` and `locals: [i64; 16]`.
@@ -88,12 +112,17 @@ pub enum PAction {
     ExistsRange(u32, i64, i64, u32)
     ExistsDynRange(u32, u32, u32, u32)
     ExistsTwo(u32, u32, u32, u32)
+    ExistsBitSet(u32, u32, u32, u32)
     If(u32, u32, u32)
     LetBind(u32, u32, u32)
     AssignScalar(u32, u32)
     AssignFuncExcept(u32, u32, u32)
     AssignFuncMap(u32, u32, u32)
     AssignFuncUnrolled(u32, Vec<u32>)
+    AssignNestedFuncExcept(u32, u32, u32, u32)
+    AssignNestedRec(u32, Vec<PNestedRecUpdate>)
+    AssignNestedSeqOps(u32, Vec<PNestedSeqOp>)
+    AssignNestedSeqRowAppend(u32, u32, Option<u32>, u32)
     AssignBitSetInsert(u32, u32)
     AssignBitSetRemove(u32, u32)
     AssignBitSetExpr(u32, u32)
@@ -139,6 +168,7 @@ pub struct PackedProgram {
     pub exprs: Vec<PExpr>
     pub actions: Vec<PAction>
     pub tables: Vec<Vec<i64>>
+    pub bitset_masks: Vec<[u64; 4]>
     pub init_states: Vec<PackedState>
     pub init_plan: Option<PackedInitPlan>
     pub next_action: u32

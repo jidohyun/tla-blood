@@ -231,7 +231,7 @@ test "packed Philosophers exact 128889 distinct / 524551 generated (1w and 4w)" 
 
 priv fn run_exec_zero_alloc(
     prog: PackedProgram,
-    metas: [VarMeta],
+    metas: PackedMetas,
     curr: PackedState,
     mut run: ExecState,
     mut out: Vec<PackedState>,
@@ -242,7 +242,7 @@ priv fn run_exec_zero_alloc(
 @budget(max_heap_allocs: 0)
 priv fn run_exec_zero_alloc_inner(
     prog: PackedProgram,
-    metas: [VarMeta],
+    metas: PackedMetas,
     curr: PackedState,
     mut run: ExecState,
     mut out: Vec<PackedState>,
@@ -415,13 +415,72 @@ test "packed MCBakery N=2 MaxNat=2 (655200 distinct) 1w and 4w" {
     }
 }
 
-test "packed PaxosCommit gracefully returns None for Tier-2 fallback" {
-    provide { std.sys.Host } {
+test "packed PaxosCommit exact 1321761 distinct / 16375079 generated (5 words = 40B, 1w and 4w)" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let m = load_module_file("benchmarks/paxoscommit/PaxosCommit.tla")?
         let cfg_src = std.sys.Fs.read_text("benchmarks/paxoscommit/PaxosCommit.cfg")?
         let c = parse_config(cfg_src)?
         let cm = compile_module(m, c)?
-        let prog_opt = compile_packed(cm)
-        assert prog_opt.is_none()
+        let .Some(prog) = compile_packed(cm) else {
+            assert false
+            return
+        }
+        assert prog.layout.stride == 5
+
+        let .Some(r1) = check_packed(prog, CheckOptions { workers: 1 }) else {
+            assert false
+            return
+        }
+        assert r1.ok
+        assert r1.distinct == 1321761
+        assert r1.generated == 16375079
+
+        let .Some(r4) = check_packed(prog, CheckOptions { workers: 4 }) else {
+            assert false
+            return
+        }
+        assert r4.ok
+        assert r4.distinct == 1321761
+        assert r4.generated == 16375079
+        std.sys.Stdio.eprintln("PACKED PaxosCommit (5w/40B): 1w=${r1.elapsed_ns / 1000000}ms | 4w=${r4.elapsed_ns / 1000000}ms (${r4.generated} gen, ${r4.distinct} dist)")
+    }
+}
+
+test "packed MCLamportMutex exact 724274 distinct / 2496351 generated (14 words, 1w and 4w) and FastPaxos symmetry returns None" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let m = load_module_file("benchmarks/lamportmutex/MCLamportMutex.tla")?
+        let cfg_src = std.sys.Fs.read_text("benchmarks/lamportmutex/MCLamportMutex.cfg")?
+        let c = parse_config(cfg_src)?
+        let cm = compile_module(m, c)?
+        let .Some(prog) = compile_packed(cm) else {
+            assert false
+            return
+        }
+        assert prog.layout.stride == 14
+
+        let .Some(r1) = check_packed(prog, CheckOptions { workers: 1 }) else {
+            assert false
+            return
+        }
+        assert r1.ok
+        assert r1.distinct == 724274
+        assert r1.generated == 2496351
+
+        let .Some(r4) = check_packed(prog, CheckOptions { workers: 4 }) else {
+            assert false
+            return
+        }
+        assert r4.ok
+        assert r4.distinct == 724274
+        assert r4.generated == 2496351
+        std.sys.Stdio.eprintln("PACKED MCLamportMutex (14w/112B): 1w=${r1.elapsed_ns / 1000000}ms | 4w=${r4.elapsed_ns / 1000000}ms (${r4.generated} gen, ${r4.distinct} dist)")
+
+        // FastPaxos uses SYMMETRY PaxosSymmetry -> compile_packed must return .None safely!
+        let fm = load_module_file("benchmarks/fastpaxos/FastPaxos.tla")?
+        let fcfg_src = std.sys.Fs.read_text("benchmarks/fastpaxos/FastPaxos.cfg")?
+        let fc = parse_config(fcfg_src)?
+        let fcm = compile_module(fm, fc)?
+        assert !fcm.symmetry_perms.is_empty()
+        assert compile_packed(fcm).is_none()
     }
 }

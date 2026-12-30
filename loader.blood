@@ -8,7 +8,12 @@ priv fn is_builtin_tla_module(name: str) -> bool {
     name == "TLC" ||
     name == "TLAPS" ||
     name == "Reals" ||
-    name == "Bags"
+    name == "Bags" ||
+    name == "Relation" ||
+    name == "Functions" ||
+    name == "SequencesExt" ||
+    name == "FiniteSetsExt" ||
+    name == "TLCExt"
 }
 
 priv fn push_unique_str(mut dst: Vec<str>, move item: str) {

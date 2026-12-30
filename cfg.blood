@@ -328,6 +328,7 @@ pub fn parse_config(src: str) -> Config fails { ParseError } {
     let constraints: Vec<str> = []
     let overrides: Vec<OpOverride> = []
     let properties: Vec<str> = []
+    let symmetry: Option<str> = .None
     let check_deadlock = true
 
     while cp_kind(cp) != .Eof {
@@ -399,6 +400,10 @@ pub fn parse_config(src: str) -> Config fails { ParseError } {
             }
             continue
         }
+        if kw == "SYMMETRY" {
+            symmetry = .Some(cp_expect_ident(mut cp)?)
+            continue
+        }
 
         fail ParseError.new("unknown directive '$kw' in .cfg", cp_line(cp), cp_col(cp))
     }
@@ -413,5 +418,6 @@ pub fn parse_config(src: str) -> Config fails { ParseError } {
         check_deadlock
         overrides
         properties
+        symmetry
     }
 }

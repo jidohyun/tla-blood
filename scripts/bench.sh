@@ -48,7 +48,15 @@ else
   exit 1
 fi
 
-# Resolve optional TLA-Library paths for tla-ts (TLAPS.tla, TCommit.tla)
+# Resolve optional TLA-Library paths for tla-ts (TLAPS.tla, TCommit.tla, Relation.tla)
+TMP_TLA_LIB=""
+cleanup() {
+  if [[ -n "$TMP_TLA_LIB" && -d "$TMP_TLA_LIB" ]]; then
+    rm -rf "$TMP_TLA_LIB"
+  fi
+}
+trap cleanup EXIT
+
 TLA_LIB_DIRS=()
 for lib_dir in \
   "$HOME/Developer/tla-ts/packages/tla-ts/tests/fixtures/typescript/examples/lock" \
@@ -57,6 +65,22 @@ for lib_dir in \
     TLA_LIB_DIRS+=("$lib_dir")
   fi
 done
+if [[ "$ALL_SPECS" -eq 1 ]]; then
+  TMP_TLA_LIB="$(mktemp -d)"
+  cat <<'EOF' > "$TMP_TLA_LIB/Relation.tla"
+---- MODULE Relation ----
+IsIrreflexiveUnder(R(_, _), S) == \A x \in S : ~R(x, x)
+IsAsymmetricUnder(R(_, _), S) == \A x, y \in S : R(x, y) => ~R(y, x)
+IsTransitiveUnder(R(_, _), S) == \A x, y, z \in S : (R(x, y) /\ R(y, z)) => R(x, z)
+IsConnectedUnder(R(_, _), S) == \A x, y \in S : (x # y) => (R(x, y) \/ R(y, x))
+IsStrictlyPartiallyOrderedUnder(R(_, _), S) ==
+  IsIrreflexiveUnder(R, S) /\ IsAsymmetricUnder(R, S) /\ IsTransitiveUnder(R, S)
+IsStrictlyTotallyOrderedUnder(R(_, _), S) ==
+  IsStrictlyPartiallyOrderedUnder(R, S) /\ IsConnectedUnder(R, S)
+====
+EOF
+  TLA_LIB_DIRS+=("$TMP_TLA_LIB")
+fi
 TLA_LIB=""
 if [[ "${#TLA_LIB_DIRS[@]}" -gt 0 ]]; then
   TLA_LIB="$(IFS=:; echo "${TLA_LIB_DIRS[*]}")"
@@ -98,6 +122,7 @@ benchmarks = [
 ]
 if all_specs:
     benchmarks.extend([
+        ("FastPaxos", os.path.join(root_dir, "benchmarks/fastpaxos/FastPaxos.tla"), None, 25617, False),
         ("GameOfLife", os.path.join(root_dir, "benchmarks/gameoflife/GameOfLife.tla"), None, 65536, False),
         (
             "EWD840",
@@ -106,7 +131,9 @@ if all_specs:
             172286,
             True,
         ),
+        ("MCbtree", os.path.join(root_dir, "benchmarks/btree/MCbtree.tla"), None, 374727, True),
         ("MCBakery", os.path.join(root_dir, "benchmarks/bakery/MCBakery.tla"), None, 655200, True),
+        ("MCLamportMutex", os.path.join(root_dir, "benchmarks/lamportmutex/MCLamportMutex.tla"), None, 724274, False),
         ("PaxosCommit", os.path.join(root_dir, "benchmarks/paxoscommit/PaxosCommit.tla"), None, 1321761, True),
     ])
 

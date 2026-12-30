@@ -4,7 +4,7 @@
 
 # tla-blood
 
-Native TLA+ model checker written in Blood (`v0.0.26`) with TLC-compatible CLI output, multi-module `EXTENDS` loading, AOT compilation, and NDJSON trace validation.
+Native TLA+ model checker written in Blood (`v0.0.26`) with TLC-compatible CLI output, multi-module `EXTENDS` loading, `SYMMETRY` reduction, AOT compilation, and NDJSON trace validation.
 
 ## Build and Run
 
@@ -14,14 +14,17 @@ Requires Blood `0.0.26` (`export PATH="$HOME/.blood/bin:$PATH"`).
 blood build tla_blood.main -o ./tla-blood --release
 ```
 
-Run a specification (looks for `<Spec>.cfg` next to `<Spec>.tla` when `-config` is omitted, and resolves sibling `EXTENDS` modules such as `MCBakery` -> `Bakery` automatically):
+Run a specification (looks for `<Spec>.cfg` next to `<Spec>.tla` when `-config` is omitted, and resolves sibling `EXTENDS` modules such as `MCBakery` -> `Bakery`, `FastPaxos` -> `Paxos`, `MCbtree` -> `btree` + `kvstore`, and `MCLamportMutex` -> `LamportMutex` automatically):
 
 ```sh
 ./tla-blood benchmarks/queue/Queue.tla
 ./tla-blood benchmarks/philosophers/Philosophers.tla -workers 4
 ./tla-blood benchmarks/commit/Commit.tla -config benchmarks/commit/Commit.cfg -workers 4
+./tla-blood benchmarks/fastpaxos/FastPaxos.tla -workers 4
 ./tla-blood benchmarks/ewd840/EWD840.tla -config benchmarks/ewd840/EWD840_N7.cfg -workers 4
+./tla-blood benchmarks/btree/MCbtree.tla -workers 4
 ./tla-blood benchmarks/bakery/MCBakery.tla -workers 4
+./tla-blood benchmarks/lamportmutex/MCLamportMutex.tla -workers 4
 ./tla-blood benchmarks/paxoscommit/PaxosCommit.tla -workers 4
 ```
 
@@ -35,19 +38,21 @@ CLI options:
 - `-compile <out_bin>`: AOT-compile the specification into a standalone native executable (`blood build --release --opt 3`).
 - `-trace <trace.ndjson>`: validate an NDJSON state trace against the specification.
 
-When a `.cfg` declares temporal `PROPERTIES` (such as `benchmarks/ewd840/EWD840.cfg`), `tla-blood` prints a stderr notice that temporal properties are not yet checked and verifies safety `INVARIANTS` only.
+When a `.cfg` declares temporal `PROPERTIES` (such as `benchmarks/ewd840/EWD840.cfg` or `benchmarks/fastpaxos/FastPaxos.cfg`), `tla-blood` prints a stderr notice that temporal properties are not yet checked and verifies safety `INVARIANTS` only.
+
+When a `.cfg` declares `SYMMETRY <OpName>` (such as `SYMMETRY PaxosSymmetry` in `FastPaxos.cfg`), `tla-blood` computes the symmetry group closure of `ModelVal` permutations (e.g. `Permutations(Values) \cup Permutations(Replicas)`) and canonicalizes state fingerprints during BFS.
 
 ### AOT Native Compilation (`-compile` / `-emit-blood`)
 
-Compile any finite-domain specification (including multi-module `EXTENDS` specs) into a specialized native binary with zero interpreter dispatch:
+Compile any finite-domain specification (including multi-module `EXTENDS` specs, multi-word bitsets, and nested record/function states such as `PaxosCommit` and `MCLamportMutex`) into a specialized native binary with zero interpreter dispatch:
 
 ```sh
 # Emit readable standalone Blood source
-./tla-blood -emit-blood QueueChecker.blood benchmarks/queue/Queue.tla
+./tla-blood -emit-blood PaxosCommitChecker.blood benchmarks/paxoscommit/PaxosCommit.tla
 
 # Compile directly to a standalone native executable
-./tla-blood -compile /tmp/bakery-checker benchmarks/bakery/MCBakery.tla
-/tmp/bakery-checker -workers 4
+./tla-blood -compile /tmp/paxoscommit-checker benchmarks/paxoscommit/PaxosCommit.tla
+/tmp/paxoscommit-checker -workers 4
 ```
 
 Compiled binaries accept `-workers <N>`, `-deadlock`, and `-nodeadlock`, print TLC-compatible violation traces, and exit `2` if a state leaves the inferred finite domain at runtime.
@@ -90,43 +95,49 @@ blood test --all-reaching --release
 
 `tla-blood` compiles to a standalone native binary with no GC pause, no VM warmup, and no cross-thread message serialization. Execution spans five components:
 
-- **Frontend and Module Loader (`ast.blood`, `lexer.blood`, `parser.blood`, `cfg.blood`, `loader.blood`)**: Parses TLA+ modules (indentation-sensitive `/\` and `\/` junction lists, quantifiers with tuple destructuring, `CASE`, `\X`, recursive operators and functions, user-defined infix operators, records, functions, chained `EXCEPT`, `UNCHANGED`, `[][Next]_vars`, `ASSUME`, `INSTANCE`, and TLAPS proof skipping) and TLC `.cfg` files (including operator overrides such as `Nat <- NatOverride`, nested sets, and `PROPERTIES`). `loader.blood` recursively loads sibling `EXTENDS` modules in dependency order across all CLI modes.
-- **AOT Native Codegen (`aot_codegen.blood`)**: Lowers any `PackedProgram` into a standalone `namespace tla_spec` Blood program with exact-width `State` structs (`w0..w{k-1}`), inline `mix64` fingerprinting, compile-time lookup tables, straight-line transition/invariant code, compact `for`-loop initial state generators, runtime bounds/deopt guards, and single- or multi-worker BFS. Invoked via `-emit-blood` or `-compile`.
-- **Tier 1: Packed-state fast engine (`packed_layout.blood`, `packed_ir.blood`, `packed_compile.blood`, `packed_exec.blood`, `packed_checker.blood`)**: Infers finite variable domains from invariants, constraints, and actions, then packs each state into 1 to 8 `u64` words (`Queue` = 2 words, `GameOfLife` = 2 words, `Philosophers` = 3 words, `Commit` = 4 words, `EWD840` = 4 words, `MCBakery` = 6 words) using scalars, 64-bit bitsets, byte-packed dense functions (including 1-byte bitmasks for `SUBSET` codomains), and bounded sequences. Compiles `Next`, `CONSTRAINT`, and `INVARIANT` expressions into a flat register IR (`PExpr` / `PAction`) with precomputed lookup tables and stack-allocated transitions over flat `stride`-word frontiers and a lock-free `Atomic<u64>` visited set. Every packed write checks domain bounds at runtime; if any construct is unsupported or a write leaves the inferred domain, `check_model` falls back to Tier 2 so `TypeOK` violations are never missed.
-- **Tier 2: General `Val` engine (`value.blood`, `fingerprint.blood`, `state_table.blood`, `eval.blood`, `checker.blood`)**: Handles arbitrary TLA+ specifications (unbounded integers, dynamic nested sets/records/functions such as `PaxosCommit`, lazy recursive `LET` functions over `SUBSET S`, and config operator overrides) and serves as the fallback target when Tier 1 returns `.None`, deopts at runtime, or is disabled with `-no-packed`. Stores `Set` and `Func` as sorted canonical arrays with native 64-bit hashing (`@overflow(wrap)`), lazy membership checks, lazy `NextSlot` pre-dedup transitions, and `std.tasks.PoolTasks` parallel BFS with parent-fingerprint trace replay.
+- **Frontend and Module Loader (`ast.blood`, `lexer.blood`, `parser.blood`, `cfg.blood`, `loader.blood`)**: Parses TLA+ modules (indentation-sensitive `/\` and `\/` junction lists, quantifiers with tuple destructuring, `CASE`, `\X`, recursive operators and functions, TLC operators `:>` and `@@`, unbounded `CHOOSE`, higher-order operator arguments, user-defined infix operators, records, functions, chained `EXCEPT`, `UNCHANGED`, `[][Next]_vars`, `ASSUME`, `INSTANCE`, and TLAPS proof skipping) and TLC `.cfg` files (including multiple `CONSTANTS` blocks, `<-` operator overrides such as `Nat <- NatOverride` and `Keys <- MCKeys`, nested sets, `CONSTRAINT`, `PROPERTIES`, and `SYMMETRY`). `loader.blood` recursively loads sibling `EXTENDS` modules in dependency order across all CLI modes and provides built-in stubs for standard/community modules (`Relation`, `TLC`, `Sequences`, `FiniteSets`, `TLAPS`).
+- **AOT Native Codegen (`aot_codegen.blood`)**: Lowers any `PackedProgram` into a standalone `namespace tla_spec` Blood program with exact-width `State` structs (`w0..w{k-1}`, up to 16 `u64` words), inline `mix64` fingerprinting, compile-time message field-projection and record-constructor lookup tables, sparse bitset iteration (`trailing_zeros` / lowest-bit clear), straight-line transition/invariant code, compact `for`-loop initial state generators, runtime bounds/deopt guards, and single- or multi-worker BFS. Invoked via `-emit-blood` or `-compile`.
+- **Tier 1: Packed-state fast engine (`packed_layout.blood`, `packed_ir.blood`, `packed_compile.blood`, `packed_exec.blood`, `packed_checker.blood`)**: Infers finite variable domains from invariants, constraints, and actions, then packs each state into 1 to 16 `u64` words (`Queue` = 2 words, `GameOfLife` = 2 words, `Philosophers` = 3 words, `Commit` = 4 words, `EWD840` = 4 words, `PaxosCommit` = 5 words / 40 bytes, `MCBakery` = 6 words, `MCLamportMutex` = 14 words / 112 bytes) using scalars, multi-word `BitSet` (up to 256 bits, e.g. 144-message `msgs` in `PaxosCommit`), byte-packed dense functions, nested record packing (`NestedFuncRecord` for `aState[rm][acc]` in `PaxosCommit`), nested scalar/sequence functions (`NestedFuncScalar`, `NestedFuncSeq` for `req` and `network` in `MCLamportMutex`), and bounded sequences. Compiles `Next`, `CONSTRAINT`, and `INVARIANT` expressions into a flat register IR (`PExpr` / `PAction`) over flat `stride`-word frontiers and a lock-free `Atomic<u64>` visited set. Every packed write checks domain bounds at runtime; if any construct is unsupported, `SYMMETRY` is active, or a write leaves the inferred domain, `check_model` falls back to Tier 2 so `TypeOK` violations are never missed.
+- **Tier 2: General `Val` engine (`value.blood`, `fingerprint.blood`, `state_table.blood`, `eval.blood`, `checker.blood`)**: Handles arbitrary TLA+ specifications (unbounded integers, dynamic tree/graph structures such as `MCbtree`, `SYMMETRY` group closure and zero-allocation canonical fingerprinting for `FastPaxos`, `Permutations(S)`, `:>` / `@@`, call-by-need lazy `LET` bindings, lazy recursive `LET` functions over `SUBSET S`, and config operator overrides) and serves as the fallback target when Tier 1 returns `.None`, deopts at runtime, or is disabled with `-no-packed`. Stores `Set` and `Func` as sorted canonical arrays with native 64-bit hashing (`@overflow(wrap)`), lazy membership checks, lazy `NextSlot` pre-dedup transitions, and `std.tasks.PoolTasks` parallel BFS with parent-fingerprint trace replay.
 - **Trace Validator (`trace_validate.blood`) and CLI (`main.blood`)**: Decodes NDJSON state streams into canonical `Val` states using schema inference from `Init` and `TypeOK`, wires `std.sys.Host` and `std.tasks.PoolTasks`, parses TLC-compatible flags plus `-emit-blood`, `-compile`, and `-trace`, prints safety-only notices when `.cfg` includes `PROPERTIES`, and formats pass summaries and shortest-path violation traces.
 
 ## Benchmarks
 
-Run the head-to-head comparison harness (`./scripts/bench.sh`). The default mode benchmarks the 3 core specs (`Queue`, `Philosophers`, `Commit`). Pass `--all` (or `--examples`) to benchmark all 7 specs, and `--aot` to pre-compile every packable spec once with `-compile` while running Tier-2 specs (`PaxosCommit`) directly through `./tla-blood`. Every run asserts exact distinct state count parity against `tla-ts` and records median wall time and `/usr/bin/time -l` peak RSS across 3 runs:
+Run the head-to-head comparison harness (`./scripts/bench.sh`). The default mode benchmarks the 3 core specs (`Queue`, `Philosophers`, `Commit`). Pass `--all` (or `--examples`) to benchmark all 10 official specs (3,794,585 total distinct states), and `--aot` to pre-compile every packable spec once with `-compile` (8/10 specs) while running Tier-2 specs (`FastPaxos`, `MCbtree`) directly through `./tla-blood`. Every run asserts exact distinct state count parity against `tla-ts` and records median wall time and `/usr/bin/time -l` peak RSS across 3 runs:
 
 ```sh
 ./scripts/bench.sh --aot
 ./scripts/bench.sh --all --aot
 ```
 
-Measured on Apple M5 (10 cores, macOS 27.3), Blood `0.0.26`, baseline `tla-ts` on Bun `1.4.5` (median of 3 runs). `EWD840` uses `benchmarks/ewd840/EWD840_N7.cfg` (`N = 7`, 172,286 states); upstream `EWD840.cfg` (`N = 3`, 302 states) also passes with the `PROPERTIES` notice.
+Measured on Apple M5 (10 cores, macOS 27.3), Blood `0.0.26`, baseline `tla-ts` on Bun `1.4.5` (median of 3 runs). `EWD840` uses `benchmarks/ewd840/EWD840_N7.cfg` (`N = 7`, 172,286 states); upstream `EWD840.cfg` (`N = 3`, 302 states) also passes with the `PROPERTIES` notice. `FastPaxos` uses `SYMMETRY PaxosSymmetry` (25,617 symmetry-reduced distinct states).
 
-AOT compile times (`--release --opt 3`): `Queue` = 689 ms, `Philosophers` = 536 ms, `Commit` = 565 ms, `GameOfLife` = 581 ms, `EWD840` = 904 ms, `MCBakery` = 1,194 ms (`PaxosCommit` runs on Tier 2).
+AOT compile times (`--release --opt 3`): `Queue` = 792 ms, `Philosophers` = 668 ms, `Commit` = 560 ms, `GameOfLife` = 597 ms, `EWD840` = 559 ms, `MCBakery` = 969 ms, `MCLamportMutex` = 606 ms, `PaxosCommit` = 819 ms (Tier-2 fallback: `FastPaxos`, `MCbtree`).
 
 | Benchmark | Workers | Distinct States | AOT (ms) | tla-blood (ms) | tla-ts (ms) | Best vs tla-ts | AOT vs Packed | AOT RSS (MB) | tla-blood RSS (MB) | tla-ts RSS (MB) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| Queue | 1 | 44,044 | 5.7 | 9.2 | 120.9 | 21.28x | 1.62x | 4.9 | 5.8 | 115.8 |
-| Queue | 4 | 44,044 | 4.8 | 6.8 | 106.6 | 22.16x | 1.41x | 7.2 | 8.3 | 112.2 |
-| Philosophers | 1 | 128,889 | 34.6 | 86.2 | 138.8 | 4.01x | 2.49x | 8.4 | 9.5 | 103.9 |
-| Philosophers | 4 | 128,889 | 11.9 | 30.1 | 139.1 | 11.65x | 2.52x | 10.1 | 11.1 | 103.8 |
-| Commit | 1 | 282,251 | 79.5 | 152.6 | 183.1 | 2.30x | 1.92x | 21.5 | 22.4 | 113.4 |
-| Commit | 4 | 282,251 | 26.5 | 63.6 | 238.7 | 9.02x | 2.40x | 22.5 | 24.6 | 113.2 |
-| GameOfLife | 1 | 65,536 | 15.0 | 74.4 | 482.8 | 32.19x | 4.96x | 6.2 | 12.5 | 159.0 |
-| GameOfLife | 4 | 65,536 | 6.9 | 28.1 | 451.6 | 65.44x | 4.08x | 10.5 | 16.9 | 160.6 |
-| EWD840 | 1 | 172,286 | 76.7 | 248.3 | 211.8 | 2.76x | 3.24x | 20.5 | 22.8 | 143.4 |
-| EWD840 | 4 | 172,286 | 29.4 | 73.6 | 218.2 | 7.41x | 2.50x | 26.6 | 29.2 | 150.2 |
-| MCBakery | 1 | 655,200 | 111.2 | 827.3 | 717.1 | 6.45x | 7.44x | 133.3 | 111.7 | 242.5 |
-| MCBakery | 4 | 655,200 | 58.4 | 629.4 | 699.1 | 11.96x | 10.77x | 165.7 | 144.2 | 239.8 |
-| PaxosCommit | 1 | 1,321,761 | Tier 2 | 74,029.4 | 7,208.2 | 0.10x | - | - | 5,260.4 | 339.8 |
-| PaxosCommit | 4 | 1,321,761 | Tier 2 | 27,239.3 | 8,141.0 | 0.30x | - | - | 5,636.5 | 328.8 |
+| Queue | 1 | 44,044 | 5.0 | 9.1 | 119.2 | 23.71x | 1.81x | 4.9 | 6.0 | 116.1 |
+| Queue | 4 | 44,044 | 5.1 | 7.3 | 125.7 | 24.57x | 1.43x | 7.1 | 8.4 | 111.8 |
+| Philosophers | 1 | 128,889 | 18.8 | 89.3 | 155.2 | 8.27x | 4.76x | 8.5 | 9.6 | 104.2 |
+| Philosophers | 4 | 128,889 | 11.2 | 33.7 | 150.2 | 13.36x | 3.00x | 9.8 | 11.3 | 103.5 |
+| Commit | 1 | 282,251 | 54.4 | 154.9 | 197.1 | 3.62x | 2.85x | 21.3 | 22.5 | 113.5 |
+| Commit | 4 | 282,251 | 20.9 | 56.0 | 198.5 | 9.50x | 2.68x | 21.8 | 22.7 | 114.0 |
+| FastPaxos | 1 | 25,617 | Tier 2 | 2,777.2 | 737.2 | 0.27x | - | - | 108.1 | 228.6 |
+| FastPaxos | 4 | 25,617 | Tier 2 | 1,023.4 | 695.8 | 0.68x | - | - | 105.8 | 226.9 |
+| GameOfLife | 1 | 65,536 | 9.1 | 72.6 | 448.5 | 49.49x | 8.01x | 6.2 | 20.7 | 159.2 |
+| GameOfLife | 4 | 65,536 | 6.6 | 28.1 | 451.7 | 68.63x | 4.26x | 10.5 | 21.1 | 158.2 |
+| EWD840 | 1 | 172,286 | 75.3 | 235.0 | 215.7 | 2.86x | 3.12x | 20.5 | 34.0 | 140.7 |
+| EWD840 | 4 | 172,286 | 19.1 | 72.9 | 215.9 | 11.29x | 3.81x | 26.5 | 36.4 | 144.3 |
+| MCbtree | 1 | 374,727 | Tier 2 | 6,135.9 | 1,472.8 | 0.24x | - | - | 1,710.0 | 308.8 |
+| MCbtree | 4 | 374,727 | Tier 2 | 3,610.2 | 1,449.9 | 0.40x | - | - | 1,692.3 | 313.7 |
+| MCBakery | 1 | 655,200 | 91.3 | 853.0 | 912.9 | 10.00x | 9.35x | 133.3 | 215.8 | 241.7 |
+| MCBakery | 4 | 655,200 | 57.8 | 596.7 | 681.4 | 11.78x | 10.32x | 165.7 | 216.3 | 242.9 |
+| MCLamportMutex | 1 | 724,274 | 220.0 | 1,196.1 | 1,194.7 | 5.43x | 5.44x | 67.6 | 69.1 | 254.5 |
+| MCLamportMutex | 4 | 724,274 | 70.3 | 345.4 | 1,150.9 | 16.37x | 4.91x | 73.2 | 73.5 | 257.0 |
+| PaxosCommit | 1 | 1,321,761 | 458.2 | 4,693.0 | 6,873.8 | 15.00x | 10.24x | 91.9 | 92.2 | 323.7 |
+| PaxosCommit | 4 | 1,321,761 | 134.6 | 1,273.3 | 6,937.8 | 51.53x | 9.46x | 126.8 | 132.0 | 327.9 |
 
-Across the 6 packed/AOT benchmarks (up to 655,200 distinct states), AOT binaries finish in 4.8 ms to 58.4 ms at 4 workers, running 7.41x to 65.44x faster than `tla-ts` (`GameOfLife` 65.44x, `Queue` 22.16x, `MCBakery` 11.96x, `Philosophers` 11.65x, `Commit` 9.02x, `EWD840` 7.41x) with 1.4x to 23.6x lower peak RSS. `PaxosCommit` (1,321,761 distinct states, dynamic nested record sets and recursive `LET` functions) runs on the Tier-2 general `Val` engine with exact state count parity against `tla-ts`.
+Across the 8 packed/AOT benchmarks (3,394,241 distinct states, up to 1,321,761 states in `PaxosCommit`), AOT binaries finish in 5.1 ms to 134.6 ms at 4 workers, running 9.50x to 68.63x faster than `tla-ts` (`GameOfLife` 68.63x, `PaxosCommit` 51.53x, `Queue` 24.57x, `MCLamportMutex` 16.37x, `Philosophers` 13.36x, `MCBakery` 11.78x, `EWD840` 11.29x, `Commit` 9.50x) with 1.5x to 15.7x lower peak RSS (up to 25.7x lower at 1 worker). `FastPaxos` (25,617 symmetry-reduced distinct states) and `MCbtree` (374,727 distinct states, dynamic B-tree node records) run on the Tier-2 general `Val` engine with exact state count parity against `tla-ts`.
 
 ## License
 
@@ -135,4 +146,4 @@ MIT. See [LICENSE](LICENSE).
 Benchmark specification sources:
 
 - `benchmarks/{queue,philosophers,commit}` (`Queue`, `Philosophers`, `Commit`) are taken from [aidenybai/tla-ts](https://github.com/aidenybai/tla-ts) for head-to-head comparison.
-- `benchmarks/{gameoflife,ewd840,bakery,paxoscommit}` (`GameOfLife`, `EWD840`, `MCBakery` / `Bakery`, `PaxosCommit`) are taken from [tlaplus/Examples](https://github.com/tlaplus/Examples) (commit `59fd4c8`, MIT License).
+- `benchmarks/{fastpaxos,gameoflife,ewd840,btree,bakery,lamportmutex,paxoscommit}` (`SimplifiedFastPaxos` / `FastPaxos` + `Paxos`, `GameOfLife`, `EWD840`, `btree` / `MCbtree` + `btree` + `kvstore`, `MCBakery` / `Bakery`, `lamport_mutex` / `MCLamportMutex` + `LamportMutex`, `PaxosCommit`) are taken from [tlaplus/Examples](https://github.com/tlaplus/Examples) (commit `59fd4c8`, MIT License).

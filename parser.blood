@@ -511,6 +511,30 @@ priv fn p_parse_op_def(mut p: Parser) -> OpDef fails { ParseError } {
     OpDef { name, params, body }
 }
 
+priv fn p_is_op_arg(p: Parser) -> bool {
+    let next_k = p_peek_at_kind(p, 1)
+    if next_k != .Comma && next_k != .RParen {
+        return false
+    }
+    match p_peek_kind(p) {
+        .Lt | .Le | .Gt | .Ge | .Eq | .Neq |
+        .Plus | .Minus | .Star | .Div | .Percent |
+        .And | .Or | .Implies | .Iff | .Not |
+        .In | .NotIn | .Subseteq | .Cup | .Cap | .SetMinus |
+        .Cross | .Concat | .DotDot | .UserInfix | .ColonGt | .AtAt => true
+        _ => false
+    }
+}
+
+priv fn p_parse_call_arg(mut p: Parser) -> Expr fails { ParseError } {
+    if p_is_op_arg(p) {
+        let op_text = p_peek_text(p)
+        p_advance(mut p)
+        return .Ident(op_text)
+    }
+    p_parse_expr_bp(mut p, 0, 0)?
+}
+
 priv fn p_parse_prefix(mut p: Parser, min_col: u64) -> Expr fails { ParseError } {
     let kind = p_peek_kind(p)
     let col = p_peek_col(p)
@@ -570,10 +594,10 @@ priv fn p_parse_prefix(mut p: Parser, min_col: u64) -> Expr fails { ParseError }
                 p_advance(mut p)
                 let args: Vec<Expr> = []
                 if p_peek_kind(p) != .RParen {
-                    args.push(p_parse_expr_bp(mut p, 0, 0)?)
+                    args.push(p_parse_call_arg(mut p)?)
                     while p_peek_kind(p) == .Comma {
                         p_advance(mut p)
-                        args.push(p_parse_expr_bp(mut p, 0, 0)?)
+                        args.push(p_parse_call_arg(mut p)?)
                     }
                 }
                 p_expect(mut p, .RParen, "')'")?
@@ -585,10 +609,10 @@ priv fn p_parse_prefix(mut p: Parser, min_col: u64) -> Expr fails { ParseError }
             p_advance(mut p)
             let args: Vec<Expr> = []
             if p_peek_kind(p) != .RParen {
-                args.push(p_parse_expr_bp(mut p, 0, 0)?)
+                args.push(p_parse_call_arg(mut p)?)
                 while p_peek_kind(p) == .Comma {
                     p_advance(mut p)
-                    args.push(p_parse_expr_bp(mut p, 0, 0)?)
+                    args.push(p_parse_call_arg(mut p)?)
                 }
             }
             p_expect(mut p, .RParen, "')'")?
@@ -718,6 +742,11 @@ priv fn p_parse_prefix(mut p: Parser, min_col: u64) -> Expr fails { ParseError }
     if kind == .KwChoose {
         p_advance(mut p)
         let name = p_expect_ident(mut p)?
+        if p_peek_kind(p) == .Colon {
+            p_advance(mut p)
+            let body = p_parse_expr_bp(mut p, 0, min_col)?
+            return .Choose(name, Box.new(.SetEnum([])), Box.new(body))
+        }
         p_expect(mut p, .In, "'\\in'")?
         let dom = p_parse_expr_bp(mut p, 0, 0)?
         p_expect(mut p, .Colon, "':'")?
@@ -847,6 +876,26 @@ priv fn p_parse_expr_bp(mut p: Parser, min_bp: u64, min_col: u64) -> Expr fails 
             p_advance(mut p)
             let _ = p_parse_expr_bp(mut p, 11, min_col)?
             lhs = .TemporalStub
+            continue
+        }
+
+        // TLC function operators: :> (tighter than @@, looser than \cup) and @@
+        if kind == .ColonGt {
+            if 36 < min_bp {
+                break
+            }
+            p_advance(mut p)
+            let rhs = p_parse_expr_bp(mut p, 37, min_col)?
+            lhs = .Call(":>", [lhs, rhs])
+            continue
+        }
+        if kind == .AtAt {
+            if 34 < min_bp {
+                break
+            }
+            p_advance(mut p)
+            let rhs = p_parse_expr_bp(mut p, 35, min_col)?
+            lhs = .Call("@@", [lhs, rhs])
             continue
         }
 

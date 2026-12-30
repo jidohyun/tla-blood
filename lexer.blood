@@ -59,6 +59,8 @@ priv enum TokKind {
     LeadsTo
     LeftArrow
     DoubleColon
+    ColonGt
+    AtAt
     And
     Or
     Not
@@ -653,6 +655,13 @@ priv fn lex_tla(src: str) -> Vec<Token> fails { ParseError } {
                 prev_kind = .DoubleColon
                 continue
             }
+            if i + 1 < n && src.byte(i + 1) == '>' {
+                i += 2
+                col += 2
+                tokens.push(make_tok(.ColonGt, ":>", 0, tline, tcol))
+                prev_kind = .ColonGt
+                continue
+            }
             i += 1; col += 1
             tokens.push(make_tok(.Colon, ":", 0, tline, tcol))
             prev_kind = .Colon
@@ -702,6 +711,13 @@ priv fn lex_tla(src: str) -> Vec<Token> fails { ParseError } {
             continue
         }
         if b == '@' {
+            if i + 1 < n && src.byte(i + 1) == '@' {
+                i += 2
+                col += 2
+                tokens.push(make_tok(.AtAt, "@@", 0, tline, tcol))
+                prev_kind = .AtAt
+                continue
+            }
             i += 1; col += 1
             tokens.push(make_tok(.At, "@", 0, tline, tcol))
             prev_kind = .At

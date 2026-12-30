@@ -756,3 +756,377 @@ test "R4 syntax: Cross, user infix, multi-arg FuncApply, nested EXCEPT ![a][b].c
         _ => { assert false }
     }
 }
+
+test "parse FastPaxos.tla + Paxos.tla and FastPaxos.cfg" {
+    provide { std.sys.Host } {
+        let paxos_src = std.sys.Fs.read_text("benchmarks/fastpaxos/Paxos.tla")?
+        let paxos_m = parse_module(paxos_src)?
+        assert paxos_m.name == "Paxos"
+        assert find_def(paxos_m, "PaxosSymmetry").is_some()
+        assert find_def(paxos_m, "ForcedValue").is_some()
+
+        let m = load_module_file("benchmarks/fastpaxos/FastPaxos.tla")?
+        assert m.name == "FastPaxos"
+        assert m.constants == [
+            "any", "none", "Replicas", "Values", "Ballots", "Quorums",
+            "FastQuorums", "FastBallots"
+        ]
+        assert m.variables == [
+            "messages", "decision", "maxBallot", "maxVBallot", "maxValue", "cValue"
+        ]
+        assert m.assumes.len() == 2
+
+        assert find_def(m, "PaxosInit").is_some()
+        assert find_def(m, "PaxosAccepted").is_some()
+        assert find_def(m, "PaxosSymmetry").is_some()
+        assert find_def(m, "PaxosConsistency").is_some()
+        assert find_def(m, "ClassicBallots").is_some()
+        assert find_def(m, "IsMajorityValue").is_some()
+        assert find_def(m, "FastAny").is_some()
+        assert find_def(m, "FastPropose").is_some()
+        assert find_def(m, "FastDecide").is_some()
+        assert find_def(m, "ClassicAccept").is_some()
+        assert find_def(m, "ClassicAccepted").is_some()
+        assert find_def(m, "ClassicDecide").is_some()
+        assert find_def(m, "FastTypeOK").is_some()
+        assert find_def(m, "FastInit").is_some()
+        assert find_def(m, "FastNontriviality").is_some()
+
+        let .Some(fnext) = find_def(m, "FastNext") else { assert false; return }
+        assert count_bin_chain(fnext.body, .Or) == 6
+
+        let .Some(fprop) = find_def(m, "FastPropose") else { assert false; return }
+        match fprop.body {
+            .Bin(.And, _, rhs) => {
+                match rhs.view() {
+                    .Exists(bounds, body) => {
+                        assert bounds.len() == 3
+                        assert count_bin_chain(body.view(), .And) == 8
+                    }
+                    _ => { assert false }
+                }
+            }
+            _ => { assert false }
+        }
+
+        let .Some(cacc) = find_def(m, "ClassicAccept") else { assert false; return }
+        match cacc.body {
+            .Bin(.And, _, rhs) => {
+                match rhs.view() {
+                    .Exists(bounds, body) => {
+                        assert bounds.len() == 4
+                        assert count_bin_chain(body.view(), .And) == 5
+                    }
+                    _ => { assert false }
+                }
+            }
+            _ => { assert false }
+        }
+
+        let .Some(fspec) = find_def(m, "FastSpec") else { assert false; return }
+        assert count_bin_chain(fspec.body, .And) == 4
+
+        let cfg_src = std.sys.Fs.read_text("benchmarks/fastpaxos/FastPaxos.cfg")?
+        let cfg = parse_config(cfg_src)?
+        assert cfg.specification == .Some("FastSpec")
+        assert cfg.symmetry == .Some("PaxosSymmetry")
+        assert cfg.invariants == ["FastTypeOK", "FastNontriviality"]
+        assert cfg.properties == ["PaxosConsistency"]
+        assert cfg.constants.len() == 15
+
+        let found_ballots = false
+        let found_quorums = false
+        for ca in cfg.constants {
+            if ca.name == "Ballots" {
+                assert ca.value == .Set([.Int(0), .Int(1), .Int(2), .Int(3), .Int(4)])
+                found_ballots = true
+            }
+            if ca.name == "Quorums" {
+                assert ca.value == .Set([
+                    .Set([.ModelVal("r1"), .ModelVal("r2"), .ModelVal("r3")]),
+                    .Set([.ModelVal("r1"), .ModelVal("r2"), .ModelVal("r4")]),
+                    .Set([.ModelVal("r1"), .ModelVal("r3"), .ModelVal("r4")]),
+                    .Set([.ModelVal("r2"), .ModelVal("r3"), .ModelVal("r4")]),
+                ])
+                found_quorums = true
+            }
+        }
+        assert found_ballots
+        assert found_quorums
+    }
+}
+
+test "parse MCbtree.tla + btree.tla + kvstore.tla and MCbtree.cfg" {
+    provide { std.sys.Host } {
+        let kv_src = std.sys.Fs.read_text("benchmarks/btree/kvstore.tla")?
+        let kv_m = parse_module(kv_src)?
+        assert kv_m.name == "kvstore"
+        assert find_def(kv_m, "Spec").is_some()
+        assert find_def(kv_m, "TypeOK").is_some()
+
+        let m = load_module_file("benchmarks/btree/MCbtree.tla")?
+        assert m.name == "MCbtree"
+        assert m.extends.contains("btree")
+        assert m.extends.contains("Relation")
+        assert m.variables.len() == 12
+        assert m.constants.contains("Keys")
+        assert m.constants.contains("Nodes")
+        assert m.constants.contains("MaxKey")
+        assert m.constants.contains("MaxNode")
+        assert m.instances.len() == 1
+        assert m.instances[0] == InstanceDecl { alias: .Some("Mapping"), module_name: "kvstore" }
+
+        let .Some(map_spec) = find_def(m, "Mapping!Spec") else { assert false; return }
+        assert map_spec.body == .TemporalStub
+
+        let .Some(nil_def) = find_def(m, "NIL") else { assert false; return }
+        assert nil_def.body is .Choose(_, _, _)
+
+        let .Some(fln) = find_def(m, "FindLeafNode") else { assert false; return }
+        assert fln.params == ["node", "key"]
+
+        let .Some(cnf) = find_def(m, "ChildNodeFor") else { assert false; return }
+        match cnf.body {
+            .Let(defs, body) => {
+                assert defs.len() == 3
+                assert defs[2].name == "closestKey"
+                match defs[2].body {
+                    .Choose(_, _, pred) => {
+                        assert count_bin_chain(pred.view(), .And) == 2
+                    }
+                    _ => { assert false }
+                }
+                assert body.view() is .If(_, _, _)
+            }
+            _ => { assert false }
+        }
+
+        let .Some(wts) = find_def(m, "WhichToSplit") else { assert false; return }
+        match wts.body {
+            .Let(defs, body) => {
+                assert defs.len() == 4
+                assert count_bin_chain(body.view(), .And) == 4
+            }
+            _ => { assert false }
+        }
+
+        let .Some(srl) = find_def(m, "SplitRootLeaf") else { assert false; return }
+        match srl.body {
+            .Let(defs, body) => {
+                assert defs.len() == 8
+                assert count_bin_chain(body.view(), .And) == 10
+            }
+            _ => { assert false }
+        }
+
+        let .Some(sri) = find_def(m, "SplitRootInner") else { assert false; return }
+        match sri.body {
+            .Let(defs, body) => {
+                assert defs.len() == 7
+                assert count_bin_chain(body.view(), .And) == 9
+            }
+            _ => { assert false }
+        }
+
+        let .Some(sl) = find_def(m, "SplitLeaf") else { assert false; return }
+        match sl.body {
+            .Let(defs, body) => {
+                assert defs.len() == 8
+                assert count_bin_chain(body.view(), .And) == 9
+            }
+            _ => { assert false }
+        }
+
+        let .Some(bnext) = find_def(m, "Next") else { assert false; return }
+        assert count_bin_chain(bnext.body, .Or) == 10
+
+        let .Some(pof) = find_def(m, "ParentOf") else { assert false; return }
+        match pof.body {
+            .Choose(_, _, pred) => {
+                assert count_bin_chain(pred.view(), .Or) == 2
+            }
+            _ => { assert false }
+        }
+
+        let .Some(piv) = find_def(m, "PivotOf") else { assert false; return }
+        match piv.body {
+            .Choose(_, _, pred) => {
+                match pred.view() {
+                    .Let(defs, body) => {
+                        assert defs.len() == 2
+                        assert count_bin_chain(body.view(), .Or) == 2
+                    }
+                    _ => { assert false }
+                }
+            }
+            _ => { assert false }
+        }
+
+        assert find_def(m, "MCKeys").is_some()
+        assert find_def(m, "MCNodes").is_some()
+        assert find_def(m, "FreeNodesRemain").is_some()
+        assert find_def(m, "TypeOk").is_some()
+        assert find_def(m, "InnersMustHaveLast").is_some()
+        assert find_def(m, "LeavesCantHaveLast").is_some()
+        assert find_def(m, "KeyOrderPreserved").is_some()
+        assert find_def(m, "KeysInLeavesAreUnique").is_some()
+
+        let cfg_src = std.sys.Fs.read_text("benchmarks/btree/MCbtree.cfg")?
+        let cfg = parse_config(cfg_src)?
+        assert cfg.specification == .Some("Spec")
+        assert cfg.symmetry == .None
+        assert cfg.overrides == [
+            OpOverride { target: "Keys", replacement: "MCKeys" },
+            OpOverride { target: "Nodes", replacement: "MCNodes" },
+        ]
+        assert cfg.invariants == [
+            "TypeOk",
+            "InnersMustHaveLast",
+            "LeavesCantHaveLast",
+            "KeyOrderPreserved",
+            "KeysInLeavesAreUnique",
+            "FreeNodesRemain",
+        ]
+        assert cfg.constants.len() == 16
+
+        let found_ready = false
+        let found_nil = false
+        let found_max_node = false
+        for ca in cfg.constants {
+            if ca.name == "READY" {
+                assert ca.value == .ModelVal("ready")
+                found_ready = true
+            }
+            if ca.name == "NIL" {
+                assert ca.value == .ModelVal("nil")
+                found_nil = true
+            }
+            if ca.name == "MaxNode" {
+                assert ca.value == .Int(8)
+                found_max_node = true
+            }
+        }
+        assert found_ready
+        assert found_nil
+        assert found_max_node
+    }
+}
+
+test "parse MCLamportMutex.tla + LamportMutex.tla and MCLamportMutex.cfg" {
+    provide { std.sys.Host } {
+        let m = load_module_file("benchmarks/lamportmutex/MCLamportMutex.tla")?
+        assert m.name == "MCLamportMutex"
+        assert m.extends.contains("LamportMutex")
+        assert m.constants == ["N", "maxClock", "MaxNat"]
+        assert m.variables == ["clock", "req", "ack", "network", "crit"]
+
+        assert find_def(m, "Proc").is_some()
+        assert find_def(m, "Clock").is_some()
+        assert find_def(m, "Message").is_some()
+        let .Some(tok) = find_def(m, "TypeOK") else { assert false; return }
+        assert count_bin_chain(tok.body, .And) == 5
+
+        let .Some(lm_init) = find_def(m, "Init") else { assert false; return }
+        assert count_bin_chain(lm_init.body, .And) == 5
+
+        let .Some(lm_beats) = find_def(m, "beats") else { assert false; return }
+        assert count_bin_chain(lm_beats.body, .Or) == 3
+
+        assert find_def(m, "Broadcast").is_some()
+
+        let .Some(lm_req) = find_def(m, "Request") else { assert false; return }
+        assert count_bin_chain(lm_req.body, .And) == 5
+
+        let .Some(lm_rreq) = find_def(m, "ReceiveRequest") else { assert false; return }
+        match lm_rreq.body {
+            .Bin(.And, _, rhs) => {
+                match rhs.view() {
+                    .Let(defs, body) => {
+                        assert defs.len() == 2
+                        assert count_bin_chain(body.view(), .And) == 5
+                    }
+                    _ => { assert false }
+                }
+            }
+            _ => { assert false }
+        }
+
+        assert find_def(m, "ReceiveAck").is_some()
+        assert find_def(m, "Enter").is_some()
+        assert find_def(m, "Exit").is_some()
+        assert find_def(m, "ReceiveRelease").is_some()
+
+        let .Some(lm_next) = find_def(m, "Next") else { assert false; return }
+        match lm_next.body {
+            .Bin(.Or, arm1, arm2) => {
+                match arm1.view() {
+                    .Exists(_, body) => {
+                        assert count_bin_chain(body.view(), .Or) == 3
+                    }
+                    _ => { assert false }
+                }
+                match arm2.view() {
+                    .Exists(_, inner) => {
+                        match inner.view() {
+                            .Exists(_, body) => {
+                                assert count_bin_chain(body.view(), .Or) == 3
+                            }
+                            _ => { assert false }
+                        }
+                    }
+                    _ => { assert false }
+                }
+            }
+            _ => { assert false }
+        }
+        assert find_def(m, "Spec").is_some()
+        assert find_def(m, "ClockConstraint").is_some()
+        assert find_def(m, "BoundedNetwork").is_some()
+        assert find_def(m, "Mutex").is_some()
+        assert find_def(m, "NatOverride").is_some()
+
+        let cfg_src = std.sys.Fs.read_text("benchmarks/lamportmutex/MCLamportMutex.cfg")?
+        let cfg = parse_config(cfg_src)?
+        assert cfg.specification == .Some("Spec")
+        assert cfg.symmetry == .None
+        assert cfg.constants == [
+            ConstAssign { name: "N", value: .Int(3) },
+            ConstAssign { name: "MaxNat", value: .Int(7) },
+            ConstAssign { name: "maxClock", value: .Int(6) },
+        ]
+        assert cfg.overrides == [
+            OpOverride { target: "Nat", replacement: "NatOverride" },
+        ]
+        assert cfg.constraints == ["ClockConstraint"]
+        assert cfg.invariants == ["TypeOK", "BoundedNetwork", "Mutex"]
+    }
+}
+
+test "R5 syntax: TLC :> and @@ precedence, unbounded CHOOSE, operator args" {
+    // :> binds tighter than @@, and both bind tighter than = and looser than \cup
+    let merge = parse_expr("a :> b @@ c :> d")?
+    assert merge == .Call("@@", [
+        .Call(":>", [.Ident("a"), .Ident("b")]),
+        .Call(":>", [.Ident("c"), .Ident("d")]),
+    ])
+
+    let eq_merge = parse_expr("f = k :> S \\cup T @@ g")?
+    assert eq_merge == .Bin(
+        .Eq,
+        Box.new(.Ident("f")),
+        Box.new(.Call("@@", [
+            .Call(":>", [.Ident("k"), .Bin(.Cup, Box.new(.Ident("S")), Box.new(.Ident("T")))]),
+            .Ident("g"),
+        ]))
+    )
+
+    let unb_choose = parse_expr("CHOOSE x : x \\notin Nodes")?
+    assert unb_choose == .Choose(
+        "x",
+        Box.new(.SetEnum([])),
+        Box.new(.Bin(.NotIn, Box.new(.Ident("x")), Box.new(.Ident("Nodes"))))
+    )
+
+    let op_arg = parse_expr("IsStrictlyTotallyOrderedUnder(<, Keys)")?
+    assert op_arg == .Call("IsStrictlyTotallyOrderedUnder", [.Ident("<"), .Ident("Keys")])
+}

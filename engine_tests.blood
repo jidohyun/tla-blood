@@ -349,13 +349,136 @@ test "benchmark MCBakery exact 655200 states" {
 
 test "benchmark PaxosCommit exact 1321761 states" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r_t2 = run_spec_files(
+            "benchmarks/paxoscommit/PaxosCommit.tla",
+            "benchmarks/paxoscommit/PaxosCommit.cfg",
+            CheckOptions { workers: 4, max_states: 2048, use_packed: false },
+        )?
+        assert r_t2.ok
+        assert r_t2.distinct == 2048
+
         let r4 = run_spec_files(
             "benchmarks/paxoscommit/PaxosCommit.tla",
             "benchmarks/paxoscommit/PaxosCommit.cfg",
-            CheckOptions { workers: 4, use_packed: false },
+            CheckOptions { workers: 4 },
         )?
         assert r4.ok
         assert r4.distinct == 1321761
-        std.sys.Stdio.eprintln("PaxosCommit (tier2 4w): ${r4.elapsed_ns / 1000000}ms (${r4.generated} gen, ${r4.distinct} dist)")
+        std.sys.Stdio.eprintln("PaxosCommit (4w): ${r4.elapsed_ns / 1000000}ms (${r4.generated} gen, ${r4.distinct} dist)")
+    }
+}
+
+test "r5 permutations single_map func_merge lazy_let and symmetry" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tla = r#"
+---- MODULE R5Semantics ----
+EXTENDS Naturals, Sequences, FiniteSets, TLC
+CONSTANTS a1, a2, b1, b2, b3, A, B
+VARIABLES pair, flag
+Sym == Permutations(A) \union Permutations(B)
+Init ==
+    /\ LET f == (1 :> 10) @@ (2 :> 20) @@ (1 :> 99)
+           permsA == Permutations(A)
+           permsB == Permutations(B)
+           neverBad == CHOOSE x \in {} : TRUE
+           neverHead == Head(<<>>)
+       IN  /\ f[1] = 10
+           /\ f[2] = 20
+           /\ DOMAIN f = {1, 2}
+           /\ Cardinality(permsA) = 2
+           /\ Cardinality(permsB) = 6
+           /\ (IF TRUE THEN 42 ELSE neverBad) = 42
+           /\ (IF TRUE \/ neverHead = 1 THEN TRUE ELSE FALSE)
+    /\ pair \in A \X B
+    /\ flag = FALSE
+Next ==
+    \/ /\ flag = FALSE
+       /\ flag' = TRUE
+       /\ UNCHANGED pair
+    \/ LET bad == Head(<<>>)
+       IN  /\ flag = TRUE
+           /\ flag' = FALSE
+           /\ UNCHANGED pair
+           /\ (IF FALSE THEN bad = 1 ELSE TRUE)
+Spec == Init /\ [][Next]_<<pair, flag>>
+====
+"#
+        let cfg = """
+CONSTANTS
+  a1 = a1
+  a2 = a2
+  b1 = b1
+  b2 = b2
+  b3 = b3
+  A = {a1, a2}
+  B = {b1, b2, b3}
+SPECIFICATION Spec
+SYMMETRY Sym
+CHECK_DEADLOCK FALSE
+"""
+        let m = parse_module(tla)?
+        let c = parse_config(cfg)?
+        let cm = compile_module(m, c)?
+        // Group closure of S2 x S3 has 2! * 3! - 1 = 11 non-identity permutations
+        assert cm.symmetry_perms.len() == 11
+        let r = check_model(cm, CheckOptions { workers: 1 })
+        assert r.ok
+        // All 6 pairs in A x B collapse to 1 orbit x 2 flag values = 2 distinct states!
+        assert r.distinct == 2
+    }
+}
+
+test "benchmark FastPaxos exact 25617 states (1w and 4w)" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r1 = run_spec_files(
+            "benchmarks/fastpaxos/FastPaxos.tla",
+            "benchmarks/fastpaxos/FastPaxos.cfg",
+            CheckOptions { workers: 1 },
+        )?
+        assert r1.ok
+        assert r1.distinct == 25617
+
+        let r4 = run_spec_files(
+            "benchmarks/fastpaxos/FastPaxos.tla",
+            "benchmarks/fastpaxos/FastPaxos.cfg",
+            CheckOptions { workers: 4 },
+        )?
+        assert r4.ok
+        assert r4.distinct == 25617
+        std.sys.Stdio.eprintln("FastPaxos: 1w=${r1.elapsed_ns / 1000000}ms (${r1.generated} gen, ${r1.distinct} dist) | 4w=${r4.elapsed_ns / 1000000}ms (${r4.generated} gen, ${r4.distinct} dist)")
+    }
+}
+
+test "benchmark MCbtree exact 374727 states (4w)" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r4 = run_spec_files(
+            "benchmarks/btree/MCbtree.tla",
+            "benchmarks/btree/MCbtree.cfg",
+            CheckOptions { workers: 4, use_packed: false },
+        )?
+        assert r4.ok
+        assert r4.distinct == 374727
+        std.sys.Stdio.eprintln("MCbtree (4w): ${r4.elapsed_ns / 1000000}ms (${r4.generated} gen, ${r4.distinct} dist)")
+    }
+}
+
+test "benchmark MCLamportMutex exact 724274 states (4w)" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r_t2 = run_spec_files(
+            "benchmarks/lamportmutex/MCLamportMutex.tla",
+            "benchmarks/lamportmutex/MCLamportMutex.cfg",
+            CheckOptions { workers: 4, max_states: 4096, use_packed: false },
+        )?
+        assert r_t2.ok
+        assert r_t2.distinct == 4096
+
+        let r4 = run_spec_files(
+            "benchmarks/lamportmutex/MCLamportMutex.tla",
+            "benchmarks/lamportmutex/MCLamportMutex.cfg",
+            CheckOptions { workers: 4 },
+        )?
+        assert r4.ok
+        assert r4.distinct == 724274
+        std.sys.Stdio.eprintln("MCLamportMutex (4w): ${r4.elapsed_ns / 1000000}ms (${r4.generated} gen, ${r4.distinct} dist)")
     }
 }

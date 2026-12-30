@@ -133,12 +133,25 @@ priv fn atomic_fp_try_insert(slots: [std.sync.Atomic<u64>], mask: u64, fp: u64) 
     2u8
 }
 
-/// Unrolled stride 1..4 fingerprint matching `fp_packed` bit-for-bit with zero loop overhead.
+/// Unrolled stride 1..6 fingerprint matching `fp_packed` bit-for-bit with zero loop overhead.
 @overflow(wrap)
 @inline
 priv fn fp_packed_fast(ps: PackedState, stride: u64) -> u64 {
     let h = mix64(0x9e3779b97f4a7c15 ^ stride)
-    if stride == 4 {
+    if stride == 5 {
+        h = combine_hash(h, ps.words[0])
+        h = combine_hash(h, ps.words[1])
+        h = combine_hash(h, ps.words[2])
+        h = combine_hash(h, ps.words[3])
+        h = combine_hash(h, ps.words[4])
+    } else if stride == 6 {
+        h = combine_hash(h, ps.words[0])
+        h = combine_hash(h, ps.words[1])
+        h = combine_hash(h, ps.words[2])
+        h = combine_hash(h, ps.words[3])
+        h = combine_hash(h, ps.words[4])
+        h = combine_hash(h, ps.words[5])
+    } else if stride == 4 {
         h = combine_hash(h, ps.words[0])
         h = combine_hash(h, ps.words[1])
         h = combine_hash(h, ps.words[2])
@@ -160,12 +173,25 @@ priv fn fp_packed_fast(ps: PackedState, stride: u64) -> u64 {
     if h == 0 { 1 } else { h }
 }
 
-/// Reads a `PackedState` from a flat `stride`-word array at state index `idx` (unrolled 1..4).
+/// Reads a `PackedState` from a flat `stride`-word array at state index `idx` (unrolled 1..6).
 @inline
 priv fn load_packed_state(words: [u64], idx: u64, stride: u64) -> PackedState {
     let ps = PackedState.zero()
     let base = idx * stride
-    if stride == 4 {
+    if stride == 5 {
+        ps.words[0] = words[base]
+        ps.words[1] = words[base + 1]
+        ps.words[2] = words[base + 2]
+        ps.words[3] = words[base + 3]
+        ps.words[4] = words[base + 4]
+    } else if stride == 6 {
+        ps.words[0] = words[base]
+        ps.words[1] = words[base + 1]
+        ps.words[2] = words[base + 2]
+        ps.words[3] = words[base + 3]
+        ps.words[4] = words[base + 4]
+        ps.words[5] = words[base + 5]
+    } else if stride == 4 {
         ps.words[0] = words[base]
         ps.words[1] = words[base + 1]
         ps.words[2] = words[base + 2]
@@ -187,10 +213,23 @@ priv fn load_packed_state(words: [u64], idx: u64, stride: u64) -> PackedState {
     ps
 }
 
-/// Appends `ps.words[0..stride]` to a flat `Vec<u64>` (unrolled 1..4).
+/// Appends `ps.words[0..stride]` to a flat `Vec<u64>` (unrolled 1..6).
 @inline
 priv fn push_packed_words(mut out: Vec<u64>, ps: PackedState, stride: u64) {
-    if stride == 4 {
+    if stride == 5 {
+        out.push(ps.words[0])
+        out.push(ps.words[1])
+        out.push(ps.words[2])
+        out.push(ps.words[3])
+        out.push(ps.words[4])
+    } else if stride == 6 {
+        out.push(ps.words[0])
+        out.push(ps.words[1])
+        out.push(ps.words[2])
+        out.push(ps.words[3])
+        out.push(ps.words[4])
+        out.push(ps.words[5])
+    } else if stride == 4 {
         out.push(ps.words[0])
         out.push(ps.words[1])
         out.push(ps.words[2])
@@ -215,7 +254,7 @@ priv fn push_packed_words(mut out: Vec<u64>, ps: PackedState, stride: u64) {
 /// by replaying packed actions forward from `prog.init_states` and unpacking ONLY trace states.
 priv fn reconstruct_packed_trace(
     prog: PackedProgram,
-    metas: [VarMeta],
+    metas: PackedMetas,
     state_fps: [u64],
     state_parents: [u32],
     parent_id: u32,
@@ -245,13 +284,13 @@ priv fn reconstruct_packed_trace(
         let found0: Option<PackedState> = .None
         for st in prog.init_states {
             if fp_packed_fast(st, stride) == target0 {
-                found0 = .Some(st)
+                found0 = .Some(st.clone())
                 break
             }
         }
         if found0 is .Some(st0) {
             trace.push(unpack_state(prog.layout, st0))
-            let cur_ps = st0
+            let cur_ps = st0.clone()
             let run = exec_state_new()
             let succs: Vec<PackedState> = Vec.with_capacity(32)
             for k in 1..fp_chain.len() {
@@ -264,13 +303,13 @@ priv fn reconstruct_packed_trace(
                 let matched: Option<PackedState> = .None
                 for s in succs {
                     if fp_packed_fast(s, stride) == target {
-                        matched = .Some(s)
+                        matched = .Some(s.clone())
                         break
                     }
                 }
                 if matched is .Some(ms) {
                     trace.push(unpack_state(prog.layout, ms))
-                    cur_ps = ms
+                    cur_ps = ms.clone()
                 } else {
                     break
                 }
@@ -331,7 +370,7 @@ pub fn check_packed(
 
 priv fn check_packed_single(
     prog: PackedProgram,
-    metas: [VarMeta],
+    metas: PackedMetas,
     options: CheckOptions,
     stride: u64,
     do_deadlock: bool,
@@ -452,7 +491,7 @@ priv fn check_packed_single(
                     }
                     if inv_idx >= 0 {
                         let inv_name = prog.invariants[inv_idx.to_u64()].name.clone()
-                        let tr = reconstruct_packed_trace(prog, metas, state_fps, state_parents, entry_id, .Some(s))
+                        let tr = reconstruct_packed_trace(prog, metas, state_fps, state_parents, entry_id, .Some(s.clone()))
                         return .Some(CheckResult {
                             ok: false,
                             generated,
@@ -505,7 +544,7 @@ priv fn check_packed_single(
 
 priv fn check_packed_parallel(
     prog: PackedProgram,
-    metas: [VarMeta],
+    metas: PackedMetas,
     options: CheckOptions,
     stride: u64,
     do_deadlock: bool,
@@ -645,7 +684,7 @@ priv fn check_packed_parallel(
                         }
                         if inv_idx >= 0 {
                             let inv_name = prog.invariants[inv_idx.to_u64()].name.clone()
-                            let tr = reconstruct_packed_trace(prog, metas, state_fps, state_parents, entry_id, .Some(s))
+                            let tr = reconstruct_packed_trace(prog, metas, state_fps, state_parents, entry_id, .Some(s.clone()))
                             return .Some(CheckResult {
                                 ok: false,
                                 generated,
@@ -738,7 +777,7 @@ priv fn check_packed_parallel(
                                 continue
                             }
                             if ins == 2u8 {
-                                overflow.push(PackedOverflow { fp, parent_id, state: s })
+                                overflow.push(PackedOverflow { fp, parent_id, state: s.clone() })
                                 continue
                             }
                             let inv_idx = check_packed_invariants_idx(prog, metas, s, mut w_run)
@@ -752,7 +791,7 @@ priv fn check_packed_parallel(
                                     is_deadlock: false,
                                     inv_idx,
                                     parent_id,
-                                    final_state: .Some(s),
+                                    final_state: .Some(s.clone()),
                                 })
                                 break
                             }
@@ -858,7 +897,7 @@ priv fn check_packed_parallel(
                         }
                         if inv_idx >= 0 {
                             let inv_name = prog.invariants[inv_idx.to_u64()].name.clone()
-                            let tr = reconstruct_packed_trace(prog, metas, state_fps, state_parents, ov.parent_id, .Some(ov.state))
+                            let tr = reconstruct_packed_trace(prog, metas, state_fps, state_parents, ov.parent_id, .Some(ov.state.clone()))
                             return .Some(CheckResult {
                                 ok: false,
                                 generated,

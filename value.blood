@@ -539,6 +539,46 @@ pub fn val_set_inter(a: Val, b: Val) -> Val {
     }
 }
 
+/// O(n+m) zero-allocation check whether `a \cap b = {}`.
+pub fn val_sets_disjoint(a: Val, b: Val) -> bool {
+    match (a, b) {
+        (.Set(ae), .Set(be)) => {
+            let i: u64 = 0
+            let j: u64 = 0
+            while i < ae.len() && j < be.len() {
+                match cmp_val(ae[i], be[j]) {
+                    .Less => { i += 1 },
+                    .Greater => { j += 1 },
+                    .Equal => { return false },
+                }
+            }
+            true
+        },
+        (.Set(ae), .Interval(lo, hi)) => {
+            if lo > hi { return true }
+            for e in ae {
+                if e is .Int(v) && v >= lo && v <= hi {
+                    return false
+                }
+            }
+            true
+        },
+        (.Interval(lo, hi), .Set(be)) => {
+            if lo > hi { return true }
+            for e in be {
+                if e is .Int(v) && v >= lo && v <= hi {
+                    return false
+                }
+            }
+            true
+        },
+        (.Interval(lo1, hi1), .Interval(lo2, hi2)) => {
+            lo1 > hi1 || lo2 > hi2 || hi1 < lo2 || hi2 < lo1
+        },
+        _ => true,
+    }
+}
+
 /// O(n+m) sorted set difference `a \ b`.
 pub fn val_set_diff(a: Val, b: Val) -> Val {
     match (a, b) {
@@ -1046,4 +1086,366 @@ pub fn format_val(v: Val, interner: ModelInterner) -> str {
     let out = ""
     format_val_into(v, interner, mut out)
     out
+}
+
+/// TLC single-entry function `key :> val`.
+pub fn val_func_single(move key: Val, move val: Val) -> Val {
+    Val.Func([move key], [move val])
+}
+
+priv fn val_merge_sorted_pairs(ak: [Val], av: [Val], bk: [Val], bv: [Val]) -> Val {
+    let out_k: Vec<Val> = Vec.with_capacity(ak.len() + bk.len())
+    let out_v: Vec<Val> = Vec.with_capacity(ak.len() + bk.len())
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < ak.len() && j < bk.len() {
+        match cmp_val(ak[i], bk[j]) {
+            .Less => {
+                out_k.push(ak[i].clone())
+                out_v.push(av[i].clone())
+                i += 1
+            },
+            .Greater => {
+                out_k.push(bk[j].clone())
+                out_v.push(bv[j].clone())
+                j += 1
+            },
+            .Equal => {
+                // Left operand takes precedence on overlapping keys in TLC `f @@ g`
+                out_k.push(ak[i].clone())
+                out_v.push(av[i].clone())
+                i += 1
+                j += 1
+            },
+        }
+    }
+    while i < ak.len() {
+        out_k.push(ak[i].clone())
+        out_v.push(av[i].clone())
+        i += 1
+    }
+    while j < bk.len() {
+        out_k.push(bk[j].clone())
+        out_v.push(bv[j].clone())
+        j += 1
+    }
+    Val.Func(move out_k, move out_v)
+}
+
+priv fn seq_domain_keys(n: u64) -> Vec<Val> {
+    let ks: Vec<Val> = Vec.with_capacity(n)
+    for i in 0..n {
+        ks.push(Val.Int((i + 1).to_i64()))
+    }
+    ks
+}
+
+/// TLC function merge `a @@ b`: domain is `DOMAIN a \cup DOMAIN b`, with `a` taking precedence.
+pub fn val_func_merge(a: Val, b: Val) -> Option<Val> {
+    match (a, b) {
+        (.Func(ak, av), .Func(bk, bv)) => .Some(val_merge_sorted_pairs(ak, av, bk, bv)),
+        (.Func(ak, av), .Seq(bv)) => {
+            let bk = seq_domain_keys(bv.len())
+            .Some(val_merge_sorted_pairs(ak, av, bk, bv))
+        },
+        (.Seq(av), .Func(bk, bv)) => {
+            let ak = seq_domain_keys(av.len())
+            .Some(val_merge_sorted_pairs(ak, av, bk, bv))
+        },
+        (.Seq(av), .Seq(bv)) => {
+            let ak = seq_domain_keys(av.len())
+            let bk = seq_domain_keys(bv.len())
+            .Some(val_merge_sorted_pairs(ak, av, bk, bv))
+        },
+        _ => .None,
+    }
+}
+
+@inline
+priv fn permute_model_id(id: u32, perm: [u32]) -> u32 {
+    let idx = id.to_u64()
+    if idx < perm.len() { perm[idx] } else { id }
+}
+
+@inline
+priv fn is_record_keys_fast(keys: [Val]) -> bool {
+    let n = keys.len()
+    n > 0 && (keys[0] is .Str(_)) && (keys[n - 1] is .Str(_))
+}
+
+/// Applies a `ModelVal` permutation `perm` to `v`, maintaining canonical `Set` and `Func` sorting.
+pub fn val_permute(v: Val, perm: [u32]) -> Val {
+    match v {
+        .Bool(b) => .Bool(b),
+        .Int(n) => .Int(n),
+        .Str(s) => .Str(s.clone()),
+        .Interval(lo, hi) => .Interval(lo, hi),
+        .ModelVal(id) => .ModelVal(permute_model_id(id, perm)),
+        .Seq(elems) => {
+            let out: Vec<Val> = Vec.with_capacity(elems.len())
+            for e in elems {
+                out.push(val_permute(e, perm))
+            }
+            .Seq(move out)
+        },
+        .Set(elems) => {
+            if elems.is_empty() {
+                return .Set([])
+            }
+            let out: Vec<Val> = Vec.with_capacity(elems.len())
+            for e in elems {
+                out.push(val_permute(e, perm))
+            }
+            val_set_from_vec(move out)
+        },
+        .Func(keys, vals) => {
+            let n = keys.len()
+            if n == 0 {
+                return .Func([], [])
+            }
+            if is_record_keys_fast(keys) {
+                // Record keys are strings: never modified or reordered by ModelVal permutations.
+                let nvs: Vec<Val> = Vec.with_capacity(n)
+                for val in vals {
+                    nvs.push(val_permute(val, perm))
+                }
+                return .Func(keys.clone(), move nvs)
+            }
+            let nks: Vec<Val> = Vec.with_capacity(n)
+            let nvs: Vec<Val> = Vec.with_capacity(n)
+            for i in 0..n {
+                nks.push(val_permute(keys[i], perm))
+                nvs.push(val_permute(vals[i], perm))
+            }
+            val_func_from_pairs(move nks, move nvs)
+        },
+    }
+}
+
+/// Collects a 64-bit bitmask of `ModelVal(id < 64)` present in `v`, plus whether any `id >= 64` appears.
+pub fn val_model_mask(v: Val) -> (u64, bool) {
+    match v {
+        .Bool(_) | .Int(_) | .Str(_) | .Interval(_, _) => (0u64, false),
+        .ModelVal(id) => {
+            if id < 64u32 {
+                (1u64 << id.to_u64(), false)
+            } else {
+                (0u64, true)
+            }
+        },
+        .Seq(elems) | .Set(elems) => {
+            let mask: u64 = 0
+            let hi = false
+            for e in elems {
+                let (m, h) = val_model_mask(e)
+                mask = mask | m
+                if h { hi = true }
+            }
+            (mask, hi)
+        },
+        .Func(keys, vals) => {
+            let mask: u64 = 0
+            let hi = false
+            if !is_record_keys_fast(keys) {
+                for k in keys {
+                    let (m, h) = val_model_mask(k)
+                    mask = mask | m
+                    if h { hi = true }
+                }
+            }
+            for val in vals {
+                let (m, h) = val_model_mask(val)
+                mask = mask | m
+                if h { hi = true }
+            }
+            (mask, hi)
+        },
+    }
+}
+
+/// Compares `val_permute(a, perm)` against `val_permute(b, perm)` without allocating on
+/// scalars, sequences, records, and functions keyed by contiguous closed `ModelVal` ranges.
+pub fn cmp_val_permuted_both(a: Val, b: Val, perm: [u32], inv_perm: [u32]) -> Ordering {
+    let ra = val_rank(a)
+    let rb = val_rank(b)
+    if ra != rb {
+        return ra.cmp(rb)
+    }
+    match (a, b) {
+        (.Bool(_), .Bool(_)) | (.Int(_), .Int(_)) | (.Str(_), .Str(_)) | (.Interval(_, _), .Interval(_, _)) => {
+            cmp_val(a, b)
+        },
+        (.ModelVal(x), .ModelVal(y)) => permute_model_id(x, perm).cmp(permute_model_id(y, perm)),
+        (.Seq(xs), .Seq(ys)) => {
+            let na = xs.len()
+            let nb = ys.len()
+            if na != nb {
+                return na.cmp(nb)
+            }
+            for i in 0..na {
+                let c = cmp_val_permuted_both(xs[i], ys[i], perm, inv_perm)
+                if !(c is .Equal) {
+                    return c
+                }
+            }
+            .Equal
+        },
+        (.Func(ak, av), .Func(bk, bv)) => {
+            let na = ak.len()
+            let nb = bk.len()
+            if na != nb {
+                return na.cmp(nb)
+            }
+            if na == 0 {
+                return .Equal
+            }
+            if is_record_keys_fast(ak) && is_record_keys_fast(bk) {
+                let ck = cmp_slice(ak, bk)
+                if !(ck is .Equal) {
+                    return ck
+                }
+                for i in 0..na {
+                    match (av[i], bv[i]) {
+                        (.ModelVal(x), .ModelVal(y)) => {
+                            let px = permute_model_id(x, perm)
+                            let py = permute_model_id(y, perm)
+                            if px != py { return px.cmp(py) }
+                        },
+                        (.Int(x), .Int(y)) => {
+                            if x != y { return x.cmp(y) }
+                        },
+                        (.Str(x), .Str(y)) => {
+                            let cs = x.cmp(y)
+                            if !(cs is .Equal) { return cs }
+                        },
+                        _ => {
+                            let cv = cmp_val_permuted_both(av[i], bv[i], perm, inv_perm)
+                            if !(cv is .Equal) {
+                                return cv
+                            }
+                        },
+                    }
+                }
+                return .Equal
+            }
+            cmp_val(val_permute(a, perm), val_permute(b, perm))
+        },
+        _ => cmp_val(val_permute(a, perm), val_permute(b, perm)),
+    }
+}
+
+/// Compares `val_permute(a, perm)` against `b` using `cmp_val` order, avoiding allocations on
+/// scalars, sequences, records, and functions keyed by contiguous closed `ModelVal` ranges.
+pub fn cmp_val_permuted(a: Val, perm: [u32], inv_perm: [u32], b: Val) -> Ordering {
+    let ra = val_rank(a)
+    let rb = val_rank(b)
+    if ra != rb {
+        return ra.cmp(rb)
+    }
+    match (a, b) {
+        (.Bool(_), .Bool(_)) | (.Int(_), .Int(_)) | (.Str(_), .Str(_)) | (.Interval(_, _), .Interval(_, _)) => {
+            cmp_val(a, b)
+        },
+        (.ModelVal(x), .ModelVal(y)) => permute_model_id(x, perm).cmp(y),
+        (.Seq(xs), .Seq(ys)) => {
+            let na = xs.len()
+            let nb = ys.len()
+            if na != nb {
+                return na.cmp(nb)
+            }
+            for i in 0..na {
+                let c = cmp_val_permuted(xs[i], perm, inv_perm, ys[i])
+                if !(c is .Equal) {
+                    return c
+                }
+            }
+            .Equal
+        },
+        (.Func(ak, av), .Func(bk, bv)) => {
+            let na = ak.len()
+            let nb = bk.len()
+            if na != nb {
+                return na.cmp(nb)
+            }
+            if na == 0 {
+                return .Equal
+            }
+            if is_record_keys_fast(ak) && is_record_keys_fast(bk) {
+                let ck = cmp_slice(ak, bk)
+                if !(ck is .Equal) {
+                    return ck
+                }
+                for i in 0..na {
+                    match (av[i], bv[i]) {
+                        (.ModelVal(x), .ModelVal(y)) => {
+                            let px = permute_model_id(x, perm)
+                            if px != y { return px.cmp(y) }
+                        },
+                        (.Int(x), .Int(y)) => {
+                            if x != y { return x.cmp(y) }
+                        },
+                        (.Str(x), .Str(y)) => {
+                            let cs = x.cmp(y)
+                            if !(cs is .Equal) { return cs }
+                        },
+                        _ => {
+                            let cv = cmp_val_permuted(av[i], perm, inv_perm, bv[i])
+                            if !(cv is .Equal) {
+                                return cv
+                            }
+                        },
+                    }
+                }
+                return .Equal
+            }
+            if ak[0] is .ModelVal(base) && ak[na - 1] is .ModelVal(last) {
+                if last >= base && (last - base).to_u64() + 1 == na {
+                    if bk[0] is .ModelVal(b_base) && bk[na - 1] is .ModelVal(b_last) {
+                        if b_base == base && b_last == last {
+                            let closed = for i in 0..na {
+                                let src = permute_model_id(base + i.to_u32(), inv_perm)
+                                if src < base || src > last {
+                                    break false
+                                }
+                            } else {
+                                true
+                            }
+                            if closed {
+                                for i in 0..na {
+                                    let src_idx = (permute_model_id(base + i.to_u32(), inv_perm) - base).to_u64()
+                                    match (av[src_idx], bv[i]) {
+                                        (.Int(x), .Int(y)) => {
+                                            if x != y { return x.cmp(y) }
+                                        },
+                                        (.ModelVal(x), .ModelVal(y)) => {
+                                            let px = permute_model_id(x, perm)
+                                            if px != y { return px.cmp(y) }
+                                        },
+                                        _ => {
+                                            let cv = cmp_val_permuted(av[src_idx], perm, inv_perm, bv[i])
+                                            if !(cv is .Equal) {
+                                                return cv
+                                            }
+                                        },
+                                    }
+                                }
+                                return .Equal
+                            }
+                        }
+                    }
+                }
+            }
+            cmp_val(val_permute(a, perm), b)
+        },
+        (.Set(xs), .Set(ys)) => {
+            if xs.len() != ys.len() {
+                return xs.len().cmp(ys.len())
+            }
+            if xs.is_empty() {
+                return .Equal
+            }
+            cmp_val(val_permute(a, perm), b)
+        },
+        _ => cmp_val(val_permute(a, perm), b),
+    }
 }

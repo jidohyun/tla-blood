@@ -177,4 +177,5 @@ pub struct Config {
     pub check_deadlock: bool = true
     pub overrides: Vec<OpOverride> = []
     pub properties: Vec<str> = []
+    pub symmetry: Option<str> = .None
 }

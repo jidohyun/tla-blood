@@ -666,3 +666,35 @@ test "cli_properties_notice_and_multimodule" {
         assert cm.var_names.len() == 6
     }
 }
+
+test "cli_round5_configs_and_symmetry" {
+    provide { std.sys.Host } {
+        let fp_mod = load_module_file("benchmarks/fastpaxos/FastPaxos.tla")?
+        let fp_cfg = parse_config(std.sys.Fs.read_text("benchmarks/fastpaxos/FastPaxos.cfg")?)?
+        assert fp_cfg.symmetry == .Some("PaxosSymmetry")
+        assert properties_notice(fp_cfg) == .Some(
+            "Note: temporal PROPERTIES are not yet checked; verifying safety INVARIANTS only.",
+        )
+        let fp_cm = compile_module(fp_mod, fp_cfg)?
+        assert !fp_cm.symmetry_perms.is_empty()
+        assert compile_packed(fp_cm).is_none()
+
+        let btree_mod = load_module_file("benchmarks/btree/MCbtree.tla")?
+        let btree_cfg = parse_config(std.sys.Fs.read_text("benchmarks/btree/MCbtree.cfg")?)?
+        assert properties_notice(btree_cfg).is_none()
+        let btree_cm = compile_module(btree_mod, btree_cfg)?
+        assert !btree_cm.var_names.is_empty()
+
+        let lm_mod = load_module_file("benchmarks/lamportmutex/MCLamportMutex.tla")?
+        let lm_cfg = parse_config(std.sys.Fs.read_text("benchmarks/lamportmutex/MCLamportMutex.cfg")?)?
+        assert properties_notice(lm_cfg).is_none()
+        let lm_cm = compile_module(lm_mod, lm_cfg)?
+        assert compile_packed(lm_cm).is_some()
+
+        let pc_mod = load_module_file("benchmarks/paxoscommit/PaxosCommit.tla")?
+        let pc_cfg = parse_config(std.sys.Fs.read_text("benchmarks/paxoscommit/PaxosCommit.cfg")?)?
+        assert properties_notice(pc_cfg).is_none()
+        let pc_cm = compile_module(pc_mod, pc_cfg)?
+        assert compile_packed(pc_cm).is_some()
+    }
+}

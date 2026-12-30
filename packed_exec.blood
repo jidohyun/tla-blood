@@ -1,7 +1,16 @@
 namespace tla_blood
 
-/// Compact precomputed per-variable metadata (`Copy`, 32 bytes) for branchless packed execution.
+/// Compact precomputed per-field metadata (`Copy`) for `NestedFuncRecord`.
 @derive(Copy)
+priv struct FieldMeta {
+    byte_offset: u64
+    bit_shift: u64
+    bit_mask: u64
+    val_lo: i64
+    val_hi: i64
+}
+
+/// Compact precomputed per-variable metadata for branchless packed execution.
 priv struct VarMeta {
     word_idx: u64
     num_words: u64
@@ -9,6 +18,15 @@ priv struct VarMeta {
     val_lo: i64
     val_hi: i64
     full_mask: u64
+    len1: u64
+    len2: u64
+    bytes_per_rec: u64
+    field_base: u64
+}
+
+priv struct PackedMetas {
+    vars: Vec<VarMeta>
+    rec_fields: Vec<FieldMeta>
 }
 
 /// Mutable per-worker execution state passed as a single pointer register (`x2`) across calls,
@@ -45,57 +63,129 @@ priv fn scalar_kind_bounds(kind: ScalarKind) -> (i64, i64) {
     }
 }
 
-priv fn build_var_metas(layout: PackedLayout) -> Vec<VarMeta> {
-    let metas: Vec<VarMeta> = Vec.with_capacity(layout.vars.len())
+priv fn build_var_metas(layout: PackedLayout) -> PackedMetas {
+    let vars: Vec<VarMeta> = Vec.with_capacity(layout.vars.len())
+    let rec_fields: Vec<FieldMeta> = []
     for v in layout.vars {
         match v {
             .Scalar { kind, word_idx } => {
                 let (lo, hi) = scalar_kind_bounds(kind)
-                metas.push(VarMeta {
+                vars.push(VarMeta {
                     word_idx,
                     num_words: 1,
                     cap_len: 0,
                     val_lo: lo,
                     val_hi: hi,
                     full_mask: 0,
+                    len1: 0,
+                    len2: 0,
+                    bytes_per_rec: 0,
+                    field_base: 0,
                 })
             },
-            .BitSet { universe, word_idx } => {
+            .BitSet { universe, word_idx, num_words } => {
                 let ulen = universe.len()
-                metas.push(VarMeta {
+                vars.push(VarMeta {
                     word_idx,
-                    num_words: 1,
+                    num_words,
                     cap_len: ulen,
                     val_lo: 0,
                     val_hi: 0,
-                    full_mask: packed_bitset_full_mask(ulen),
+                    full_mask: if num_words == 1 { packed_bitset_full_mask(ulen) } else { 0 },
+                    len1: 0,
+                    len2: 0,
+                    bytes_per_rec: 0,
+                    field_base: 0,
                 })
             },
             .DenseFunc { domain: _, domain_kind: _, range, word_idx, num_words, len } => {
                 let (lo, hi) = scalar_kind_bounds(range)
-                metas.push(VarMeta {
+                vars.push(VarMeta {
                     word_idx,
                     num_words,
                     cap_len: len,
                     val_lo: lo,
                     val_hi: hi,
                     full_mask: 0,
+                    len1: 0,
+                    len2: 0,
+                    bytes_per_rec: 0,
+                    field_base: 0,
                 })
             },
-            .BoundedSeq { elem_universe: _, elem_kind, max_len: _, cap_len, word_idx, num_words } => {
+            .NestedFuncScalar { dom1: _, dom1_kind: _, dom2: _, dom2_kind: _, range, word_idx, num_words, len1, len2 } => {
+                let (lo, hi) = scalar_kind_bounds(range)
+                vars.push(VarMeta {
+                    word_idx,
+                    num_words,
+                    cap_len: len1 * len2,
+                    val_lo: lo,
+                    val_hi: hi,
+                    full_mask: 0,
+                    len1,
+                    len2,
+                    bytes_per_rec: 0,
+                    field_base: 0,
+                })
+            },
+            .NestedFuncSeq { dom1: _, dom1_kind: _, dom2: _, dom2_kind: _, elem_universe: _, elem_kind, max_len: _, cap_len, word_idx, num_words, len1, len2 } => {
                 let (lo, hi) = scalar_kind_bounds(elem_kind)
-                metas.push(VarMeta {
+                vars.push(VarMeta {
                     word_idx,
                     num_words,
                     cap_len,
                     val_lo: lo,
                     val_hi: hi,
                     full_mask: 0,
+                    len1,
+                    len2,
+                    bytes_per_rec: 0,
+                    field_base: 0,
+                })
+            },
+            .NestedFuncRecord { dom1: _, dom1_kind: _, dom2: _, dom2_kind: _, fields, bytes_per_rec, word_idx, num_words, len1, len2 } => {
+                let field_base = rec_fields.len()
+                for fl in fields {
+                    let (lo, hi) = scalar_kind_bounds(fl.kind)
+                    rec_fields.push(FieldMeta {
+                        byte_offset: fl.byte_offset,
+                        bit_shift: fl.bit_shift,
+                        bit_mask: fl.bit_mask,
+                        val_lo: lo,
+                        val_hi: hi,
+                    })
+                }
+                vars.push(VarMeta {
+                    word_idx,
+                    num_words,
+                    cap_len: len1 * len2,
+                    val_lo: 0,
+                    val_hi: 0,
+                    full_mask: 0,
+                    len1,
+                    len2,
+                    bytes_per_rec,
+                    field_base,
+                })
+            },
+            .BoundedSeq { elem_universe: _, elem_kind, max_len: _, cap_len, word_idx, num_words } => {
+                let (lo, hi) = scalar_kind_bounds(elem_kind)
+                vars.push(VarMeta {
+                    word_idx,
+                    num_words,
+                    cap_len,
+                    val_lo: lo,
+                    val_hi: hi,
+                    full_mask: 0,
+                    len1: 0,
+                    len2: 0,
+                    bytes_per_rec: 0,
+                    field_base: 0,
                 })
             },
         }
     }
-    metas
+    PackedMetas { vars: move vars, rec_fields: move rec_fields }
 }
 
 /// Non-recursive inline fast path for leaf & 1-hop `PExpr` operands (`Const`, `Local`, `VarScalar`,
@@ -105,7 +195,7 @@ priv fn build_var_metas(layout: PackedLayout) -> Vec<VarMeta> {
 @inline
 priv fn eval_arg(
     prog: PackedProgram,
-    metas: [VarMeta],
+    metas: PackedMetas,
     mut st: ExecState,
     expr_id: u32,
 ) -> i64 {
@@ -113,12 +203,12 @@ priv fn eval_arg(
         .AlwaysTrue => 1,
         .Const(v) => v,
         .Local(slot) => st.locals[slot.to_u64()],
-        .VarScalar(vi) => st.curr.words[metas[vi.to_u64()].word_idx].to_i64(),
-        .NextScalar(vi) => st.next.words[metas[vi.to_u64()].word_idx].to_i64(),
-        .VarBitSet(vi) => st.curr.words[metas[vi.to_u64()].word_idx].to_i64(),
-        .VarSeqLen(vi) => (st.curr.words[metas[vi.to_u64()].word_idx] & 0xff).to_i64(),
+        .VarScalar(vi) => st.curr.words[metas.vars[vi.to_u64()].word_idx].to_i64(),
+        .NextScalar(vi) => st.next.words[metas.vars[vi.to_u64()].word_idx].to_i64(),
+        .VarBitSet(vi) => st.curr.words[metas.vars[vi.to_u64()].word_idx].to_i64(),
+        .VarSeqLen(vi) => (st.curr.words[metas.vars[vi.to_u64()].word_idx] & 0xff).to_i64(),
         .VarSeqHead(vi) => {
-            let m = metas[vi.to_u64()]
+            let m = metas.vars[vi.to_u64()]
             let w = st.curr.words[m.word_idx]
             if (w & 0xff) == 0 {
                 st.deopt = true
@@ -127,7 +217,7 @@ priv fn eval_arg(
             (m.val_lo.to_u64() + ((w >> 8) & 0xff)).to_i64()
         },
         .BitSetEqConst(vi, mask) => {
-            if st.curr.words[metas[vi.to_u64()].word_idx] == mask { 1 } else { 0 }
+            if st.curr.words[metas.vars[vi.to_u64()].word_idx] == mask { 1 } else { 0 }
         },
         .VarFuncAt(vi, key_e) => {
             let k = match prog.exprs[key_e.to_u64()] {
@@ -138,7 +228,7 @@ priv fn eval_arg(
             if st.deopt {
                 return 0
             }
-            let m = metas[vi.to_u64()]
+            let m = metas.vars[vi.to_u64()]
             if k < 0 || k.to_u64() >= m.cap_len {
                 st.deopt = true
                 return 0
@@ -155,7 +245,7 @@ priv fn eval_arg(
             if st.deopt {
                 return 0
             }
-            let m = metas[vi.to_u64()]
+            let m = metas.vars[vi.to_u64()]
             if k < 0 || k.to_u64() >= m.cap_len {
                 st.deopt = true
                 return 0
@@ -179,6 +269,27 @@ priv fn eval_arg(
                 tbl[idx.to_u64()]
             }
         },
+        .LookupTableStrict(tid, arg_e) => {
+            let idx = match prog.exprs[arg_e.to_u64()] {
+                .Local(slot) => st.locals[slot.to_u64()],
+                .Const(v) => v,
+                _ => eval_pexpr(prog, metas, mut st, arg_e),
+            }
+            if st.deopt {
+                return 0
+            }
+            let tbl = prog.tables[tid.to_u64()]
+            if idx < 0 || idx.to_u64() >= tbl.len() {
+                st.deopt = true
+                return 0
+            }
+            let v = tbl[idx.to_u64()]
+            if v == MISSING_FIELD_SENTINEL {
+                st.deopt = true
+                return 0
+            }
+            v
+        },
         _ => eval_pexpr(prog, metas, mut st, expr_id),
     }
 }
@@ -188,7 +299,7 @@ priv fn eval_arg(
 @overflow(wrap)
 priv fn eval_pexpr(
     prog: PackedProgram,
-    metas: [VarMeta],
+    metas: PackedMetas,
     mut st: ExecState,
     expr_id: u32,
 ) -> i64 {
@@ -196,15 +307,15 @@ priv fn eval_pexpr(
         .AlwaysTrue => 1,
         .Const(v) => v,
         .Local(slot) => st.locals[slot.to_u64()],
-        .VarScalar(vi) => st.curr.words[metas[vi.to_u64()].word_idx].to_i64(),
-        .NextScalar(vi) => st.next.words[metas[vi.to_u64()].word_idx].to_i64(),
-        .VarBitSet(vi) => st.curr.words[metas[vi.to_u64()].word_idx].to_i64(),
+        .VarScalar(vi) => st.curr.words[metas.vars[vi.to_u64()].word_idx].to_i64(),
+        .NextScalar(vi) => st.next.words[metas.vars[vi.to_u64()].word_idx].to_i64(),
+        .VarBitSet(vi) => st.curr.words[metas.vars[vi.to_u64()].word_idx].to_i64(),
         .VarFuncAt(vi, key_e) => {
             let k = eval_arg(prog, metas, mut st, key_e)
             if st.deopt {
                 return 0
             }
-            let m = metas[vi.to_u64()]
+            let m = metas.vars[vi.to_u64()]
             if k < 0 || k.to_u64() >= m.cap_len {
                 st.deopt = true
                 return 0
@@ -217,7 +328,7 @@ priv fn eval_pexpr(
             if st.deopt {
                 return 0
             }
-            let m = metas[vi.to_u64()]
+            let m = metas.vars[vi.to_u64()]
             if k < 0 || k.to_u64() >= m.cap_len {
                 st.deopt = true
                 return 0
@@ -225,9 +336,93 @@ priv fn eval_pexpr(
             let raw = packed_func_get_raw(st.next, m.word_idx, k.to_u64())
             (m.val_lo.to_u64() + raw).to_i64()
         },
-        .VarSeqLen(vi) => (st.curr.words[metas[vi.to_u64()].word_idx] & 0xff).to_i64(),
+        .VarNestedFuncAt(vi, k1_e, k2_e) => {
+            let k1 = eval_arg(prog, metas, mut st, k1_e)
+            if st.deopt {
+                return 0
+            }
+            let k2 = eval_arg(prog, metas, mut st, k2_e)
+            if st.deopt {
+                return 0
+            }
+            let m = metas.vars[vi.to_u64()]
+            if k1 < 0 || k1.to_u64() >= m.len1 || k2 < 0 || k2.to_u64() >= m.len2 {
+                st.deopt = true
+                return 0
+            }
+            let slot = k1.to_u64() * m.len2 + k2.to_u64()
+            let raw = packed_func_get_raw(st.curr, m.word_idx, slot)
+            (m.val_lo.to_u64() + raw).to_i64()
+        },
+        .VarNestedSeqLen(vi, k1_e, k2_e) => {
+            let k1 = eval_arg(prog, metas, mut st, k1_e)
+            if st.deopt {
+                return 0
+            }
+            let k2 = eval_arg(prog, metas, mut st, k2_e)
+            if st.deopt {
+                return 0
+            }
+            let m = metas.vars[vi.to_u64()]
+            if k1 < 0 || k1.to_u64() >= m.len1 || k2 < 0 || k2.to_u64() >= m.len2 {
+                st.deopt = true
+                return 0
+            }
+            let wi = m.word_idx + k1.to_u64() * m.len2 + k2.to_u64()
+            (st.curr.words[wi] & 0xff).to_i64()
+        },
+        .VarNestedSeqHead(vi, k1_e, k2_e) => {
+            let k1 = eval_arg(prog, metas, mut st, k1_e)
+            if st.deopt {
+                return 0
+            }
+            let k2 = eval_arg(prog, metas, mut st, k2_e)
+            if st.deopt {
+                return 0
+            }
+            let m = metas.vars[vi.to_u64()]
+            if k1 < 0 || k1.to_u64() >= m.len1 || k2 < 0 || k2.to_u64() >= m.len2 {
+                st.deopt = true
+                return 0
+            }
+            let wi = m.word_idx + k1.to_u64() * m.len2 + k2.to_u64()
+            let w = st.curr.words[wi]
+            if (w & 0xff) == 0 {
+                st.deopt = true
+                return 0
+            }
+            (m.val_lo.to_u64() + ((w >> 8) & 0xff)).to_i64()
+        },
+        .VarNestedRecField(vi, k1_e, k2_e, fi) => {
+            let k1 = eval_arg(prog, metas, mut st, k1_e)
+            if st.deopt {
+                return 0
+            }
+            let k2 = eval_arg(prog, metas, mut st, k2_e)
+            if st.deopt {
+                return 0
+            }
+            let m = metas.vars[vi.to_u64()]
+            if k1 < 0 || k1.to_u64() >= m.len1 || k2 < 0 || k2.to_u64() >= m.len2 {
+                st.deopt = true
+                return 0
+            }
+            let fm = metas.rec_fields[m.field_base + fi.to_u64()]
+            let slot = k1.to_u64() * m.len2 + k2.to_u64()
+            let raw = packed_nested_rec_get_raw(
+                st.curr,
+                m.word_idx,
+                slot,
+                m.bytes_per_rec,
+                fm.byte_offset,
+                fm.bit_shift,
+                fm.bit_mask,
+            )
+            (fm.val_lo.to_u64() + raw).to_i64()
+        },
+        .VarSeqLen(vi) => (st.curr.words[metas.vars[vi.to_u64()].word_idx] & 0xff).to_i64(),
         .VarSeqHead(vi) => {
-            let m = metas[vi.to_u64()]
+            let m = metas.vars[vi.to_u64()]
             let w = st.curr.words[m.word_idx]
             if (w & 0xff) == 0 {
                 st.deopt = true
@@ -240,7 +435,7 @@ priv fn eval_pexpr(
             if st.deopt {
                 return 0
             }
-            let m = metas[vi.to_u64()]
+            let m = metas.vars[vi.to_u64()]
             let len = st.curr.words[m.word_idx] & 0xff
             if idx < 1 || idx.to_u64() > len {
                 st.deopt = true
@@ -254,11 +449,11 @@ priv fn eval_pexpr(
             if st.deopt {
                 return 0
             }
-            if b < 0 || b >= 64 {
+            let m = metas.vars[vi.to_u64()]
+            if b < 0 || b.to_u64() >= m.cap_len {
                 return 0
             }
-            let w = st.curr.words[metas[vi.to_u64()].word_idx]
-            if ((w >> b.to_u64()) & 1) != 0 { 1 } else { 0 }
+            if packed_bitset_has(st.curr, m.word_idx, b.to_u64()) { 1 } else { 0 }
         },
         .BitMaskHas(mask_e, bit_e) => {
             let m = eval_arg(prog, metas, mut st, mask_e)
@@ -275,7 +470,19 @@ priv fn eval_pexpr(
             if ((m.to_u64() >> b.to_u64()) & 1) != 0 { 1 } else { 0 }
         },
         .BitSetEqConst(vi, mask) => {
-            if st.curr.words[metas[vi.to_u64()].word_idx] == mask { 1 } else { 0 }
+            if st.curr.words[metas.vars[vi.to_u64()].word_idx] == mask { 1 } else { 0 }
+        },
+        .BitSetEqMask(vi, mask_id) => {
+            let m = metas.vars[vi.to_u64()]
+            let mw = prog.bitset_masks[mask_id.to_u64()]
+            let eq = for j in 0..m.num_words {
+                if st.curr.words[m.word_idx + j] != mw[j] {
+                    break false
+                }
+            } else {
+                true
+            }
+            if eq { 1 } else { 0 }
         },
         .LookupTable(tid, arg_e) => {
             let idx = eval_arg(prog, metas, mut st, arg_e)
@@ -288,6 +495,23 @@ priv fn eval_pexpr(
             } else {
                 tbl[idx.to_u64()]
             }
+        },
+        .LookupTableStrict(tid, arg_e) => {
+            let idx = eval_arg(prog, metas, mut st, arg_e)
+            if st.deopt {
+                return 0
+            }
+            let tbl = prog.tables[tid.to_u64()]
+            if idx < 0 || idx.to_u64() >= tbl.len() {
+                st.deopt = true
+                return 0
+            }
+            let v = tbl[idx.to_u64()]
+            if v == MISSING_FIELD_SENTINEL {
+                st.deopt = true
+                return 0
+            }
+            v
         },
         .Unary(op, inner) => {
             let v = eval_arg(prog, metas, mut st, inner)
@@ -522,6 +746,133 @@ priv fn eval_pexpr(
             st.locals[si] = prev
             found
         },
+        .ForallBitSet(slot, vi, mask_id, body_e) => {
+            let m = metas.vars[vi.to_u64()]
+            let mw = prog.bitset_masks[mask_id.to_u64()]
+            let si = slot.to_u64()
+            let prev = st.locals[si]
+            let ok: i64 = 1
+            for j in 0..m.num_words {
+                let rem = st.curr.words[m.word_idx + j] & mw[j]
+                let base = j << 6
+                while rem != 0 {
+                    let tz = std.u64.trailing_zeros(rem)
+                    rem = std.u64.clear_lowest(rem)
+                    st.locals[si] = (base + tz).to_i64()
+                    let b = eval_arg(prog, metas, mut st, body_e)
+                    if st.deopt || b == 0 {
+                        ok = 0
+                        break
+                    }
+                }
+                if st.deopt || ok == 0 {
+                    break
+                }
+            }
+            st.locals[si] = prev
+            ok
+        },
+        .ExistsBitSet(slot, vi, mask_id, body_e) => {
+            let m = metas.vars[vi.to_u64()]
+            let mw = prog.bitset_masks[mask_id.to_u64()]
+            let si = slot.to_u64()
+            let prev = st.locals[si]
+            let found: i64 = 0
+            for j in 0..m.num_words {
+                let rem = st.curr.words[m.word_idx + j] & mw[j]
+                let base = j << 6
+                while rem != 0 {
+                    let tz = std.u64.trailing_zeros(rem)
+                    rem = std.u64.clear_lowest(rem)
+                    st.locals[si] = (base + tz).to_i64()
+                    let b = eval_arg(prog, metas, mut st, body_e)
+                    if st.deopt {
+                        found = 0
+                        break
+                    }
+                    if b != 0 {
+                        found = 1
+                        break
+                    }
+                }
+                if st.deopt || found != 0 {
+                    break
+                }
+            }
+            st.locals[si] = prev
+            found
+        },
+        .BitSetMax(slot, vi, mask_id, pred_e, val_e, empty_val) => {
+            let m = metas.vars[vi.to_u64()]
+            let mw = prog.bitset_masks[mask_id.to_u64()]
+            let si = slot.to_u64()
+            let prev = st.locals[si]
+            let has_any = false
+            let best: i64 = empty_val
+            for j in 0..m.num_words {
+                let rem = st.curr.words[m.word_idx + j] & mw[j]
+                let base = j << 6
+                while rem != 0 {
+                    let tz = std.u64.trailing_zeros(rem)
+                    rem = std.u64.clear_lowest(rem)
+                    st.locals[si] = (base + tz).to_i64()
+                    let p = eval_arg(prog, metas, mut st, pred_e)
+                    if st.deopt {
+                        break
+                    }
+                    if p != 0 {
+                        let v = eval_arg(prog, metas, mut st, val_e)
+                        if st.deopt {
+                            break
+                        }
+                        if !has_any || v > best {
+                            best = v
+                            has_any = true
+                        }
+                    }
+                }
+                if st.deopt {
+                    break
+                }
+            }
+            st.locals[si] = prev
+            if has_any { best } else { empty_val }
+        },
+        .ChooseBitSet(slot, vi, mask_id, pred_e) => {
+            let m = metas.vars[vi.to_u64()]
+            let mw = prog.bitset_masks[mask_id.to_u64()]
+            let si = slot.to_u64()
+            let prev = st.locals[si]
+            let has_any = false
+            let chosen: i64 = 0
+            for j in 0..m.num_words {
+                let rem = st.curr.words[m.word_idx + j] & mw[j]
+                let base = j << 6
+                while rem != 0 {
+                    let tz = std.u64.trailing_zeros(rem)
+                    rem = std.u64.clear_lowest(rem)
+                    st.locals[si] = (base + tz).to_i64()
+                    let p = eval_arg(prog, metas, mut st, pred_e)
+                    if st.deopt {
+                        break
+                    }
+                    if p != 0 {
+                        chosen = (base + tz).to_i64()
+                        has_any = true
+                        break
+                    }
+                }
+                if st.deopt || has_any {
+                    break
+                }
+            }
+            st.locals[si] = prev
+            if !st.deopt && !has_any {
+                st.deopt = true
+                return 0
+            }
+            chosen
+        },
     }
 }
 
@@ -531,7 +882,7 @@ priv fn eval_pexpr(
 @inline
 priv fn exec_pstep(
     prog: PackedProgram,
-    metas: [VarMeta],
+    metas: PackedMetas,
     mut st: ExecState,
     mut next: PackedState,
     action_id: u32,
@@ -539,7 +890,7 @@ priv fn exec_pstep(
     match prog.actions[action_id.to_u64()] {
         .Guard(e) => {
             if prog.has_next_reads {
-                st.next = next
+                st.next = next.clone()
             }
             let b = eval_arg(prog, metas, mut st, e)
             !st.deopt && b != 0
@@ -549,7 +900,7 @@ priv fn exec_pstep(
             if st.deopt {
                 return false
             }
-            let m = metas[vi.to_u64()]
+            let m = metas.vars[vi.to_u64()]
             if v < m.val_lo || v > m.val_hi {
                 st.deopt = true
                 return false
@@ -566,7 +917,7 @@ priv fn exec_pstep(
             if st.deopt {
                 return false
             }
-            let m = metas[vi.to_u64()]
+            let m = metas.vars[vi.to_u64()]
             if k < 0 || k.to_u64() >= m.cap_len || v < m.val_lo || v > m.val_hi {
                 st.deopt = true
                 return false
@@ -576,7 +927,7 @@ priv fn exec_pstep(
             true
         },
         .AssignFuncMap(vi, slot, val_e) => {
-            let m = metas[vi.to_u64()]
+            let m = metas.vars[vi.to_u64()]
             let si = slot.to_u64()
             let prev = st.locals[si]
             for k in 0..m.cap_len {
@@ -594,7 +945,7 @@ priv fn exec_pstep(
             true
         },
         .AssignFuncUnrolled(vi, val_exprs) => {
-            let m = metas[vi.to_u64()]
+            let m = metas.vars[vi.to_u64()]
             for k in 0..val_exprs.len() {
                 let v = eval_arg(prog, metas, mut st, val_exprs[k])
                 if st.deopt || v < m.val_lo || v > m.val_hi {
@@ -606,12 +957,158 @@ priv fn exec_pstep(
             }
             true
         },
+        .AssignNestedFuncExcept(vi, k1_e, k2_e, val_e) => {
+            let k1 = eval_arg(prog, metas, mut st, k1_e)
+            if st.deopt {
+                return false
+            }
+            let k2 = eval_arg(prog, metas, mut st, k2_e)
+            if st.deopt {
+                return false
+            }
+            let v = eval_arg(prog, metas, mut st, val_e)
+            if st.deopt {
+                return false
+            }
+            let m = metas.vars[vi.to_u64()]
+            if k1 < 0 || k1.to_u64() >= m.len1 || k2 < 0 || k2.to_u64() >= m.len2 || v < m.val_lo || v > m.val_hi {
+                st.deopt = true
+                return false
+            }
+            let slot = k1.to_u64() * m.len2 + k2.to_u64()
+            let byte_val = v.to_u64() - m.val_lo.to_u64()
+            packed_func_set_raw(mut next, m.word_idx, slot, byte_val)
+            true
+        },
+        .AssignNestedSeqOps(vi, ops) => {
+            let m = metas.vars[vi.to_u64()]
+            for op in ops {
+                match op {
+                    .Tail(k1_e, k2_e) => {
+                        let k1 = eval_arg(prog, metas, mut st, k1_e)
+                        if st.deopt {
+                            return false
+                        }
+                        let k2 = eval_arg(prog, metas, mut st, k2_e)
+                        if st.deopt {
+                            return false
+                        }
+                        if k1 < 0 || k1.to_u64() >= m.len1 || k2 < 0 || k2.to_u64() >= m.len2 {
+                            st.deopt = true
+                            return false
+                        }
+                        let wi = m.word_idx + k1.to_u64() * m.len2 + k2.to_u64()
+                        if !packed_seq_tail(mut next, wi, 1) {
+                            st.deopt = true
+                            return false
+                        }
+                    },
+                    .Append(k1_e, k2_e, elem_e) => {
+                        let k1 = eval_arg(prog, metas, mut st, k1_e)
+                        if st.deopt {
+                            return false
+                        }
+                        let k2 = eval_arg(prog, metas, mut st, k2_e)
+                        if st.deopt {
+                            return false
+                        }
+                        let v = eval_arg(prog, metas, mut st, elem_e)
+                        if st.deopt {
+                            return false
+                        }
+                        if k1 < 0 || k1.to_u64() >= m.len1 || k2 < 0 || k2.to_u64() >= m.len2 || v < m.val_lo || v > m.val_hi {
+                            st.deopt = true
+                            return false
+                        }
+                        let wi = m.word_idx + k1.to_u64() * m.len2 + k2.to_u64()
+                        let byte_val = v.to_u64() - m.val_lo.to_u64()
+                        if !packed_seq_append_raw(mut next, wi, 1, m.cap_len, byte_val) {
+                            st.deopt = true
+                            return false
+                        }
+                    },
+                }
+            }
+            true
+        },
+        .AssignNestedSeqRowAppend(vi, k1_e, skip_k2_opt, elem_e) => {
+            let k1 = eval_arg(prog, metas, mut st, k1_e)
+            if st.deopt {
+                return false
+            }
+            let has_skip = skip_k2_opt.is_some()
+            let skip_k2: i64 = if skip_k2_opt is .Some(se) {
+                let sv = eval_arg(prog, metas, mut st, se)
+                if st.deopt {
+                    return false
+                }
+                sv
+            } else {
+                -1
+            }
+            let v = eval_arg(prog, metas, mut st, elem_e)
+            if st.deopt {
+                return false
+            }
+            let m = metas.vars[vi.to_u64()]
+            if k1 < 0 || k1.to_u64() >= m.len1 || v < m.val_lo || v > m.val_hi {
+                st.deopt = true
+                return false
+            }
+            let byte_val = v.to_u64() - m.val_lo.to_u64()
+            let row_base = m.word_idx + k1.to_u64() * m.len2
+            for k2 in 0..m.len2 {
+                if has_skip && k2.to_i64() == skip_k2 {
+                    continue
+                }
+                if !packed_seq_append_raw(mut next, row_base + k2, 1, m.cap_len, byte_val) {
+                    st.deopt = true
+                    return false
+                }
+            }
+            true
+        },
+        .AssignNestedRec(vi, updates) => {
+            let m = metas.vars[vi.to_u64()]
+            for u in updates {
+                let k1 = eval_arg(prog, metas, mut st, u.k1_expr)
+                if st.deopt {
+                    return false
+                }
+                let k2 = eval_arg(prog, metas, mut st, u.k2_expr)
+                if st.deopt {
+                    return false
+                }
+                let v = eval_arg(prog, metas, mut st, u.val_expr)
+                if st.deopt {
+                    return false
+                }
+                let fm = metas.rec_fields[m.field_base + u.field_idx.to_u64()]
+                if k1 < 0 || k1.to_u64() >= m.len1 || k2 < 0 || k2.to_u64() >= m.len2 || v < fm.val_lo || v > fm.val_hi {
+                    st.deopt = true
+                    return false
+                }
+                let raw_bits = v.to_u64() - fm.val_lo.to_u64()
+                let slot = k1.to_u64() * m.len2 + k2.to_u64()
+                packed_nested_rec_set_raw(
+                    mut next,
+                    m.word_idx,
+                    slot,
+                    m.bytes_per_rec,
+                    fm.byte_offset,
+                    fm.bit_shift,
+                    fm.bit_mask,
+                    raw_bits,
+                )
+            }
+            true
+        },
         .AssignBitSetInsert(vi, bit_e) => {
             let b = eval_arg(prog, metas, mut st, bit_e)
             if st.deopt {
                 return false
             }
-            let m = metas[vi.to_u64()]
+            let m = metas.vars[vi.to_u64()]
             if b < 0 || b.to_u64() >= m.cap_len {
                 st.deopt = true
                 return false
@@ -624,7 +1121,7 @@ priv fn exec_pstep(
             if st.deopt {
                 return false
             }
-            let m = metas[vi.to_u64()]
+            let m = metas.vars[vi.to_u64()]
             if b >= 0 && b.to_u64() < m.cap_len {
                 packed_bitset_remove(mut next, m.word_idx, b.to_u64())
             }
@@ -635,7 +1132,7 @@ priv fn exec_pstep(
             if st.deopt {
                 return false
             }
-            let m = metas[vi.to_u64()]
+            let m = metas.vars[vi.to_u64()]
             let bits = v.to_u64()
             if (bits & (m.full_mask ^ 0xffffffffffffffff)) != 0 {
                 st.deopt = true
@@ -649,7 +1146,7 @@ priv fn exec_pstep(
             if st.deopt {
                 return false
             }
-            let m = metas[vi.to_u64()]
+            let m = metas.vars[vi.to_u64()]
             if v < m.val_lo || v > m.val_hi {
                 st.deopt = true
                 return false
@@ -662,7 +1159,7 @@ priv fn exec_pstep(
             true
         },
         .AssignSeqTail(vi) => {
-            let m = metas[vi.to_u64()]
+            let m = metas.vars[vi.to_u64()]
             if !packed_seq_tail(mut next, m.word_idx, m.num_words) {
                 st.deopt = true
                 return false
@@ -670,7 +1167,7 @@ priv fn exec_pstep(
             true
         },
         .AssignSeqEmpty(vi) => {
-            let m = metas[vi.to_u64()]
+            let m = metas.vars[vi.to_u64()]
             packed_seq_clear(mut next, m.word_idx, m.num_words)
             true
         },
@@ -684,18 +1181,18 @@ priv fn exec_pstep(
 @inline
 priv fn is_branching_paction(a: PAction) -> bool {
     match a {
-        .Seq(_) | .Choice(_) | .ExistsRange(_, _, _, _) | .ExistsDynRange(_, _, _, _) | .ExistsTwo(_, _, _, _) | .If(_, _, _) | .LetBind(_, _, _) => true,
+        .Seq(_) | .Choice(_) | .ExistsRange(_, _, _, _) | .ExistsDynRange(_, _, _, _) | .ExistsTwo(_, _, _, _) | .ExistsBitSet(_, _, _, _) | .If(_, _, _) | .LetBind(_, _, _) => true,
         _ => false,
     }
 }
 
 /// Fast path when `next` has NOT yet been mutated (`next == st.curr`):
 /// traverses `Choice`/`Exists*`/`If`/`LetBind` and evaluates leading `Guard`s in `Seq`
-/// with ZERO 64-byte `PackedState` copies! Only copies `st.curr` once an `Assign*` actually runs.
+/// with ZERO `PackedState` copies! Only copies `st.curr` once an `Assign*` actually runs.
 @overflow(wrap)
 priv fn exec_paction_fresh(
     prog: PackedProgram,
-    metas: [VarMeta],
+    metas: PackedMetas,
     mut st: ExecState,
     action_id: u32,
     mut out: Vec<PackedState>,
@@ -704,7 +1201,7 @@ priv fn exec_paction_fresh(
         .Seq(steps) => {
             let n = steps.len()
             if n == 0 {
-                out.push(st.curr)
+                out.push(st.curr.clone())
                 return
             }
             // Evaluate all leading Guards without copying `st.curr`!
@@ -722,7 +1219,7 @@ priv fn exec_paction_fresh(
             }
             if idx == n {
                 // All steps were Guards and all passed -> UNCHANGED transition!
-                out.push(st.curr)
+                out.push(st.curr.clone())
                 return
             }
             if idx == n - 1 && is_branching_paction(prog.actions[steps[idx].to_u64()]) {
@@ -731,10 +1228,10 @@ priv fn exec_paction_fresh(
                 return
             }
             // All leading guards passed! Copy `st.curr` ONCE and execute mutations.
-            let cur_next = st.curr
+            let cur_next = st.curr.clone()
             while idx < n - 1 {
                 if prog.has_next_reads {
-                    st.next = cur_next
+                    st.next = cur_next.clone()
                 }
                 if !exec_pstep(prog, metas, mut st, mut cur_next, steps[idx]) {
                     return
@@ -743,12 +1240,12 @@ priv fn exec_paction_fresh(
             }
             let last_id = steps[n - 1]
             if prog.has_next_reads {
-                st.next = cur_next
+                st.next = cur_next.clone()
             }
             if is_branching_paction(prog.actions[last_id.to_u64()]) {
                 exec_paction_dirty(prog, metas, mut st, cur_next, last_id, mut out)
             } else if exec_pstep(prog, metas, mut st, mut cur_next, last_id) {
-                out.push(cur_next)
+                out.push(move cur_next)
             }
         },
         .Choice(branches) => {
@@ -818,6 +1315,29 @@ priv fn exec_paction_fresh(
             }
             st.locals[si] = prev
         },
+        .ExistsBitSet(slot, vi, mask_id, body) => {
+            let m = metas.vars[vi.to_u64()]
+            let mw = prog.bitset_masks[mask_id.to_u64()]
+            let si = slot.to_u64()
+            let prev = st.locals[si]
+            for j in 0..m.num_words {
+                let rem = st.curr.words[m.word_idx + j] & mw[j]
+                let base = j << 6
+                while rem != 0 {
+                    let tz = std.u64.trailing_zeros(rem)
+                    rem = std.u64.clear_lowest(rem)
+                    st.locals[si] = (base + tz).to_i64()
+                    exec_paction_fresh(prog, metas, mut st, body, mut out)
+                    if st.deopt {
+                        break
+                    }
+                }
+                if st.deopt {
+                    break
+                }
+            }
+            st.locals[si] = prev
+        },
         .If(cond_e, then_a, else_a) => {
             let c = eval_arg(prog, metas, mut st, cond_e)
             if st.deopt {
@@ -843,13 +1363,13 @@ priv fn exec_paction_fresh(
         .Guard(e) => {
             let b = eval_arg(prog, metas, mut st, e)
             if !st.deopt && b != 0 {
-                out.push(st.curr)
+                out.push(st.curr.clone())
             }
         },
         _ => {
-            let cur_next = st.curr
+            let cur_next = st.curr.clone()
             if exec_pstep(prog, metas, mut st, mut cur_next, action_id) {
-                out.push(cur_next)
+                out.push(move cur_next)
             }
         },
     }
@@ -859,26 +1379,26 @@ priv fn exec_paction_fresh(
 @overflow(wrap)
 priv fn exec_paction_dirty(
     prog: PackedProgram,
-    metas: [VarMeta],
+    metas: PackedMetas,
     mut st: ExecState,
     next: PackedState,
     action_id: u32,
     mut out: Vec<PackedState>,
 ) {
     if prog.has_next_reads {
-        st.next = next
+        st.next = next.clone()
     }
     match prog.actions[action_id.to_u64()] {
         .Seq(steps) => {
             let n = steps.len()
             if n == 0 {
-                out.push(next)
+                out.push(next.clone())
                 return
             }
-            let cur_next = next
+            let cur_next = next.clone()
             for i in 0..(n - 1) {
                 if prog.has_next_reads {
-                    st.next = cur_next
+                    st.next = cur_next.clone()
                 }
                 if !exec_pstep(prog, metas, mut st, mut cur_next, steps[i]) {
                     return
@@ -886,12 +1406,12 @@ priv fn exec_paction_dirty(
             }
             let last_id = steps[n - 1]
             if prog.has_next_reads {
-                st.next = cur_next
+                st.next = cur_next.clone()
             }
             if is_branching_paction(prog.actions[last_id.to_u64()]) {
                 exec_paction_dirty(prog, metas, mut st, cur_next, last_id, mut out)
             } else if exec_pstep(prog, metas, mut st, mut cur_next, last_id) {
-                out.push(cur_next)
+                out.push(move cur_next)
             }
         },
         .Choice(branches) => {
@@ -961,6 +1481,29 @@ priv fn exec_paction_dirty(
             }
             st.locals[si] = prev
         },
+        .ExistsBitSet(slot, vi, mask_id, body) => {
+            let m = metas.vars[vi.to_u64()]
+            let mw = prog.bitset_masks[mask_id.to_u64()]
+            let si = slot.to_u64()
+            let prev = st.locals[si]
+            for j in 0..m.num_words {
+                let rem = st.curr.words[m.word_idx + j] & mw[j]
+                let base = j << 6
+                while rem != 0 {
+                    let tz = std.u64.trailing_zeros(rem)
+                    rem = std.u64.clear_lowest(rem)
+                    st.locals[si] = (base + tz).to_i64()
+                    exec_paction_dirty(prog, metas, mut st, next, body, mut out)
+                    if st.deopt {
+                        break
+                    }
+                }
+                if st.deopt {
+                    break
+                }
+            }
+            st.locals[si] = prev
+        },
         .If(cond_e, then_a, else_a) => {
             let c = eval_arg(prog, metas, mut st, cond_e)
             if st.deopt {
@@ -984,9 +1527,9 @@ priv fn exec_paction_dirty(
             st.locals[si] = prev
         },
         _ => {
-            let cur_next = next
+            let cur_next = next.clone()
             if exec_pstep(prog, metas, mut st, mut cur_next, action_id) {
-                out.push(cur_next)
+                out.push(move cur_next)
             }
         },
     }
@@ -996,14 +1539,14 @@ priv fn exec_paction_dirty(
 @inline
 priv fn exec_paction(
     prog: PackedProgram,
-    metas: [VarMeta],
+    metas: PackedMetas,
     curr: PackedState,
     mut st: ExecState,
     mut out: Vec<PackedState>,
 ) {
-    st.curr = curr
+    st.curr = curr.clone()
     if prog.has_next_reads {
-        st.next = curr
+        st.next = curr.clone()
     }
     exec_paction_fresh(prog, metas, mut st, prog.next_action, mut out)
 }
@@ -1012,12 +1555,12 @@ priv fn exec_paction(
 @inline
 priv fn eval_packed_pred(
     prog: PackedProgram,
-    metas: [VarMeta],
+    metas: PackedMetas,
     state: PackedState,
     expr_id: u32,
     mut st: ExecState,
 ) -> bool {
-    st.curr = state
+    st.curr = state.clone()
     let b = eval_arg(prog, metas, mut st, expr_id)
     !st.deopt && b != 0
 }
@@ -1026,11 +1569,11 @@ priv fn eval_packed_pred(
 @inline
 priv fn check_packed_constraints(
     prog: PackedProgram,
-    metas: [VarMeta],
+    metas: PackedMetas,
     state: PackedState,
     mut st: ExecState,
 ) -> bool {
-    st.curr = state
+    st.curr = state.clone()
     for cid in prog.constraints {
         let b = eval_arg(prog, metas, mut st, cid)
         if st.deopt || b == 0 {
@@ -1045,11 +1588,11 @@ priv fn check_packed_constraints(
 @inline
 priv fn check_packed_invariants_idx(
     prog: PackedProgram,
-    metas: [VarMeta],
+    metas: PackedMetas,
     state: PackedState,
     mut st: ExecState,
 ) -> i64 {
-    st.curr = state
+    st.curr = state.clone()
     let n = prog.invariants.len()
     for i in 0..n {
         let eid = prog.invariants[i].expr

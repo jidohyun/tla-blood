@@ -1,21 +1,27 @@
 namespace tla_blood
 
-/// Maximum number of 64-bit words per packed state (64 bytes = 1 cache line).
-pub const MAX_PACKED_WORDS: u64 = 8
+/// Maximum number of 64-bit words per packed state (128 bytes = 2 cache lines).
+pub const MAX_PACKED_WORDS: u64 = 16
+
+/// Maximum number of 64-bit words per multi-word `BitSet` (256 bits).
+pub const MAX_BITSET_WORDS: u64 = 4
+
+/// Sentinel returned by partial record-field projection LUTs when a record lacks that field.
+pub const MISSING_FIELD_SENTINEL: i64 = -9223372036854775807
 
 priv const MAX_CONST_SET_SIZE: u64 = 1024
 priv const MAX_EVAL_DEPTH: u32 = 16
 
-/// Fixed-width, stack-allocated, cache-line-sized packed TLA+ state.
+/// Fixed-width, stack-allocated packed TLA+ state.
 /// Unused words (`stride..MAX_PACKED_WORDS`) and unused bits within words are always `0`.
-@derive(Copy, Eq)
+@derive(Eq)
 pub struct PackedState {
-    pub words: [u64; 8]
+    pub words: [u64; 16]
 }
 
 @inline
 pub fn PackedState.zero() -> PackedState {
-    PackedState { words: [0, 0, 0, 0, 0, 0, 0, 0] }
+    PackedState { words: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }
 }
 
 /// Scalar finite domain kind.
@@ -34,6 +40,15 @@ pub enum ScalarKind {
     BitSet(Vec<Val>)
 }
 
+/// Layout of a single scalar field within a packed record slot.
+pub struct RecordFieldLayout {
+    pub name: str
+    pub kind: ScalarKind
+    pub byte_offset: u64
+    pub bit_shift: u64
+    pub bit_mask: u64
+}
+
 /// Per-variable packed storage layout within `PackedState.words`.
 pub enum VarLayout {
     Scalar {
@@ -43,6 +58,7 @@ pub enum VarLayout {
     BitSet {
         universe: Vec<Val>
         word_idx: u64
+        num_words: u64
     }
     DenseFunc {
         domain: Vec<Val>
@@ -51,6 +67,43 @@ pub enum VarLayout {
         word_idx: u64
         num_words: u64
         len: u64
+    }
+    NestedFuncScalar {
+        dom1: Vec<Val>
+        dom1_kind: ScalarKind
+        dom2: Vec<Val>
+        dom2_kind: ScalarKind
+        range: ScalarKind
+        word_idx: u64
+        num_words: u64
+        len1: u64
+        len2: u64
+    }
+    NestedFuncRecord {
+        dom1: Vec<Val>
+        dom1_kind: ScalarKind
+        dom2: Vec<Val>
+        dom2_kind: ScalarKind
+        fields: Vec<RecordFieldLayout>
+        bytes_per_rec: u64
+        word_idx: u64
+        num_words: u64
+        len1: u64
+        len2: u64
+    }
+    NestedFuncSeq {
+        dom1: Vec<Val>
+        dom1_kind: ScalarKind
+        dom2: Vec<Val>
+        dom2_kind: ScalarKind
+        elem_universe: Vec<Val>
+        elem_kind: ScalarKind
+        max_len: u64
+        cap_len: u64
+        word_idx: u64
+        num_words: u64
+        len1: u64
+        len2: u64
     }
     BoundedSeq {
         elem_universe: Vec<Val>
@@ -96,19 +149,61 @@ pub fn packed_scalar_set(mut ps: PackedState, word_idx: u64, val: i64) {
     ps.words[word_idx] = val.to_u64()
 }
 
+@overflow(wrap)
 @inline
-priv fn packed_bitset_has(ps: PackedState, word_idx: u64, bit: u64) -> bool {
-    ((ps.words[word_idx] >> bit) & 1) != 0
+pub fn packed_bitset_has(ps: PackedState, word_idx: u64, bit: u64) -> bool {
+    ((ps.words[word_idx + (bit >> 6)] >> (bit & 63)) & 1) != 0
 }
 
+@overflow(wrap)
 @inline
 pub fn packed_bitset_insert(mut ps: PackedState, word_idx: u64, bit: u64) {
-    ps.words[word_idx] = ps.words[word_idx] | (1u64 << bit)
+    let wi = word_idx + (bit >> 6)
+    ps.words[wi] = ps.words[wi] | (1u64 << (bit & 63))
 }
 
+@overflow(wrap)
 @inline
 pub fn packed_bitset_remove(mut ps: PackedState, word_idx: u64, bit: u64) {
-    ps.words[word_idx] = ps.words[word_idx] & ((1u64 << bit) ^ 0xffffffffffffffff)
+    let wi = word_idx + (bit >> 6)
+    ps.words[wi] = ps.words[wi] & ((1u64 << (bit & 63)) ^ 0xffffffffffffffff)
+}
+
+/// Reads the raw encoded field bits from a `NestedFuncRecord` at flat slot `slot = k1 * len2 + k2`.
+@overflow(wrap)
+@inline
+pub fn packed_nested_rec_get_raw(
+    ps: PackedState,
+    word_idx: u64,
+    slot: u64,
+    bytes_per_rec: u64,
+    byte_offset: u64,
+    bit_shift: u64,
+    bit_mask: u64,
+) -> u64 {
+    let byte_pos = slot * bytes_per_rec + byte_offset
+    let w = ps.words[word_idx + (byte_pos >> 3)]
+    (w >> (((byte_pos & 7) << 3) + bit_shift)) & bit_mask
+}
+
+/// Writes raw encoded field bits into a `NestedFuncRecord` at flat slot `slot = k1 * len2 + k2`.
+@overflow(wrap)
+@inline
+pub fn packed_nested_rec_set_raw(
+    mut ps: PackedState,
+    word_idx: u64,
+    slot: u64,
+    bytes_per_rec: u64,
+    byte_offset: u64,
+    bit_shift: u64,
+    bit_mask: u64,
+    val_bits: u64,
+) {
+    let byte_pos = slot * bytes_per_rec + byte_offset
+    let wi = word_idx + (byte_pos >> 3)
+    let sh = ((byte_pos & 7) << 3) + bit_shift
+    let mask = (bit_mask << sh) ^ 0xffffffffffffffff
+    ps.words[wi] = (ps.words[wi] & mask) | ((val_bits & bit_mask) << sh)
 }
 
 @inline
@@ -503,6 +598,101 @@ priv fn tla_mod_const(a: i64, b: i64) -> Option<i64> {
     if r < 0 { .Some(r + b) } else { .Some(r) }
 }
 
+priv fn eval_const_val_sub(
+    cm: CompiledModule,
+    expr_id: u32,
+    has_sub: bool,
+    sub_slot: u32,
+    sub_val: Val,
+    depth: u32,
+) -> Option<Val> {
+    if depth > MAX_EVAL_DEPTH {
+        return .None
+    }
+    let idx = expr_id.to_u64()
+    if idx >= cm.exprs.len() {
+        return .None
+    }
+    match cm.exprs[idx] {
+        .Lit(v) => .Some(clone_val(v)),
+        .Local(s) => {
+            if has_sub && s == sub_slot {
+                .Some(clone_val(sub_val))
+            } else {
+                .None
+            }
+        },
+        .BuiltinSet(bs) => {
+            if bs == .Boolean {
+                .Some(Val.Set([Val.Bool(false), Val.Bool(true)]))
+            } else {
+                .None
+            }
+        },
+        .CallOp(op_id, args) => {
+            let oi = op_id.to_u64()
+            if oi >= cm.ops.len() || args.len() != cm.ops[oi].param_count.to_u64() {
+                return .None
+            }
+            if args.is_empty() {
+                return eval_const_val_sub(cm, cm.ops[oi].body, false, 0, Val.Bool(false), depth + 1)
+            }
+            if args.len() == 1 {
+                let .Some(av) = eval_const_val_sub(cm, args[0], has_sub, sub_slot, sub_val, depth + 1) else {
+                    return .None
+                }
+                return eval_const_val_sub(cm, cm.ops[oi].body, true, 0, av, depth + 1)
+            }
+            .None
+        },
+        .SetMap(body_id, bounds) => {
+            if bounds.len() != 1 || bounds[0].is_tuple || bounds[0].slots.len() != 1 {
+                return .None
+            }
+            let .Some(dom_v) = eval_const_val_sub(cm, bounds[0].domain, has_sub, sub_slot, sub_val, depth + 1) else {
+                return .None
+            }
+            let elems = match dom_v {
+                .Set(xs) => xs.clone(),
+                .Interval(lo, hi) => {
+                    if interval_len(lo, hi) > MAX_CONST_SET_SIZE {
+                        return .None
+                    }
+                    val_set_elems(Val.Interval(lo, hi))
+                },
+                _ => return .None,
+            }
+            let out: Vec<Val> = Vec.with_capacity(elems.len())
+            for e in elems {
+                let .Some(mv) = eval_const_val_sub(cm, body_id, true, bounds[0].slots[0], e, depth + 1) else {
+                    return .None
+                }
+                out.push(move mv)
+            }
+            .Some(val_set_from_vec(move out))
+        },
+        .Record(fields) => {
+            let keys: Vec<Val> = Vec.with_capacity(fields.len())
+            let vals: Vec<Val> = Vec.with_capacity(fields.len())
+            for f in fields {
+                let .Some(v) = eval_const_val_sub(cm, f.expr, has_sub, sub_slot, sub_val, depth + 1) else {
+                    return .None
+                }
+                keys.push(Val.Str(f.name.clone()))
+                vals.push(move v)
+            }
+            .Some(val_func_from_pairs(move keys, move vals))
+        },
+        _ => {
+            if !has_sub {
+                eval_const_val_rec(cm, expr_id, depth)
+            } else {
+                .None
+            }
+        },
+    }
+}
+
 priv fn eval_const_val_rec(cm: CompiledModule, expr_id: u32, depth: u32) -> Option<Val> {
     if depth > MAX_EVAL_DEPTH {
         return .None
@@ -659,6 +849,7 @@ priv fn eval_const_val_rec(cm: CompiledModule, expr_id: u32, depth: u32) -> Opti
             }
             .Some(Val.Set(move elems))
         },
+        .SetMap(_, _) => eval_const_val_sub(cm, expr_id, false, 0, Val.Bool(false), depth),
         .CallBuiltin(bop, args) => {
             if bop == .Cardinality && args.len() == 1 {
                 let .Some(v) = eval_const_val_rec(cm, args[0], depth + 1) else {
@@ -877,7 +1068,123 @@ priv enum VarHintKind {
     Scalar(ScalarKind)
     BitSet(Vec<Val>)
     DenseFunc(Vec<Val>, ScalarKind, ScalarKind)
+    NestedFuncScalar(Vec<Val>, ScalarKind, Vec<Val>, ScalarKind, ScalarKind)
+    NestedFuncRecord(Vec<Val>, ScalarKind, Vec<Val>, ScalarKind, Vec<RecordFieldLayout>, u64)
+    NestedFuncSeq(Vec<Val>, ScalarKind, Vec<Val>, ScalarKind, Vec<Val>, ScalarKind)
     Seq(Vec<Val>, ScalarKind)
+}
+
+priv fn bits_needed_for_card(card: u64) -> u64 {
+    if card <= 2 {
+        1
+    } else if card <= 4 {
+        2
+    } else if card <= 8 {
+        3
+    } else if card <= 16 {
+        4
+    } else if card <= 32 {
+        5
+    } else if card <= 64 {
+        6
+    } else if card <= 128 {
+        7
+    } else {
+        8
+    }
+}
+
+priv fn scalar_kind_card_u8(kind: ScalarKind) -> Option<u64> {
+    match kind {
+        .Bool => .Some(2),
+        .Enum(vals) => if !vals.is_empty() && vals.len() <= 255 { .Some(vals.len()) } else { .None },
+        .IntRange(lo, hi) => {
+            if lo <= hi {
+                let n = interval_len(lo, hi)
+                if n <= 255 { .Some(n) } else { .None }
+            } else {
+                .None
+            }
+        },
+        .BitSet(univ) => if univ.len() <= 8 { .Some(1u64 << univ.len()) } else { .None },
+    }
+}
+
+priv fn infer_record_field_layouts(
+    cm: CompiledModule,
+    rec_fields: [CRecField],
+) -> Option<(Vec<RecordFieldLayout>, u64)> {
+    if rec_fields.is_empty() || rec_fields.len() > 16 {
+        return .None
+    }
+    let raw_names: Vec<str> = Vec.with_capacity(rec_fields.len())
+    let raw_kinds: Vec<ScalarKind> = Vec.with_capacity(rec_fields.len())
+    let raw_cards: Vec<u64> = Vec.with_capacity(rec_fields.len())
+    for rf in rec_fields {
+        let .Some(fk) = infer_scalar_kind_expr(cm, rf.expr, 0) else {
+            return .None
+        }
+        let .Some(card) = scalar_kind_card_u8(fk) else {
+            return .None
+        }
+        raw_names.push(rf.name.clone())
+        raw_kinds.push(move fk)
+        raw_cards.push(card)
+    }
+    // Sort fields alphabetically by name to match canonical `Val.Func` record key order.
+    let order: Vec<u64> = Vec.with_capacity(raw_names.len())
+    for i in 0..raw_names.len() {
+        order.push(i)
+    }
+    for i in 1..order.len() {
+        let key_idx = order[i]
+        let j = i
+        while j > 0 && raw_names[order[j - 1]] > raw_names[key_idx] {
+            order[j] = order[j - 1]
+            j -= 1
+        }
+        order[j] = key_idx
+    }
+    // Reject duplicate field names.
+    for i in 1..order.len() {
+        if raw_names[order[i - 1]] == raw_names[order[i]] {
+            return .None
+        }
+    }
+    // Check if all fields bit-pack into a single byte (`sum(bit_widths) <= 8`).
+    let total_bits: u64 = 0
+    for idx in order {
+        total_bits += bits_needed_for_card(raw_cards[idx])
+    }
+    let layouts: Vec<RecordFieldLayout> = Vec.with_capacity(order.len())
+    if total_bits <= 8 {
+        let shift: u64 = 0
+        for idx in order {
+            let bw = bits_needed_for_card(raw_cards[idx])
+            let mask = (1u64 << bw) - 1
+            layouts.push(RecordFieldLayout {
+                name: raw_names[idx].clone(),
+                kind: raw_kinds[idx].clone(),
+                byte_offset: 0,
+                bit_shift: shift,
+                bit_mask: mask,
+            })
+            shift += bw
+        }
+        .Some((move layouts, 1))
+    } else {
+        for fi in 0..order.len() {
+            let idx = order[fi]
+            layouts.push(RecordFieldLayout {
+                name: raw_names[idx].clone(),
+                kind: raw_kinds[idx].clone(),
+                byte_offset: fi,
+                bit_shift: 0,
+                bit_mask: 0xff,
+            })
+        }
+        .Some((move layouts, order.len()))
+    }
 }
 
 priv struct VarHint {
@@ -995,6 +1302,13 @@ priv fn match_len_of_var(cm: CompiledModule, expr_id: u32) -> Option<u32> {
                 if cm.exprs[args[0].to_u64()] is .Var(v) {
                     return .Some(v)
                 }
+                if cm.exprs[args[0].to_u64()] is .FuncApply(outer, a2) && a2.len() == 1 {
+                    if cm.exprs[outer.to_u64()] is .FuncApply(inner, a1) && a1.len() == 1 {
+                        if cm.exprs[inner.to_u64()] is .Var(v) {
+                            return .Some(v)
+                        }
+                    }
+                }
             }
         }
     }
@@ -1031,6 +1345,60 @@ priv fn try_apply_membership_hint(
                         if infer_scalar_kind_expr(cm, rng_expr, 0) is .Some(rk) {
                             if scalar_kind_fits_u8(rk) {
                                 hints[var_idx].kind = .DenseFunc(move dom_vals, move dk, move rk)
+                                return
+                            }
+                        }
+                        let rng_res = unwrap_zero_arg_op(cm, rng_expr, 0)
+                        if cm.exprs[rng_res.to_u64()] is .FuncSet(dom2_expr, rng2_expr) {
+                            if eval_const_set(cm, dom2_expr) is .Some(dom2_vals) {
+                                if !dom2_vals.is_empty() && dom2_vals.len() <= 32 {
+                                    if scalar_kind_from_vals(dom2_vals.clone()) is .Some(dk2) {
+                                        let rng2_res = unwrap_zero_arg_op(cm, rng2_expr, 0)
+                                        if cm.exprs[rng2_res.to_u64()] is .RecordSet(rec_fields) {
+                                            if infer_record_field_layouts(cm, rec_fields) is .Some((flayouts, bpr)) {
+                                                hints[var_idx].kind = .NestedFuncRecord(
+                                                    move dom_vals,
+                                                    move dk,
+                                                    move dom2_vals,
+                                                    move dk2,
+                                                    move flayouts,
+                                                    bpr,
+                                                )
+                                                return
+                                            }
+                                        }
+                                        if cm.exprs[rng2_res.to_u64()] is .SeqSet(elem_expr) {
+                                            if dom_vals.len() * dom2_vals.len() <= 12 {
+                                                if eval_const_set(cm, elem_expr) is .Some(elems) {
+                                                    if !elems.is_empty() && elems.len() <= 255 {
+                                                        if scalar_kind_from_vals(elems.clone()) is .Some(ek) {
+                                                            hints[var_idx].kind = .NestedFuncSeq(
+                                                                move dom_vals,
+                                                                move dk,
+                                                                move dom2_vals,
+                                                                move dk2,
+                                                                move elems,
+                                                                move ek,
+                                                            )
+                                                            return
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if infer_scalar_kind_expr(cm, rng2_res, 0) is .Some(rk2) {
+                                            if scalar_kind_fits_u8(rk2) && dom_vals.len() * dom2_vals.len() <= 64 {
+                                                hints[var_idx].kind = .NestedFuncScalar(
+                                                    move dom_vals,
+                                                    move dk,
+                                                    move dom2_vals,
+                                                    move dk2,
+                                                    move rk2,
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -1040,7 +1408,7 @@ priv fn try_apply_membership_hint(
         .Unary(op, inner) => {
             if op == .Subset {
                 if eval_const_set(cm, inner) is .Some(univ) {
-                    if univ.len() <= 64 {
+                    if univ.len() <= MAX_BITSET_WORDS * 64 {
                         hints[var_idx].kind = .BitSet(move univ)
                     }
                 }
@@ -1073,6 +1441,9 @@ priv fn collect_domain_constraints(
                 collect_domain_constraints(cm, it, depth + 1, mut hints)
             }
         },
+        .Forall(_, body) => {
+            collect_domain_constraints(cm, body, depth + 1, mut hints)
+        },
         .CallOp(op_id, args) => {
             if args.is_empty() && op_id.to_u64() < cm.ops.len() && cm.ops[op_id.to_u64()].param_count == 0 {
                 collect_domain_constraints(cm, cm.ops[op_id.to_u64()].body, depth + 1, mut hints)
@@ -1095,7 +1466,7 @@ priv fn collect_domain_constraints(
                     let vi = v.to_u64()
                     if vi < hints.len() && hints[vi].kind is .None {
                         if eval_const_set(cm, rhs) is .Some(univ) {
-                            if univ.len() <= 64 {
+                            if univ.len() <= MAX_BITSET_WORDS * 64 {
                                 hints[vi].kind = .BitSet(move univ)
                             }
                         }
@@ -1419,7 +1790,9 @@ pub fn infer_packed_layout(cm: CompiledModule) -> Option<PackedLayout> {
     // TypeOK is defined in the module but not listed in INVARIANTS), consult a 0-arg TypeOK
     // operator as a non-overriding layout hint. Runtime write guards keep this 100% sound.
     let need_hint = for i in 0..n {
-        if hints[i].kind is .None || (hints[i].kind is .Seq(_, _) && hints[i].seq_max_len.is_none()) {
+        let missing_seq = (hints[i].kind is .Seq(_, _) || hints[i].kind is .NestedFuncSeq(_, _, _, _, _, _))
+            && hints[i].seq_max_len.is_none()
+        if hints[i].kind is .None || missing_seq {
             break true
         }
     } else {
@@ -1436,7 +1809,9 @@ pub fn infer_packed_layout(cm: CompiledModule) -> Option<PackedLayout> {
     // Pass 3: Bounded scalar fallback from Init + Next (e.g., Counter without TypeOK)
     // and missing Seq length guards from Next.
     let need_fallback = for i in 0..n {
-        if hints[i].kind is .None || (hints[i].kind is .Seq(_, _) && hints[i].seq_max_len.is_none()) {
+        let missing_seq = (hints[i].kind is .Seq(_, _) || hints[i].kind is .NestedFuncSeq(_, _, _, _, _, _))
+            && hints[i].seq_max_len.is_none()
+        if hints[i].kind is .None || missing_seq {
             break true
         }
     } else {
@@ -1472,11 +1847,13 @@ pub fn infer_packed_layout(cm: CompiledModule) -> Option<PackedLayout> {
                 cursor += 1
             },
             .BitSet(univ) => {
-                if cursor + 1 > MAX_PACKED_WORDS {
+                let ulen = univ.len()
+                let nw = if ulen == 0 { 1 } else { (ulen + 63) / 64 }
+                if nw > MAX_BITSET_WORDS || cursor + nw > MAX_PACKED_WORDS {
                     return .None
                 }
-                vars.push(.BitSet { universe: move univ, word_idx: cursor })
-                cursor += 1
+                vars.push(.BitSet { universe: move univ, word_idx: cursor, num_words: nw })
+                cursor += nw
             },
             .DenseFunc(dom, dk, rk) => {
                 let dlen = dom.len()
@@ -1491,6 +1868,78 @@ pub fn infer_packed_layout(cm: CompiledModule) -> Option<PackedLayout> {
                     word_idx: cursor,
                     num_words: nw,
                     len: dlen,
+                })
+                cursor += nw
+            },
+            .NestedFuncScalar(dom1, dk1, dom2, dk2, rk) => {
+                let l1 = dom1.len()
+                let l2 = dom2.len()
+                let total = l1 * l2
+                let nw = (total + 7) / 8
+                if nw == 0 || cursor + nw > MAX_PACKED_WORDS {
+                    return .None
+                }
+                vars.push(.NestedFuncScalar {
+                    dom1: move dom1,
+                    dom1_kind: move dk1,
+                    dom2: move dom2,
+                    dom2_kind: move dk2,
+                    range: move rk,
+                    word_idx: cursor,
+                    num_words: nw,
+                    len1: l1,
+                    len2: l2,
+                })
+                cursor += nw
+            },
+            .NestedFuncRecord(dom1, dk1, dom2, dk2, flayouts, bpr) => {
+                let l1 = dom1.len()
+                let l2 = dom2.len()
+                let total_bytes = l1 * l2 * bpr
+                let nw = (total_bytes + 7) / 8
+                if nw == 0 || cursor + nw > MAX_PACKED_WORDS {
+                    return .None
+                }
+                vars.push(.NestedFuncRecord {
+                    dom1: move dom1,
+                    dom1_kind: move dk1,
+                    dom2: move dom2,
+                    dom2_kind: move dk2,
+                    fields: move flayouts,
+                    bytes_per_rec: bpr,
+                    word_idx: cursor,
+                    num_words: nw,
+                    len1: l1,
+                    len2: l2,
+                })
+                cursor += nw
+            },
+            .NestedFuncSeq(dom1, dk1, dom2, dk2, elems, ek) => {
+                let .Some(ml) = seq_ml else {
+                    return .None
+                }
+                if ml > 6 {
+                    return .None
+                }
+                let l1 = dom1.len()
+                let l2 = dom2.len()
+                let nw = l1 * l2
+                if nw == 0 || cursor + nw > MAX_PACKED_WORDS {
+                    return .None
+                }
+                vars.push(.NestedFuncSeq {
+                    dom1: move dom1,
+                    dom1_kind: move dk1,
+                    dom2: move dom2,
+                    dom2_kind: move dk2,
+                    elem_universe: move elems,
+                    elem_kind: move ek,
+                    max_len: ml,
+                    cap_len: 7,
+                    word_idx: cursor,
+                    num_words: nw,
+                    len1: l1,
+                    len2: l2,
                 })
                 cursor += nw
             },
@@ -1537,6 +1986,7 @@ pub fn infer_packed_layout(cm: CompiledModule) -> Option<PackedLayout> {
 
 /// Packs a general `[Val]` state vector into a canonical `PackedState`.
 /// Returns `.None` if any value falls outside the inferred layout domain.
+@overflow(wrap)
 pub fn pack_state(layout: PackedLayout, state: [Val]) -> Option<PackedState> {
     if state.len() != layout.vars.len() {
         return .None
@@ -1550,7 +2000,7 @@ pub fn pack_state(layout: PackedLayout, state: [Val]) -> Option<PackedState> {
                 }
                 packed_scalar_set(mut ps, word_idx, v)
             },
-            .BitSet { universe, word_idx } => {
+            .BitSet { universe, word_idx, num_words: _ } => {
                 if !(state[i] is .Set(_) || state[i] is .Interval(_, _)) {
                     return .None
                 }
@@ -1581,6 +2031,129 @@ pub fn pack_state(layout: PackedLayout, state: [Val]) -> Option<PackedState> {
                     }
                 }
             },
+            .NestedFuncScalar { dom1, dom1_kind: _, dom2, dom2_kind: _, range, word_idx, num_words: _, len1, len2 } => {
+                let Val.Func(k1s, v1s) = state[i] else {
+                    return .None
+                }
+                if k1s.len() != len1 || v1s.len() != len1 {
+                    return .None
+                }
+                for k1 in 0..len1 {
+                    if !eq_val(k1s[k1], dom1[k1]) {
+                        return .None
+                    }
+                    let Val.Func(k2s, v2s) = v1s[k1] else {
+                        return .None
+                    }
+                    if k2s.len() != len2 || v2s.len() != len2 {
+                        return .None
+                    }
+                    for k2 in 0..len2 {
+                        if !eq_val(k2s[k2], dom2[k2]) {
+                            return .None
+                        }
+                        let .Some(encoded) = scalar_kind_encode(range, v2s[k2]) else {
+                            return .None
+                        }
+                        if !packed_func_set(mut ps, word_idx, k1 * len2 + k2, range, encoded) {
+                            return .None
+                        }
+                    }
+                }
+            },
+            .NestedFuncSeq { dom1, dom1_kind: _, dom2, dom2_kind: _, elem_universe, elem_kind: _, max_len: _, cap_len, word_idx, num_words: _, len1, len2 } => {
+                let Val.Func(k1s, v1s) = state[i] else {
+                    return .None
+                }
+                if k1s.len() != len1 || v1s.len() != len1 {
+                    return .None
+                }
+                for k1 in 0..len1 {
+                    if !eq_val(k1s[k1], dom1[k1]) {
+                        return .None
+                    }
+                    let Val.Func(k2s, v2s) = v1s[k1] else {
+                        return .None
+                    }
+                    if k2s.len() != len2 || v2s.len() != len2 {
+                        return .None
+                    }
+                    for k2 in 0..len2 {
+                        if !eq_val(k2s[k2], dom2[k2]) {
+                            return .None
+                        }
+                        let Val.Seq(elems) = v2s[k2] else {
+                            return .None
+                        }
+                        if elems.len() > cap_len {
+                            return .None
+                        }
+                        let slot_w = word_idx + k1 * len2 + k2
+                        for e in elems {
+                            let .Some(eidx) = lookup_val_index(elem_universe, e) else {
+                                return .None
+                            }
+                            if !packed_seq_append_raw(mut ps, slot_w, 1, cap_len, eidx) {
+                                return .None
+                            }
+                        }
+                    }
+                }
+            },
+            .NestedFuncRecord { dom1, dom1_kind: _, dom2, dom2_kind: _, fields, bytes_per_rec, word_idx, num_words: _, len1, len2 } => {
+                let Val.Func(k1s, v1s) = state[i] else {
+                    return .None
+                }
+                if k1s.len() != len1 || v1s.len() != len1 {
+                    return .None
+                }
+                for k1 in 0..len1 {
+                    if !eq_val(k1s[k1], dom1[k1]) {
+                        return .None
+                    }
+                    let Val.Func(k2s, v2s) = v1s[k1] else {
+                        return .None
+                    }
+                    if k2s.len() != len2 || v2s.len() != len2 {
+                        return .None
+                    }
+                    for k2 in 0..len2 {
+                        if !eq_val(k2s[k2], dom2[k2]) {
+                            return .None
+                        }
+                        let Val.Func(fks, fvs) = v2s[k2] else {
+                            return .None
+                        }
+                        if fks.len() != fields.len() || fvs.len() != fields.len() {
+                            return .None
+                        }
+                        let slot = k1 * len2 + k2
+                        for fi in 0..fields.len() {
+                            let fl = fields[fi]
+                            if !(fks[fi] is .Str(fn_s) && fn_s == fl.name) {
+                                return .None
+                            }
+                            let .Some(enc) = scalar_kind_encode(fl.kind, fvs[fi]) else {
+                                return .None
+                            }
+                            let raw_bits = match fl.kind {
+                                .IntRange(lo, _) => enc.to_u64() - lo.to_u64(),
+                                _ => enc.to_u64(),
+                            }
+                            packed_nested_rec_set_raw(
+                                mut ps,
+                                word_idx,
+                                slot,
+                                bytes_per_rec,
+                                fl.byte_offset,
+                                fl.bit_shift,
+                                fl.bit_mask,
+                                raw_bits,
+                            )
+                        }
+                    }
+                }
+            },
             .BoundedSeq { elem_universe, elem_kind: _, max_len: _, cap_len, word_idx, num_words } => {
                 let Val.Seq(elems) = state[i] else {
                     return .None
@@ -1603,6 +2176,7 @@ pub fn pack_state(layout: PackedLayout, state: [Val]) -> Option<PackedState> {
 }
 
 /// Unpacks a `PackedState` back into a canonical `Vec<Val>` state vector.
+@overflow(wrap)
 pub fn unpack_state(layout: PackedLayout, ps: PackedState) -> Vec<Val> {
     let out: Vec<Val> = Vec.with_capacity(layout.vars.len())
     for vl in layout.vars {
@@ -1610,11 +2184,10 @@ pub fn unpack_state(layout: PackedLayout, ps: PackedState) -> Vec<Val> {
             .Scalar { kind, word_idx } => {
                 out.push(scalar_kind_decode(kind, packed_scalar_get(ps, word_idx)))
             },
-            .BitSet { universe, word_idx } => {
-                let mask = ps.words[word_idx]
+            .BitSet { universe, word_idx, num_words: _ } => {
                 let elems: Vec<Val> = []
                 for b in 0..universe.len() {
-                    if ((mask >> b) & 1) != 0 {
+                    if packed_bitset_has(ps, word_idx, b) {
                         elems.push(clone_val(universe[b]))
                     }
                 }
@@ -1628,6 +2201,76 @@ pub fn unpack_state(layout: PackedLayout, ps: PackedState) -> Vec<Val> {
                     vals.push(scalar_kind_decode(range, raw))
                 }
                 out.push(Val.Func(move keys, move vals))
+            },
+            .NestedFuncScalar { dom1, dom1_kind: _, dom2, dom2_kind: _, range, word_idx, num_words: _, len1, len2 } => {
+                let outer_keys = dom1.clone()
+                let outer_vals: Vec<Val> = Vec.with_capacity(len1)
+                for k1 in 0..len1 {
+                    let inner_keys = dom2.clone()
+                    let inner_vals: Vec<Val> = Vec.with_capacity(len2)
+                    for k2 in 0..len2 {
+                        let raw = packed_func_get(ps, word_idx, k1 * len2 + k2, range)
+                        inner_vals.push(scalar_kind_decode(range, raw))
+                    }
+                    outer_vals.push(Val.Func(move inner_keys, move inner_vals))
+                }
+                out.push(Val.Func(move outer_keys, move outer_vals))
+            },
+            .NestedFuncSeq { dom1, dom1_kind: _, dom2, dom2_kind: _, elem_universe, elem_kind: _, max_len: _, cap_len: _, word_idx, num_words: _, len1, len2 } => {
+                let outer_keys = dom1.clone()
+                let outer_vals: Vec<Val> = Vec.with_capacity(len1)
+                for k1 in 0..len1 {
+                    let inner_keys = dom2.clone()
+                    let inner_vals: Vec<Val> = Vec.with_capacity(len2)
+                    for k2 in 0..len2 {
+                        let slot_w = word_idx + k1 * len2 + k2
+                        let n = packed_seq_len(ps, slot_w)
+                        let elems: Vec<Val> = Vec.with_capacity(n)
+                        for j in 0..n {
+                            let eidx = packed_seq_at_raw(ps, slot_w, j)
+                            if eidx < elem_universe.len() {
+                                elems.push(clone_val(elem_universe[eidx]))
+                            }
+                        }
+                        inner_vals.push(Val.Seq(move elems))
+                    }
+                    outer_vals.push(Val.Func(move inner_keys, move inner_vals))
+                }
+                out.push(Val.Func(move outer_keys, move outer_vals))
+            },
+            .NestedFuncRecord { dom1, dom1_kind: _, dom2, dom2_kind: _, fields, bytes_per_rec, word_idx, num_words: _, len1, len2 } => {
+                let outer_keys = dom1.clone()
+                let outer_vals: Vec<Val> = Vec.with_capacity(len1)
+                for k1 in 0..len1 {
+                    let inner_keys = dom2.clone()
+                    let inner_vals: Vec<Val> = Vec.with_capacity(len2)
+                    for k2 in 0..len2 {
+                        let slot = k1 * len2 + k2
+                        let rec_keys: Vec<Val> = Vec.with_capacity(fields.len())
+                        let rec_vals: Vec<Val> = Vec.with_capacity(fields.len())
+                        for fi in 0..fields.len() {
+                            let fl = fields[fi]
+                            rec_keys.push(Val.Str(fl.name.clone()))
+                            let raw_bits = packed_nested_rec_get_raw(
+                                ps,
+                                word_idx,
+                                slot,
+                                bytes_per_rec,
+                                fl.byte_offset,
+                                fl.bit_shift,
+                                fl.bit_mask,
+                            )
+                            let decoded_i64 = match fl.kind {
+                                .IntRange(lo, _) => (lo.to_u64() + raw_bits).to_i64(),
+                                _ => raw_bits.to_i64(),
+                            }
+                            rec_vals.push(scalar_kind_decode(fl.kind, decoded_i64))
+                        }
+                        inner_vals.push(Val.Func(move rec_keys, move rec_vals))
+                    }
+                    outer_vals.push(Val.Func(move inner_keys, move inner_vals))
+                }
+                out.push(Val.Func(move outer_keys, move outer_vals))
             },
             .BoundedSeq { elem_universe, elem_kind: _, max_len: _, cap_len: _, word_idx, num_words: _ } => {
                 let n = packed_seq_len(ps, word_idx)
