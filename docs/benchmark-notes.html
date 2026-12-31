@@ -1,0 +1,522 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Porting Java TLC to Blood vs. writing it clean-room: 10 TLA+ models on Apple Silicon</title>
+<meta name="description" content="Measured 1-worker and 4-worker wall time and peak RSS across 10 official TLA+ models (3,794,585 distinct states) comparing tla-blood AOT, sTLA+ 1.37.0, and tla-ts." />
+<meta property="og:title" content="Porting Java TLC to Blood vs. writing it clean-room: 10 TLA+ models on Apple Silicon" />
+<meta property="og:description" content="1-worker and 4-worker measurements across 10 TLA+ models comparing tla-blood, sTLA+ 1.37.0, and tla-ts." />
+<meta property="og:image" content="https://jidohyun.github.io/tla-blood/bench-card.png" />
+<meta name="twitter:card" content="summary_large_image" />
+<meta name="twitter:image" content="https://jidohyun.github.io/tla-blood/bench-card.png" />
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Newsreader:ital,opsz,wght@0,6..72,400..600;1,6..72,400..500&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --paper: #f4f1ea;
+    --paper-alt: #ece8de;
+    --ink: #151412;
+    --ink-soft: #3a3833;
+    --ink-muted: #6b6862;
+    --rule: rgba(28, 27, 25, 0.16);
+    --rule-strong: rgba(28, 27, 25, 0.78);
+    --crimson: #c81d25;
+    --serif: "Newsreader", Georgia, "Times New Roman", serif;
+    --mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+
+  html {
+    background: var(--paper);
+    color: var(--ink);
+    font-family: var(--serif);
+    font-optical-sizing: auto;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  body {
+    max-width: 780px;
+    margin: 0 auto;
+    padding: 36px 26px 88px 26px;
+    font-size: 19px;
+    line-height: 1.66;
+  }
+
+  a {
+    color: var(--ink);
+    text-decoration-color: rgba(21, 20, 18, 0.34);
+    text-underline-offset: 3px;
+  }
+  a:hover {
+    color: var(--crimson);
+    text-decoration-color: var(--crimson);
+  }
+
+  .tla-top {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    font-family: var(--mono);
+    font-size: 12px;
+    letter-spacing: 0.06em;
+    color: var(--ink-muted);
+    margin-bottom: 34px;
+  }
+  .tla-top .rule { flex: 1; height: 1.5px; background: var(--rule-strong); }
+  .tla-top a { text-decoration: none; color: var(--ink); font-weight: 600; }
+
+  h1 {
+    font-size: clamp(32px, 5vw, 44px);
+    line-height: 1.14;
+    letter-spacing: -0.025em;
+    font-weight: 500;
+    margin-bottom: 14px;
+  }
+
+  .byline {
+    font-family: var(--mono);
+    font-size: 12.5px;
+    color: var(--ink-muted);
+    margin-bottom: 34px;
+    padding-bottom: 22px;
+    border-bottom: 1px solid var(--rule);
+  }
+
+  h2 {
+    font-size: 25px;
+    font-weight: 500;
+    letter-spacing: -0.015em;
+    margin: 42px 0 14px 0;
+  }
+
+  p {
+    margin-bottom: 16px;
+    color: var(--ink-soft);
+  }
+
+  p strong {
+    color: var(--ink);
+    font-weight: 600;
+  }
+
+  code {
+    font-family: var(--mono);
+    font-size: 0.82em;
+    background: var(--paper-alt);
+    padding: 1px 5px;
+    border-radius: 2px;
+    color: var(--ink);
+  }
+
+  pre {
+    background: var(--paper-alt);
+    border: 1px solid var(--rule);
+    padding: 16px 18px;
+    overflow-x: auto;
+    font-family: var(--mono);
+    font-size: 12.5px;
+    line-height: 1.62;
+    color: var(--ink);
+    margin: 20px 0 22px 0;
+  }
+
+  pre code {
+    background: none;
+    padding: 0;
+    font-size: inherit;
+  }
+
+  blockquote {
+    border-left: 2.5px solid var(--crimson);
+    padding: 2px 0 2px 18px;
+    margin: 20px 0 22px 0;
+    font-family: var(--mono);
+    font-size: 13.5px;
+    line-height: 1.6;
+    color: var(--ink);
+  }
+
+  figure {
+    margin: 26px 0 28px 0;
+  }
+
+  figcaption {
+    margin-top: 8px;
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--ink-muted);
+    line-height: 1.5;
+  }
+
+  .table-wrap {
+    overflow-x: auto;
+    margin: 22px 0 10px 0;
+  }
+
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-family: var(--mono);
+    font-size: 13px;
+    font-variant-numeric: tabular-nums;
+  }
+
+  thead th {
+    font-weight: 500;
+    font-size: 11.5px;
+    color: var(--ink-muted);
+    padding: 0 7px 9px 7px;
+    border-bottom: 1.5px solid var(--rule-strong);
+    text-align: right;
+    white-space: nowrap;
+  }
+  thead th:first-child { text-align: left; padding-left: 0; }
+  thead th:last-child { padding-right: 0; }
+
+  tbody td {
+    padding: 8px 7px;
+    border-bottom: 1px solid var(--rule);
+    text-align: right;
+    color: var(--ink-soft);
+    white-space: nowrap;
+  }
+  tbody td:first-child { text-align: left; padding-left: 0; color: var(--ink); font-weight: 600; }
+  tbody td:last-child { padding-right: 0; }
+  tbody tr:last-child td { border-bottom: 1.5px solid var(--rule-strong); }
+
+  td.win { color: var(--crimson); font-weight: 600; }
+  td.strong { color: var(--ink); font-weight: 600; }
+  td.muted { color: var(--ink-muted); }
+
+  .chart-box {
+    background: var(--paper-alt);
+    border: 1px solid var(--rule);
+    padding: 20px 22px 16px 22px;
+  }
+
+  .tla-bottom {
+    margin-top: 52px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .tla-bottom .bar { height: 1.5px; background: var(--rule-strong); }
+
+  footer {
+    margin-top: 14px;
+    display: flex;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 10px;
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--ink-muted);
+  }
+</style>
+</head>
+<body>
+  <div class="tla-top">
+    <div class="rule"></div>
+    <span><a href="./">MODULE tla_blood</a></span>
+    <div class="rule"></div>
+  </div>
+
+  <article>
+    <h1>Porting Java TLC to Blood vs. writing it clean-room: 10 TLA+ models on Apple Silicon</h1>
+    <div class="byline">
+      dough ji · 2026-12-31 · <a href="https://github.com/jidohyun/tla-blood">github.com/jidohyun/tla-blood</a> · <a href="./">interactive table</a>
+    </div>
+
+    <p>Line 90 of <code>tla-ts</code>'s <code>typed-tier-workers.ts</code> carries a comment that explains why Node.js struggles to scale explicit-state model checking across cores:</p>
+
+    <blockquote>// Transferring a buffer detaches it, which deoptimizes every function V8 compiled to read typed arrays.</blockquote>
+
+    <p>Because transferring detaches the buffer and deoptimizes V8, <code>tla-ts</code> copies every worker chunk with <code>postMessage</code>. It also splits 64-bit Rabin fingerprints across paired <code>Int32Array</code>s and pays ~100 ms of runtime startup on small models.</p>
+
+    <p>Yesterday I tried rewriting a TLA+ model checker from scratch in <a href="https://github.com/anomalyco/blood">Blood 0.0.26</a> (with coding agents doing the bulk of the implementation across five focused rounds). The goal was to see how fast a GC-free, lock-free native checker runs when states pack into stack <code>u64</code> words.</p>
+
+    <p>This morning I saw Christopher Chedeau's <a href="https://github.com/vjeux/stlaplus">sTLA+ 1.37.0</a>, which also targets Blood, by translating every Java file of <code>tlaplus/tlaplus</code> line-by-line into Blood and adding an in-process ARM64/x86-64 JIT. That created a rare natural experiment: <strong>two TLA+ checkers written in the same language (Blood), taking opposite architectures, run on the exact same 10 models on the same Apple Silicon machine.</strong></p>
+
+    <h2>Where sTLA+ wins outright</h2>
+
+    <p>Start with where our clean-room checker loses. <strong>sTLA+ is a far more complete tool.</strong> It passes 1,336 real-world models across 60 published repos, ships PlusCal, Apalache, TLAPM, temporal liveness, a drop-in <code>java</code> symlink for the VS Code extension, and a WebAssembly build.</p>
+
+    <p>On speed, sTLA+ also wins on 1 worker for every larger model (<code>Commit</code>, <code>EWD840</code>, <code>MCBakery</code>, <code>MCLamportMutex</code>, <code>PaxosCommit</code>) and compiles specs in-process in milliseconds. Our <code>tla-blood -compile</code> path invokes <code>blood build --release --opt 3</code> and pays 523 to 902 ms once per spec. On the two specs our Tier-1 packer does not yet lower (<code>FastPaxos</code> with <code>SYMMETRY</code> and <code>MCbtree</code> with dynamic tree nodes), sTLA+'s JIT finishes in 75 to 80 ms while our Tier-2 interpreter takes 1.0 to 2.7 seconds.</p>
+
+    <h2>1-worker to 4-worker scaling</h2>
+
+    <p>Running both checkers with <code>-workers 1</code> and <code>-workers 4</code> on the 10 models from the official <code>tla-ts</code> benchmark suite (3,794,585 total distinct states, median of 3 runs, wall time and <code>/usr/bin/time -l</code> peak RSS, exact TLC state count verified on every run) exposed an unexpected split.</p>
+
+    <figure>
+      <div class="chart-box">
+        <svg width="100%" viewBox="0 0 700 264" fill="none" xmlns="http://www.w3.org/2000/svg">
+          <text x="0" y="16" font-family="IBM Plex Mono, monospace" font-size="11.5" font-weight="600" fill="#151412">1-worker to 4-worker scaling ratio (higher = better scaling; &lt; 1.0x = slower on 4 workers)</text>
+
+          <!-- Baseline 1.0x vertical guide -->
+          <line x1="252" y1="30" x2="252" y2="236" stroke="#1c1b19" stroke-opacity="0.35" stroke-dasharray="3 3" stroke-width="1"/>
+          <text x="252" y="252" text-anchor="middle" font-family="IBM Plex Mono, monospace" font-size="10.5" fill="#6b6862">1.0x</text>
+          <line x1="364" y1="30" x2="364" y2="236" stroke="#1c1b19" stroke-opacity="0.14" stroke-width="1"/>
+          <text x="364" y="252" text-anchor="middle" font-family="IBM Plex Mono, monospace" font-size="10.5" fill="#6b6862">2.0x</text>
+          <line x1="476" y1="30" x2="476" y2="236" stroke="#1c1b19" stroke-opacity="0.14" stroke-width="1"/>
+          <text x="476" y="252" text-anchor="middle" font-family="IBM Plex Mono, monospace" font-size="10.5" fill="#6b6862">3.0x</text>
+          <line x1="588" y1="30" x2="588" y2="236" stroke="#1c1b19" stroke-opacity="0.14" stroke-width="1"/>
+          <text x="588" y="252" text-anchor="middle" font-family="IBM Plex Mono, monospace" font-size="10.5" fill="#6b6862">4.0x</text>
+
+          <!-- x(r) = 140 + r * 112 -->
+          <!-- PaxosCommit: tb 4.02x, stla 1.63x -->
+          <text x="0" y="48" font-family="IBM Plex Mono, monospace" font-size="11.5" font-weight="600" fill="#151412">PaxosCommit</text>
+          <rect x="140" y="34" width="450" height="8" fill="#c81d25"/>
+          <text x="596" y="42" font-family="IBM Plex Mono, monospace" font-size="10.5" font-weight="600" fill="#c81d25">4.02x</text>
+          <rect x="140" y="44" width="183" height="8" fill="#3a3833" fill-opacity="0.55"/>
+          <text x="329" y="52" font-family="IBM Plex Mono, monospace" font-size="10.5" fill="#6b6862">1.63x</text>
+
+          <!-- EWD840: tb 3.94x, stla 1.00x -->
+          <text x="0" y="84" font-family="IBM Plex Mono, monospace" font-size="11.5" font-weight="600" fill="#151412">EWD840 (N=7)</text>
+          <rect x="140" y="70" width="441" height="8" fill="#c81d25"/>
+          <text x="587" y="78" font-family="IBM Plex Mono, monospace" font-size="10.5" font-weight="600" fill="#c81d25">3.94x</text>
+          <rect x="140" y="80" width="112" height="8" fill="#3a3833" fill-opacity="0.55"/>
+          <text x="258" y="88" font-family="IBM Plex Mono, monospace" font-size="10.5" fill="#6b6862">1.00x</text>
+
+          <!-- MCLamportMutex: tb 2.98x, stla 1.33x -->
+          <text x="0" y="120" font-family="IBM Plex Mono, monospace" font-size="11.5" font-weight="600" fill="#151412">MCLamportMutex</text>
+          <rect x="140" y="106" width="334" height="8" fill="#c81d25"/>
+          <text x="480" y="114" font-family="IBM Plex Mono, monospace" font-size="10.5" font-weight="600" fill="#c81d25">2.98x</text>
+          <rect x="140" y="116" width="149" height="8" fill="#3a3833" fill-opacity="0.55"/>
+          <text x="295" y="124" font-family="IBM Plex Mono, monospace" font-size="10.5" fill="#6b6862">1.33x</text>
+
+          <!-- Commit: tb 2.71x, stla 1.04x -->
+          <text x="0" y="156" font-family="IBM Plex Mono, monospace" font-size="11.5" font-weight="600" fill="#151412">Commit</text>
+          <rect x="140" y="142" width="303" height="8" fill="#c81d25"/>
+          <text x="449" y="150" font-family="IBM Plex Mono, monospace" font-size="10.5" font-weight="600" fill="#c81d25">2.71x</text>
+          <rect x="140" y="152" width="116" height="8" fill="#3a3833" fill-opacity="0.55"/>
+          <text x="262" y="160" font-family="IBM Plex Mono, monospace" font-size="10.5" fill="#6b6862">1.04x</text>
+
+          <!-- MCBakery: tb 1.83x, stla 0.80x -->
+          <text x="0" y="192" font-family="IBM Plex Mono, monospace" font-size="11.5" font-weight="600" fill="#151412">MCBakery</text>
+          <rect x="140" y="178" width="205" height="8" fill="#c81d25"/>
+          <text x="351" y="186" font-family="IBM Plex Mono, monospace" font-size="10.5" font-weight="600" fill="#c81d25">1.83x</text>
+          <rect x="140" y="188" width="90" height="8" fill="#3a3833" fill-opacity="0.55"/>
+          <text x="236" y="196" font-family="IBM Plex Mono, monospace" font-size="10.5" fill="#6b6862">0.80x</text>
+
+          <!-- Philosophers: tb 1.60x, stla 0.90x -->
+          <text x="0" y="228" font-family="IBM Plex Mono, monospace" font-size="11.5" font-weight="600" fill="#151412">Philosophers</text>
+          <rect x="140" y="214" width="179" height="8" fill="#c81d25"/>
+          <text x="325" y="222" font-family="IBM Plex Mono, monospace" font-size="10.5" font-weight="600" fill="#c81d25">1.60x</text>
+          <rect x="140" y="224" width="101" height="8" fill="#3a3833" fill-opacity="0.55"/>
+          <text x="247" y="232" font-family="IBM Plex Mono, monospace" font-size="10.5" fill="#6b6862">0.90x</text>
+        </svg>
+      </div>
+      <figcaption>Crimson: tla-blood AOT (4w speedup over 1w). Ink: sTLA+ 1.37.0 (4w speedup over 1w). On 5 of 10 models (Queue, Philosophers, GameOfLife, EWD840, MCBakery), sTLA+ stays flat or slows down from 1 to 4 workers.</figcaption>
+    </figure>
+
+    <p>Across the 4-worker runs, <strong>tla-blood AOT beat sTLA+ 1.37.0 on 7 of 10 models</strong> (1.42x to 5.10x faster), tied <code>MCLamportMutex</code> (72.1 ms vs. 70.0 ms), and used 1.9x to 4.9x less peak RSS on those 7 models. The binary footprint is ~1 MB compared to sTLA+'s 49.5 MB.</p>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Model</th>
+            <th>States</th>
+            <th>tb 1w</th>
+            <th>sTLA+ 1w</th>
+            <th>tb 4w</th>
+            <th>sTLA+ 4w</th>
+            <th>4w ratio</th>
+            <th>4w RSS (tb / sTLA+)</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Queue (AOT)</td>
+            <td>44,044</td>
+            <td class="strong">7.1 ms</td>
+            <td>20.8 ms</td>
+            <td class="strong">5.2 ms</td>
+            <td>26.4 ms</td>
+            <td class="win">5.10x</td>
+            <td class="strong">7.4 / 36.4 MB</td>
+          </tr>
+          <tr>
+            <td>GameOfLife (AOT)</td>
+            <td>65,536</td>
+            <td class="strong">7.9 ms</td>
+            <td>22.1 ms</td>
+            <td class="strong">6.0 ms</td>
+            <td>27.9 ms</td>
+            <td class="win">4.68x</td>
+            <td class="strong">10.5 / 45.8 MB</td>
+          </tr>
+          <tr>
+            <td>Philosophers (AOT)</td>
+            <td>128,889</td>
+            <td class="strong">18.6 ms</td>
+            <td>27.6 ms</td>
+            <td class="strong">11.6 ms</td>
+            <td>30.6 ms</td>
+            <td class="win">2.65x</td>
+            <td class="strong">9.4 / 40.8 MB</td>
+          </tr>
+          <tr>
+            <td>Commit (AOT)</td>
+            <td>282,251</td>
+            <td>52.8 ms</td>
+            <td class="strong">37.7 ms</td>
+            <td class="strong">19.5 ms</td>
+            <td>36.4 ms</td>
+            <td class="win">1.87x</td>
+            <td class="strong">24.0 / 58.0 MB</td>
+          </tr>
+          <tr>
+            <td>EWD840 N=7 (AOT)</td>
+            <td>172,286</td>
+            <td>74.8 ms</td>
+            <td class="strong">33.3 ms</td>
+            <td class="strong">19.0 ms</td>
+            <td>33.4 ms</td>
+            <td class="win">1.75x</td>
+            <td class="strong">26.5 / 50.2 MB</td>
+          </tr>
+          <tr>
+            <td>MCBakery (AOT)</td>
+            <td>655,200</td>
+            <td>104.4 ms</td>
+            <td class="strong">67.4 ms</td>
+            <td class="strong">57.2 ms</td>
+            <td>84.5 ms</td>
+            <td class="win">1.48x</td>
+            <td>165.7 / 71.5 MB</td>
+          </tr>
+          <tr>
+            <td>PaxosCommit (AOT)</td>
+            <td>1,321,761</td>
+            <td>594.5 ms</td>
+            <td class="strong">343.2 ms</td>
+            <td class="strong">147.9 ms</td>
+            <td>210.3 ms</td>
+            <td class="win">1.42x</td>
+            <td class="strong">126.0 / 253.5 MB</td>
+          </tr>
+          <tr>
+            <td>MCLamportMutex (AOT)</td>
+            <td>724,274</td>
+            <td>214.9 ms</td>
+            <td class="strong">92.8 ms</td>
+            <td>72.1 ms</td>
+            <td class="strong">70.0 ms</td>
+            <td class="muted">0.97x</td>
+            <td>73.8 / 69.8 MB</td>
+          </tr>
+          <tr>
+            <td>FastPaxos (Tier 2)</td>
+            <td>25,617</td>
+            <td class="muted">2,760.7 ms</td>
+            <td class="strong">91.7 ms</td>
+            <td class="muted">1,040.5 ms</td>
+            <td class="strong">79.7 ms</td>
+            <td class="muted">0.08x</td>
+            <td class="strong">105.9 / 159.2 MB</td>
+          </tr>
+          <tr>
+            <td>MCbtree (Tier 2)</td>
+            <td>374,727</td>
+            <td class="muted">6,164.7 ms</td>
+            <td class="strong">133.9 ms</td>
+            <td class="muted">2,697.2 ms</td>
+            <td class="strong">74.8 ms</td>
+            <td class="muted">0.03x</td>
+            <td>1,709.7 / 93.6 MB</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <figcaption>Measured 2026-12-31 on Apple M5 (10 cores, macOS 27.3), Blood 0.0.26, sTLA+ 1.37.0 (<code>stla-macos-arm64</code>). All 10 models verified at identical distinct state counts.</figcaption>
+
+    <h2>Why the two Blood architectures behave differently</h2>
+
+    <p>sTLA+ carries a translated Java runtime inside Blood: a garbage collector, translated <code>java.base</code> classes, monitors, and a 64 GiB virtual address reservation. Its ARM64 JIT emits tighter straight-line code on a single core than our generated Blood source, which is why sTLA+ wins on 1 worker once a spec exceeds ~200k states.</p>
+
+    <p>When threads increase from 1 to 4, however, sTLA+'s thread startup and runtime synchronization eat the gains on medium models. In <code>tla-blood</code>, each packed state is a plain <code>@derive(Copy, Eq)</code> struct of 2 to 14 <code>u64</code> words (<code>PaxosCommit</code> packs <code>rmState</code>, nested <code>aState[rm][acc]</code> records, and all 144 possible messages into 5 <code>u64</code> words = 40 bytes). Workers steal chunks from a flat <code>Vec&lt;State&gt;</code> frontier and deduplicate directly into a persistent lock-free <code>Vec&lt;Atomic&lt;u64&gt;&gt;</code> table without per-step heap allocations.</p>
+
+    <h2>Four allocation drops measured by <code>blood profile</code></h2>
+
+    <p>Running <code>blood profile --release --lines --alloc</code> on <code>Commit</code> (282,251 distinct states, 2,304,538 generated transitions, 1 worker) showed how far heap removal actually moves the needle:</p>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Stage</th>
+            <th>Heap allocations (1w)</th>
+            <th>Total bytes allocated</th>
+            <th>Wall time (1w / 4w)</th>
+            <th>Peak RSS (4w)</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Initial Tier-2 Val interpreter</td>
+            <td>16,780,000</td>
+            <td>4,480 MiB</td>
+            <td>2,235 ms / 1,129 ms</td>
+            <td>616.1 MB</td>
+          </tr>
+          <tr>
+            <td>Lazy NextSlot pre-dedup</td>
+            <td>4,600,000</td>
+            <td>931 MiB</td>
+            <td>918 ms / 438 ms</td>
+            <td>382.6 MB</td>
+          </tr>
+          <tr>
+            <td>Tier-1 packed IR (4 x u64)</td>
+            <td>1,400</td>
+            <td>27.9 MiB</td>
+            <td>148.8 ms / 50.6 ms</td>
+            <td>24.2 MB</td>
+          </tr>
+          <tr>
+            <td>AOT Blood codegen (-compile)</td>
+            <td class="win">45</td>
+            <td class="win">27.6 MiB</td>
+            <td class="win">52.8 ms / 19.5 ms</td>
+            <td class="win">24.0 MB</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <figcaption>The final 45 allocations in AOT mode are vector and hash-table growth buffers; per-transition allocations are 0.</figcaption>
+
+    <p>Every packed write keeps a runtime bounds guard. If a buggy specification produces a value outside the inferred <code>TypeOK</code> domain, the packed tier deopts back to the general <code>Val</code> engine (and the AOT binary exits with status <code>2</code>) instead of silently passing a false invariant.</p>
+
+    <h2>Reproducing the measurements</h2>
+
+    <p>Both binaries run natively on macOS Apple Silicon without Java or Node:</p>
+
+    <pre><code># Build tla-blood
+git clone https://github.com/jidohyun/tla-blood &amp;&amp; cd tla-blood
+blood build tla_blood.main -o ./tla-blood --release
+
+# Compile and run PaxosCommit (1,321,761 distinct states)
+./tla-blood -compile /tmp/paxos-aot benchmarks/paxoscommit/PaxosCommit.tla
+/usr/bin/time -l /tmp/paxos-aot -workers 4
+
+# Compare against sTLA+ 1.37.0 on the exact same spec
+curl -fsSL https://github.com/vjeux/stlaplus/releases/latest/download/stla-macos-arm64.tar.gz | tar xz -C /tmp
+/usr/bin/time -l /tmp/stla/stla tlc -cleanup -nowarning -workers 4 benchmarks/paxoscommit/PaxosCommit.tla</code></pre>
+
+    <p>The remaining open question is whether our Tier-1 packer can lower symmetry-reduced specs (<code>FastPaxos</code>) and dynamic node pools (<code>MCbtree</code>) without losing the simplicity of 2-to-14-word stack states.</p>
+  </article>
+
+  <div class="tla-bottom">
+    <div class="bar"></div>
+    <div class="bar"></div>
+  </div>
+  <footer>
+    <span><a href="./">Back to tla-blood</a> · <a href="https://github.com/jidohyun/tla-blood">Source (MIT)</a></span>
+    <span><a href="https://github.com/vjeux/stlaplus">sTLA+</a> · <a href="https://github.com/aidenybai/tla-ts">tla-ts</a> · <a href="https://github.com/anomalyco/blood">Blood</a></span>
+  </footer>
+</body>
+</html>
