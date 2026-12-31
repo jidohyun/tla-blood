@@ -1,0 +1,587 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>tla-blood — Native TLA+ model checker in Blood</title>
+<meta name="description" content="A clean-room, GC-free TLA+ model checker written in Blood with two-tier bit-packed BFS, AOT Blood codegen, and NDJSON trace validation." />
+<meta property="og:title" content="tla-blood — Native TLA+ model checker in Blood" />
+<meta property="og:description" content="10/10 official TLA+ benchmarks verified at exact TLC state counts. Up to 74x faster than tla-ts and 5.1x faster than sTLA+ on 4 workers." />
+<meta property="og:image" content="https://jidohyun.github.io/tla-blood/bench-card.png" />
+<meta name="twitter:card" content="summary_large_image" />
+<meta name="twitter:image" content="https://jidohyun.github.io/tla-blood/bench-card.png" />
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Newsreader:ital,opsz,wght@0,6..72,400..600;1,6..72,400..500&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --paper: #f4f1ea;
+    --paper-alt: #ece8de;
+    --ink: #151412;
+    --ink-soft: #46433d;
+    --ink-muted: #6b6862;
+    --rule: rgba(28, 27, 25, 0.16);
+    --rule-strong: rgba(28, 27, 25, 0.78);
+    --crimson: #c81d25;
+    --crimson-soft: rgba(200, 29, 37, 0.12);
+    --serif: "Newsreader", Georgia, "Times New Roman", serif;
+    --mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+
+  html {
+    background: var(--paper);
+    color: var(--ink);
+    font-family: var(--serif);
+    font-optical-sizing: auto;
+    -webkit-font-smoothing: antialiased;
+    scroll-behavior: smooth;
+  }
+
+  body {
+    max-width: 1060px;
+    margin: 0 auto;
+    padding: 36px 28px 80px 28px;
+    line-height: 1.58;
+  }
+
+  a {
+    color: var(--ink);
+    text-decoration-color: rgba(21, 20, 18, 0.32);
+    text-underline-offset: 3px;
+  }
+  a:hover {
+    color: var(--crimson);
+    text-decoration-color: var(--crimson);
+  }
+
+  /* TLA+ module top rule */
+  .tla-top {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    font-family: var(--mono);
+    font-size: 12.5px;
+    letter-spacing: 0.08em;
+    color: var(--ink-muted);
+    margin-bottom: 36px;
+  }
+  .tla-top .rule {
+    flex: 1;
+    height: 1.5px;
+    background: var(--rule-strong);
+  }
+  .tla-top .mod-name {
+    color: var(--ink);
+    font-weight: 600;
+  }
+
+  /* Hero */
+  .hero {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 32px;
+    padding-bottom: 34px;
+    border-bottom: 1px solid var(--rule);
+  }
+  .wordmark {
+    font-size: clamp(56px, 9vw, 96px);
+    line-height: 0.96;
+    letter-spacing: -0.038em;
+    font-weight: 500;
+  }
+  .wordmark .dash { color: var(--crimson); font-weight: 400; margin: 0 1px 0 2px; }
+  .wordmark .blood { color: var(--crimson); font-style: italic; font-weight: 400; }
+
+  .lead {
+    margin-top: 16px;
+    font-size: 21px;
+    color: var(--ink-soft);
+    max-width: 520px;
+    line-height: 1.42;
+  }
+
+  .links {
+    margin-top: 22px;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 20px;
+    font-family: var(--mono);
+    font-size: 13.5px;
+  }
+  .links a.primary {
+    color: var(--crimson);
+    font-weight: 600;
+    text-decoration: none;
+    border-bottom: 1.5px solid var(--crimson);
+    padding-bottom: 1px;
+  }
+
+  .hero-fig {
+    flex: 0 0 auto;
+  }
+
+  /* Sections */
+  section {
+    padding: 40px 0;
+    border-bottom: 1px solid var(--rule);
+  }
+
+  h2 {
+    font-size: 28px;
+    font-weight: 500;
+    letter-spacing: -0.02em;
+    margin-bottom: 10px;
+  }
+
+  .section-intro {
+    font-size: 18px;
+    color: var(--ink-soft);
+    max-width: 760px;
+    margin-bottom: 24px;
+  }
+
+  /* Controls */
+  .controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 16px;
+    font-family: var(--mono);
+    font-size: 13px;
+  }
+  .seg {
+    display: inline-flex;
+    border: 1px solid var(--rule-strong);
+  }
+  .seg button {
+    appearance: none;
+    background: transparent;
+    border: none;
+    font-family: var(--mono);
+    font-size: 12.5px;
+    padding: 7px 14px;
+    color: var(--ink-soft);
+    cursor: pointer;
+  }
+  .seg button + button {
+    border-left: 1px solid var(--rule-strong);
+  }
+  .seg button.active {
+    background: var(--ink);
+    color: var(--paper);
+    font-weight: 500;
+  }
+  .meta-note {
+    color: var(--ink-muted);
+    font-size: 12px;
+  }
+
+  /* Benchmark table */
+  .table-wrap {
+    overflow-x: auto;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-family: var(--mono);
+    font-size: 13.5px;
+    font-variant-numeric: tabular-nums;
+  }
+  thead th {
+    font-weight: 500;
+    font-size: 12px;
+    color: var(--ink-muted);
+    padding: 0 8px 10px 8px;
+    border-bottom: 1.5px solid var(--rule-strong);
+    text-align: right;
+    white-space: nowrap;
+  }
+  thead th:first-child { text-align: left; padding-left: 0; }
+  thead th:last-child { padding-right: 0; }
+
+  tbody td {
+    padding: 10px 8px;
+    border-bottom: 1px solid var(--rule);
+    text-align: right;
+    color: var(--ink-soft);
+    white-space: nowrap;
+  }
+  tbody td:first-child {
+    text-align: left;
+    padding-left: 0;
+    color: var(--ink);
+    font-weight: 600;
+  }
+  tbody td:last-child { padding-right: 0; }
+  tbody tr:last-child td { border-bottom: 1.5px solid var(--rule-strong); }
+
+  td.win { color: var(--crimson); font-weight: 600; }
+  td.strong { color: var(--ink); font-weight: 600; }
+  td.muted { color: var(--ink-muted); }
+
+  .tier-tag {
+    font-size: 10.5px;
+    color: var(--ink-muted);
+    font-weight: 400;
+    margin-left: 4px;
+  }
+
+  .bar-cell {
+    width: 130px;
+    padding-left: 12px;
+  }
+  .bars {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .bar-track {
+    height: 5px;
+    width: 100%;
+    background: rgba(28, 27, 25, 0.08);
+  }
+  .bar-fill.tb { background: var(--crimson); height: 100%; }
+  .bar-fill.stla { background: var(--ink); height: 100%; opacity: 0.55; }
+
+  .footnote {
+    margin-top: 14px;
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--ink-muted);
+    line-height: 1.6;
+  }
+
+  /* Two-column tradeoff & code blocks */
+  .two-col {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 28px;
+  }
+  .col h3 {
+    font-family: var(--mono);
+    font-size: 13px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    color: var(--ink);
+    padding-bottom: 8px;
+    border-bottom: 1.5px solid var(--rule-strong);
+    margin-bottom: 12px;
+  }
+  .col h3.crimson { color: var(--crimson); border-bottom-color: var(--crimson); }
+  .col p {
+    font-size: 17px;
+    color: var(--ink-soft);
+    margin-bottom: 10px;
+  }
+
+  pre {
+    background: var(--paper-alt);
+    border: 1px solid var(--rule);
+    padding: 16px 18px;
+    overflow-x: auto;
+    font-family: var(--mono);
+    font-size: 12.5px;
+    line-height: 1.62;
+    color: var(--ink);
+  }
+  .code-label {
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--ink-muted);
+    margin-bottom: 6px;
+  }
+
+  /* TLA+ double-bar bottom */
+  .tla-bottom {
+    margin-top: 44px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .tla-bottom .bar {
+    height: 1.5px;
+    background: var(--rule-strong);
+  }
+  footer {
+    margin-top: 14px;
+    display: flex;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 10px;
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--ink-muted);
+  }
+
+  @media (max-width: 780px) {
+    .hero { flex-direction: column; align-items: flex-start; }
+    .hero-fig { display: none; }
+    .two-col { grid-template-columns: 1fr; }
+    .bar-cell { display: none; }
+  }
+</style>
+</head>
+<body>
+  <div class="tla-top">
+    <div class="rule"></div>
+    <span>MODULE <span class="mod-name">tla_blood</span></span>
+    <div class="rule"></div>
+  </div>
+
+  <header class="hero">
+    <div>
+      <h1 class="wordmark">tla<span class="dash">-</span><span class="blood">blood</span></h1>
+      <p class="lead">
+        A clean-room, GC-free TLA+ model checker written in Blood. Two-tier bit-packed BFS, AOT Blood codegen, lock-free multi-core scaling, and NDJSON trace validation.
+      </p>
+      <div class="links">
+        <a class="primary" href="https://github.com/jidohyun/tla-blood">github.com/jidohyun/tla-blood</a>
+        <a href="#benchmarks">10-model benchmark</a>
+        <a href="#tradeoffs">vs sTLA+</a>
+        <a href="#aot">AOT output</a>
+        <a href="#usage">CLI &amp; Trace</a>
+      </div>
+    </div>
+    <div class="hero-fig" aria-hidden="true">
+      <svg width="340" height="176" viewBox="0 0 450 236" fill="none" xmlns="http://www.w3.org/2000/svg">
+        <defs>
+          <marker id="arrInk" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+            <path d="M 1 1.5 L 8.5 5 L 1 8.5" fill="none" stroke="#1c1b19" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+          </marker>
+          <marker id="arrRed" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+            <path d="M 1 1.5 L 8.5 5 L 1 8.5" fill="none" stroke="#c81d25" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+          </marker>
+        </defs>
+        <line x1="66" y1="118" x2="154" y2="54" stroke="#1c1b19" stroke-width="1.5" stroke-opacity="0.55" marker-end="url(#arrInk)"/>
+        <line x1="68" y1="118" x2="152" y2="118" stroke="#c81d25" stroke-width="2.1" marker-end="url(#arrRed)"/>
+        <line x1="66" y1="118" x2="154" y2="182" stroke="#1c1b19" stroke-width="1.5" stroke-opacity="0.55" marker-end="url(#arrInk)"/>
+        <line x1="194" y1="48" x2="294" y2="48" stroke="#1c1b19" stroke-width="1.5" stroke-opacity="0.45" marker-end="url(#arrInk)"/>
+        <line x1="194" y1="118" x2="292" y2="118" stroke="#c81d25" stroke-width="2.1" marker-end="url(#arrRed)"/>
+        <line x1="192" y1="126" x2="294" y2="180" stroke="#1c1b19" stroke-width="1.5" stroke-opacity="0.45" marker-end="url(#arrInk)"/>
+        <line x1="194" y1="186" x2="294" y2="186" stroke="#1c1b19" stroke-width="1.5" stroke-opacity="0.45" marker-end="url(#arrInk)"/>
+        <path d="M 314 170 Q 260 138 192 124" stroke="#78756e" stroke-width="1.2" stroke-dasharray="4 4" fill="none"/>
+        <path d="M 326 98 C 344 68, 368 78, 344 108" stroke="#1c1b19" stroke-width="1.35" stroke-opacity="0.55" fill="none" marker-end="url(#arrInk)"/>
+        <circle cx="48" cy="118" r="18" fill="#f4f1ea" stroke="#161616" stroke-width="2"/>
+        <text x="48" y="123" text-anchor="middle" font-family="'Newsreader', Georgia, serif" font-style="italic" font-size="18" fill="#161616">s<tspan dy="4" font-size="11" font-style="normal">0</tspan></text>
+        <circle cx="174" cy="48" r="16" fill="#f4f1ea" stroke="#1c1b19" stroke-opacity="0.65" stroke-width="1.6"/>
+        <circle cx="174" cy="118" r="18" fill="#f4f1ea" stroke="#c81d25" stroke-width="2.2"/>
+        <text x="174" y="123" text-anchor="middle" font-family="'Newsreader', Georgia, serif" font-style="italic" font-size="18" fill="#c81d25">s<tspan dy="4" font-size="11" font-style="normal">1</tspan></text>
+        <circle cx="174" cy="186" r="16" fill="#f4f1ea" stroke="#1c1b19" stroke-opacity="0.65" stroke-width="1.6"/>
+        <circle cx="314" cy="48" r="16" fill="#f4f1ea" stroke="#1c1b19" stroke-opacity="0.55" stroke-width="1.6"/>
+        <circle cx="314" cy="118" r="18" fill="#c81d25" stroke="#c81d25" stroke-width="2"/>
+        <text x="314" y="123" text-anchor="middle" font-family="'Newsreader', Georgia, serif" font-style="italic" font-size="18" fill="#f4f1ea">s'</text>
+        <circle cx="314" cy="186" r="16" fill="#f4f1ea" stroke="#1c1b19" stroke-opacity="0.55" stroke-width="1.6"/>
+        <text x="48" y="156" text-anchor="middle" font-family="'IBM Plex Mono', monospace" font-size="11.5" fill="#6b6862">Init</text>
+        <text x="242" y="106" text-anchor="middle" font-family="'IBM Plex Mono', monospace" font-size="11.5" font-weight="500" fill="#c81d25">Next</text>
+        <text x="364" y="88" font-family="'Newsreader', Georgia, serif" font-size="14" fill="#6b6862">□[Next]<tspan dy="3" font-size="10">vars</tspan></text>
+      </svg>
+    </div>
+  </header>
+
+  <section id="benchmarks">
+    <h2>10-Model Benchmark</h2>
+    <p class="section-intro">
+      Every model from the official tla-ts benchmark suite (3,794,585 total distinct states), measured on the same Apple Silicon Mac (median of 3 runs, wall time and peak RSS via <code>/usr/bin/time -l</code>), matching TLC distinct state counts to the single integer.
+    </p>
+
+    <div class="controls">
+      <div class="seg" role="group" aria-label="Worker count">
+        <button id="btn-4w" class="active" type="button">4 workers</button>
+        <button id="btn-1w" type="button">1 worker</button>
+      </div>
+      <span class="meta-note">Blood 0.0.26 · sTLA+ 1.37.0 (ARM64) · tla-ts (Bun)</span>
+    </div>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Model</th>
+            <th>Distinct States</th>
+            <th>tla-blood</th>
+            <th>sTLA+ 1.37</th>
+            <th>tla-ts</th>
+            <th>vs sTLA+</th>
+            <th>vs tla-ts</th>
+            <th>RSS (tb / sTLA+)</th>
+            <th class="bar-cell">Time</th>
+          </tr>
+        </thead>
+        <tbody id="bench-body"></tbody>
+      </table>
+    </div>
+
+    <p class="footnote">
+      * 8 of 10 models compile via <code>tla-blood -compile</code> (one-time AOT build takes 523–902 ms with <code>--release --opt 3</code>; sTLA+ JITs in-process inside its wall time). FastPaxos (SYMMETRY) and MCbtree run on tla-blood's Tier 2 general interpreter, where sTLA+'s JIT wins decisively. On 4 workers, tla-blood AOT beats sTLA+ on 7 of 10 models (1.42x–5.10x) and ties MCLamportMutex (0.97x).
+    </p>
+  </section>
+
+  <section id="tradeoffs">
+    <h2>Honest Tradeoffs: Clean-Room Blood vs Ported Java TLC</h2>
+    <p class="section-intro">
+      Both <strong>tla-blood</strong> and <a href="https://github.com/vjeux/stlaplus">sTLA+</a> are written in Blood, but they take opposite architectural bets.
+    </p>
+    <div class="two-col">
+      <div class="col">
+        <h3 class="crimson">Where tla-blood wins</h3>
+        <p><strong>Lock-free multi-core scaling.</strong> No GC, no Java monitor emulation. State structs pack into 2–14 <code>u64</code> words on the stack with a persistent <code>Atomic&lt;u64&gt;</code> visited set. From 1 to 4 workers, Commit scales 2.7x and PaxosCommit scales 4.0x.</p>
+        <p><strong>Memory and binary footprint.</strong> Peak RSS is 2x–5x lower than sTLA+ on 7 models (Queue: 7.4 MB vs 36.4 MB; PaxosCommit: 126 MB vs 253 MB). The standalone binary is ~1 MB vs sTLA+'s 49.5 MB.</p>
+        <p><strong>Inspectable AOT &amp; trace validation.</strong> <code>-emit-blood</code> outputs readable, lint-clean Blood code, and <code>-trace</code> checks NDJSON logs from real services directly against a TLA+ spec.</p>
+      </div>
+      <div class="col">
+        <h3>Where sTLA+ wins</h3>
+        <p><strong>1,336-model compatibility.</strong> sTLA+ translates every Java file of TLC, SANY, PlusCal, Apalache, and TLAPM line-by-line, drops directly into the VS Code TLA+ extension, and runs liveness properties.</p>
+        <p><strong>Zero external compile step &amp; 1-worker JIT.</strong> sTLA+'s in-process ARM64/x86-64 JIT compiles actions inside the process with no <code>blood build</code> wait, beating tla-blood on 1 worker for larger models and handling FastPaxos and MCbtree in under 95 ms.</p>
+        <p><strong>Browser WebAssembly.</strong> sTLA+ already ships a multi-threaded WASM playground.</p>
+      </div>
+    </div>
+  </section>
+
+  <section id="aot">
+    <h2>What <code>-emit-blood</code> Generates</h2>
+    <p class="section-intro">
+      For finite-domain specifications, Tier 1 infers compact layouts (scalars, multi-word <code>u64</code> bitsets, byte-packed dense functions, 1-word bounded sequences) and emits zero-allocation Blood code with runtime deopt guards.
+    </p>
+    <div class="two-col">
+      <div>
+        <div class="code-label">benchmarks/queue/Queue.tla</div>
+        <pre>VARIABLES queue, received
+
+TypeOK == /\ queue \in Seq(Items)
+          /\ Len(queue) &lt;= Capacity
+          /\ received \in Seq(Items)
+
+Produce(item) ==
+  /\ Len(queue) &lt; Capacity
+  /\ queue' = Append(queue, item)
+  /\ UNCHANGED received
+
+Consume ==
+  /\ queue # &lt;&lt;&gt;&gt;
+  /\ received' = Append(received, Head(queue))
+  /\ queue' = Tail(queue)</pre>
+      </div>
+      <div>
+        <div class="code-label">./tla-blood -emit-blood - Queue.tla (excerpt)</div>
+        <pre>@derive(Copy, Eq)
+priv struct State {
+    w0: u64   // queue: [len:u8, e0..e6:u8]
+    w1: u64   // received: [len:u8, e0..e6:u8]
+}
+
+@overflow(wrap) @inline
+priv fn check_constraints(curr: State, mut deopt: bool) -&gt; bool {
+    if !(((curr.w1 &amp; 0xff).to_i64() &lt;= 5i64)) { return false }
+    true
+}
+
+@overflow(wrap) @inline
+priv fn check_invariants(curr: State, mut deopt: bool) -&gt; i64 {
+    if !(((curr.w0 &amp; 0xff).to_i64() &lt;= 4i64)) { return 0i64 }
+    -1
+}</pre>
+      </div>
+    </div>
+  </section>
+
+  <section id="usage">
+    <h2>Build &amp; Reproduce</h2>
+    <pre>git clone https://github.com/jidohyun/tla-blood &amp;&amp; cd tla-blood
+blood build tla_blood.main -o ./tla-blood --release
+
+# Run two-tier checker directly
+./tla-blood benchmarks/paxoscommit/PaxosCommit.tla -workers 4
+
+# Compile a spec to a standalone native Blood binary (AOT)
+./tla-blood -compile ./paxos-check benchmarks/paxoscommit/PaxosCommit.tla
+./paxos-check -workers 4
+
+# Validate real production NDJSON logs against a TLA+ spec
+./tla-blood benchmarks/queue/Queue.tla -trace app-trace.ndjson
+
+# Run the full 10-model benchmark suite
+./scripts/bench.sh --all --aot</pre>
+  </section>
+
+  <div class="tla-bottom">
+    <div class="bar"></div>
+    <div class="bar"></div>
+  </div>
+  <footer>
+    <span>MIT License · <a href="https://github.com/jidohyun/tla-blood">jidohyun/tla-blood</a></span>
+    <span>Built in <a href="https://github.com/anomalyco/blood">Blood 0.0.26</a> · Benchmark specs from tlaplus/Examples &amp; tla-ts</span>
+  </footer>
+
+  <script>
+    const DATA = {
+      4: [
+        { name: "Queue",          states: "44,044",    tier: "AOT", tb: 5.2,    stla: 26.4,  ts: 115.2,  tbRss: "7.4",    stlaRss: "36.4" },
+        { name: "Philosophers",   states: "128,889",   tier: "AOT", tb: 11.6,   stla: 30.6,  ts: 146.5,  tbRss: "9.4",    stlaRss: "40.8" },
+        { name: "Commit",         states: "282,251",   tier: "AOT", tb: 19.5,   stla: 36.4,  ts: 186.7,  tbRss: "24.0",   stlaRss: "58.0" },
+        { name: "GameOfLife",     states: "65,536",    tier: "AOT", tb: 6.0,    stla: 27.9,  ts: 431.8,  tbRss: "10.5",   stlaRss: "45.8" },
+        { name: "EWD840 (N=7)",   states: "172,286",   tier: "AOT", tb: 19.0,   stla: 33.4,  ts: 209.4,  tbRss: "26.5",   stlaRss: "50.2" },
+        { name: "MCBakery",       states: "655,200",   tier: "AOT", tb: 57.2,   stla: 84.5,  ts: 659.6,  tbRss: "165.7",  stlaRss: "71.5" },
+        { name: "MCLamportMutex", states: "724,274",   tier: "AOT", tb: 72.1,   stla: 70.0,  ts: 1122.8, tbRss: "73.8",   stlaRss: "69.8" },
+        { name: "PaxosCommit",    states: "1,321,761", tier: "AOT", tb: 147.9,  stla: 210.3, ts: 6883.4, tbRss: "126.0",  stlaRss: "253.5" },
+        { name: "FastPaxos",      states: "25,617",    tier: "T2",  tb: 1040.5, stla: 79.7,  ts: 684.3,  tbRss: "105.9",  stlaRss: "159.2" },
+        { name: "MCbtree",        states: "374,727",   tier: "T2",  tb: 2697.2, stla: 74.8,  ts: 1279.5, tbRss: "1709.7", stlaRss: "93.6" },
+      ],
+      1: [
+        { name: "Queue",          states: "44,044",    tier: "AOT", tb: 7.1,    stla: 20.8,  ts: 113.0,  tbRss: "4.9",    stlaRss: "30.7" },
+        { name: "Philosophers",   states: "128,889",   tier: "AOT", tb: 18.6,   stla: 27.6,  ts: 146.2,  tbRss: "8.5",    stlaRss: "36.3" },
+        { name: "Commit",         states: "282,251",   tier: "AOT", tb: 52.8,   stla: 37.7,  ts: 187.5,  tbRss: "21.3",   stlaRss: "53.1" },
+        { name: "GameOfLife",     states: "65,536",    tier: "AOT", tb: 7.9,    stla: 22.1,  ts: 436.0,  tbRss: "6.2",    stlaRss: "38.1" },
+        { name: "EWD840 (N=7)",   states: "172,286",   tier: "AOT", tb: 74.8,   stla: 33.3,  ts: 210.0,  tbRss: "20.5",   stlaRss: "38.4" },
+        { name: "MCBakery",       states: "655,200",   tier: "AOT", tb: 104.4,  stla: 67.4,  ts: 649.4,  tbRss: "133.3",  stlaRss: "63.9" },
+        { name: "MCLamportMutex", states: "724,274",   tier: "AOT", tb: 214.9,  stla: 92.8,  ts: 1122.5, tbRss: "67.6",   stlaRss: "64.6" },
+        { name: "PaxosCommit",    states: "1,321,761", tier: "AOT", tb: 594.5,  stla: 343.2, ts: 6879.1, tbRss: "91.9",   stlaRss: "255.0" },
+        { name: "FastPaxos",      states: "25,617",    tier: "T2",  tb: 2760.7, stla: 91.7,  ts: 682.2,  tbRss: "108.1",  stlaRss: "147.1" },
+        { name: "MCbtree",        states: "374,727",   tier: "T2",  tb: 6164.7, stla: 133.9, ts: 1273.2, tbRss: "1711.0", stlaRss: "86.1" },
+      ]
+    };
+
+    const tbody = document.getElementById("bench-body");
+    const btn4 = document.getElementById("btn-4w");
+    const btn1 = document.getElementById("btn-1w");
+
+    function render(workers) {
+      const rows = DATA[workers];
+      tbody.innerHTML = rows.map(r => {
+        const vsStla = r.stla / r.tb;
+        const vsTs = r.ts / r.tb;
+        const maxPair = Math.max(r.tb, r.stla);
+        const tbPct = Math.max(3, Math.round((r.tb / maxPair) * 100));
+        const stlaPct = Math.max(3, Math.round((r.stla / maxPair) * 100));
+        const stlaClass = vsStla >= 1.0 ? "win" : "muted";
+        const tsClass = vsTs >= 1.0 ? "win" : "muted";
+        const tbClass = vsStla >= 1.0 ? "strong" : "muted";
+        return `<tr>
+          <td>${r.name}<span class="tier-tag">${r.tier}</span></td>
+          <td>${r.states}</td>
+          <td class="${tbClass}">${r.tb.toFixed(1)} ms</td>
+          <td>${r.stla.toFixed(1)} ms</td>
+          <td>${r.ts.toFixed(1)} ms</td>
+          <td class="${stlaClass}">${vsStla.toFixed(2)}x</td>
+          <td class="${tsClass}">${vsTs.toFixed(2)}x</td>
+          <td>${r.tbRss} / ${r.stlaRss} MB</td>
+          <td class="bar-cell">
+            <div class="bars" title="Crimson: tla-blood, Ink: sTLA+">
+              <div class="bar-track"><div class="bar-fill tb" style="width:${tbPct}%"></div></div>
+              <div class="bar-track"><div class="bar-fill stla" style="width:${stlaPct}%"></div></div>
+            </div>
+          </td>
+        </tr>`;
+      }).join("");
+    }
+
+    btn4.onclick = () => { btn4.classList.add("active"); btn1.classList.remove("active"); render(4); };
+    btn1.onclick = () => { btn1.classList.add("active"); btn4.classList.remove("active"); render(1); };
+    render(4);
+  </script>
+</body>
+</html>

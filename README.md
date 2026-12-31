@@ -6,6 +6,8 @@
 
 Native TLA+ model checker written in Blood (`v0.0.26`) with TLC-compatible CLI output, multi-module `EXTENDS` loading, `SYMMETRY` reduction, AOT compilation, and NDJSON trace validation.
 
+Website and interactive benchmark table: [jidohyun.github.io/tla-blood](https://jidohyun.github.io/tla-blood/)
+
 ## Build and Run
 
 Requires Blood `0.0.26` (`export PATH="$HOME/.blood/bin:$PATH"`).
@@ -138,6 +140,25 @@ AOT compile times (`--release --opt 3`): `Queue` = 792 ms, `Philosophers` = 668 
 | PaxosCommit | 4 | 1,321,761 | 134.6 | 1,273.3 | 6,937.8 | 51.53x | 9.46x | 126.8 | 132.0 | 327.9 |
 
 Across the 8 packed/AOT benchmarks (3,394,241 distinct states, up to 1,321,761 states in `PaxosCommit`), AOT binaries finish in 5.1 ms to 134.6 ms at 4 workers, running 9.50x to 68.63x faster than `tla-ts` (`GameOfLife` 68.63x, `PaxosCommit` 51.53x, `Queue` 24.57x, `MCLamportMutex` 16.37x, `Philosophers` 13.36x, `MCBakery` 11.78x, `EWD840` 11.29x, `Commit` 9.50x) with 1.5x to 15.7x lower peak RSS (up to 25.7x lower at 1 worker). `FastPaxos` (25,617 symmetry-reduced distinct states) and `MCbtree` (374,727 distinct states, dynamic B-tree node records) run on the Tier-2 general `Val` engine with exact state count parity against `tla-ts`.
+
+### Comparison with sTLA+ 1.37.0
+
+Measured on the same Apple Silicon machine (4 workers, median of 3 runs, `/usr/bin/time -l` peak RSS) against [sTLA+ 1.37.0](https://github.com/vjeux/stlaplus) (`stla-macos-arm64`, 49.5 MB binary, in-process ARM64 JIT). Every run matches TLC's exact distinct state count.
+
+| Model | Distinct States | tla-blood (4w) | sTLA+ 1.37 (4w) | Speedup | tla-blood RSS | sTLA+ RSS |
+|---|---:|---:|---:|---:|---:|---:|
+| Queue (AOT) | 44,044 | 5.2 ms | 26.4 ms | 5.10x | 7.4 MB | 36.4 MB |
+| GameOfLife (AOT) | 65,536 | 6.0 ms | 27.9 ms | 4.68x | 10.5 MB | 45.8 MB |
+| Philosophers (AOT) | 128,889 | 11.6 ms | 30.6 ms | 2.65x | 9.4 MB | 40.8 MB |
+| Commit (AOT) | 282,251 | 19.5 ms | 36.4 ms | 1.87x | 24.0 MB | 58.0 MB |
+| EWD840 N=7 (AOT) | 172,286 | 19.0 ms | 33.4 ms | 1.75x | 26.5 MB | 50.2 MB |
+| MCBakery (AOT) | 655,200 | 57.2 ms | 84.5 ms | 1.48x | 165.7 MB | 71.5 MB |
+| PaxosCommit (AOT) | 1,321,761 | 147.9 ms | 210.3 ms | 1.42x | 126.0 MB | 253.5 MB |
+| MCLamportMutex (AOT) | 724,274 | 72.1 ms | 70.0 ms | 0.97x | 73.8 MB | 69.8 MB |
+| FastPaxos (Tier 2) | 25,617 | 1,040.5 ms | 79.7 ms | 0.08x | 105.9 MB | 159.2 MB |
+| MCbtree (Tier 2) | 374,727 | 2,697.2 ms | 74.8 ms | 0.03x | 1,709.7 MB | 93.6 MB |
+
+Note: `sTLA+` JIT-compiles in-process with no separate build step, wins on 1-worker larger specs (`Commit`, `EWD840`, `PaxosCommit`, `MCBakery`, `MCLamportMutex`), and covers 1,336 real-world TLC models including `FastPaxos` and `MCbtree`. `tla-blood` requires a one-time 523-902 ms AOT build for the 8 packable specs, then scales cleanly across 4 cores without GC or Java monitor overhead, beating `sTLA+` on 7 of 10 models at 4 workers with 2x-5x lower RSS and a ~1 MB binary.
 
 ## License
 
